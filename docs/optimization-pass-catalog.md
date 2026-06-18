@@ -33,7 +33,7 @@ These are shared requirements that several passes depend on. They must be
 in place before the passes that reference them can be implemented
 correctly.
 
-- [ ] ### Structural equality for `Expr`
+- [x] ### Structural equality for `Expr`
 
 Several passes need to decide whether two `Expr` subtrees are *the same
 expression* (C4's spirit, and critically A2's common-prefix detection and
@@ -61,7 +61,7 @@ correct basis for any future deduplication pass. Implement and unit-test
 it before those passes. C1/C2/C3 do **not** need it (they branch on
 `kind` alone), and C4 keys on literal text rather than `Expr` identity.
 
-- [ ] ### Fingerprint and dependency freeze point
+- [x] ### Fingerprint and dependency freeze point
 
 `build_dependencies` and `compute_fingerprints` run once, at the end of
 `Canonicalizer::canonicalize`, over the final tree. Today the analyzer

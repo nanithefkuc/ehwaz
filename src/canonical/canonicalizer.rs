@@ -1,6 +1,7 @@
+use super::finalize::finalize;
 use super::ir::{
-    Expr, Import, ImportProvider, IrDocument, Lexicon, RuleDef, SourceInfo, Span, Symbol,
-    SymbolOrigin, TerminalDef,
+    Expr, Import, ImportProvider, IrDocument, RuleDef, SourceInfo, Span, Symbol, SymbolOrigin,
+    TerminalDef,
 };
 use super::stdlib::find_std_terminal;
 use crate::dfa_compiler::compiler::{DfaCompileError, compile_dfa};
@@ -10,7 +11,7 @@ use crate::parser::surface::{
     GrammarFile, ImportArg, Rule as SurfaceRule, Terminal as SurfaceTerminal,
 };
 use crate::util::fingerprint::fingerprint_str;
-use crate::util::id::{expr_id, grammar_id, rule_id, terminal_id};
+use crate::util::id::{expr_id, rule_id, terminal_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -98,11 +99,11 @@ impl Canonicalizer {
         // Resolve %start if present.
         ctx.resolve_start_rule()?;
 
-        // Build dependency graph.
-        ctx.build_dependencies();
+        // `ctx` borrows `doc` mutably; drop it before the shared finalize step.
+        drop(ctx);
 
-        // Compute fingerprints.
-        ctx.compute_fingerprints();
+        // Recompute dependency graph and fingerprints after all canonicalization.
+        finalize(&mut doc);
 
         Ok(doc)
     }
@@ -672,61 +673,6 @@ impl<'a> Context<'a> {
         }
         Ok(())
     }
-
-    fn build_dependencies(&mut self) {
-        let grammar_name = self.doc.grammar.name.clone();
-
-        for rule in &self.doc.syntax.rules {
-            let mut deps = BTreeSet::new();
-            collect_expr_deps(&rule.expr, &mut deps);
-            self.doc
-                .dependencies
-                .insert(rule.id.clone(), deps.into_iter().collect());
-        }
-
-        // Lexer dependencies.
-        let lexer_deps: Vec<String> = self
-            .doc
-            .lexicon
-            .terminals
-            .iter()
-            .map(|t| t.id.clone())
-            .collect();
-        self.doc
-            .dependencies
-            .insert(format!("lexer:{grammar_name}.default"), lexer_deps);
-    }
-
-    fn compute_fingerprints(&mut self) {
-        let grammar_name = self.doc.grammar.name.clone();
-
-        // Terminal fingerprints.
-        for terminal in &mut self.doc.lexicon.terminals {
-            let fingerprint = fingerprint_terminal(terminal);
-            terminal.fingerprint = fingerprint.clone();
-            self.doc
-                .fingerprints
-                .insert(terminal.id.clone(), fingerprint);
-        }
-
-        // Rule fingerprints.
-        for rule in &mut self.doc.syntax.rules {
-            let fingerprint = fingerprint_rule(rule);
-            rule.fingerprint = fingerprint.clone();
-            self.doc.fingerprints.insert(rule.id.clone(), fingerprint);
-        }
-
-        // Lexer fingerprint.
-        let lexer_id = format!("lexer:{grammar_name}.default");
-        let lexer_fingerprint = fingerprint_lexer(&self.doc.lexicon);
-        self.doc.fingerprints.insert(lexer_id, lexer_fingerprint);
-
-        // Grammar fingerprint.
-        let grammar_fingerprint = fingerprint_grammar(self.doc);
-        self.doc
-            .fingerprints
-            .insert(grammar_id(&grammar_name), grammar_fingerprint);
-    }
 }
 
 /// Valid single-letter regex flags supported by Ehwaz terminal regexes.
@@ -785,42 +731,6 @@ fn collect_literals(expr: &SurfaceExpr, literals: &mut BTreeSet<String>) {
         }
         SurfaceExprKind::Annotation(_, _, body) => {
             collect_literals(body, literals);
-        }
-        _ => {}
-    }
-}
-
-fn collect_expr_deps(expr: &Expr, deps: &mut BTreeSet<String>) {
-    match expr.kind.as_str() {
-        "terminal" => {
-            if let Some(ref_id) = &expr.ref_id {
-                deps.insert(ref_id.clone());
-            }
-        }
-        "rule" => {
-            if let Some(ref_id) = &expr.ref_id {
-                deps.insert(ref_id.clone());
-            }
-        }
-        "sequence" => {
-            for item in &expr.items {
-                collect_expr_deps(item, deps);
-            }
-        }
-        "alternative" => {
-            for arm in &expr.arms {
-                collect_expr_deps(arm, deps);
-            }
-        }
-        "repeat" => {
-            if let Some(body) = &expr.body {
-                collect_expr_deps(body, deps);
-            }
-        }
-        "annotation" => {
-            if let Some(body) = &expr.body {
-                collect_expr_deps(body, deps);
-            }
         }
         _ => {}
     }
@@ -900,125 +810,6 @@ fn literal_id_suffix(value: &str) -> String {
             format!("x{}", &short_hash[..8])
         }
     }
-}
-
-fn fingerprint_terminal(terminal: &TerminalDef) -> String {
-    let mut data = String::new();
-    data.push_str(&terminal.kind);
-    if let Some(value) = &terminal.value {
-        data.push_str(";value=");
-        data.push_str(value);
-    }
-    if let Some(pattern) = &terminal.pattern {
-        data.push_str(";pattern=");
-        data.push_str(pattern);
-    }
-    for flag in &terminal.flags {
-        data.push_str(";flag=");
-        data.push_str(flag);
-    }
-    data.push_str(";priority=");
-    data.push_str(&terminal.priority.to_string());
-    data.push_str(";skip=");
-    data.push_str(&terminal.skip.to_string());
-    data.push_str(";anonymous=");
-    data.push_str(&terminal.anonymous.to_string());
-    fingerprint_str(data)
-}
-
-fn fingerprint_rule(rule: &RuleDef) -> String {
-    let mut data = String::new();
-    data.push_str(&rule.name);
-    data.push(';');
-    append_expr_fingerprint(&rule.expr, &mut data);
-    fingerprint_str(data)
-}
-
-fn append_expr_fingerprint(expr: &Expr, data: &mut String) {
-    data.push_str(&expr.kind);
-    data.push(':');
-    if let Some(ref_id) = &expr.ref_id {
-        data.push_str(ref_id);
-    }
-    for item in &expr.items {
-        data.push('[');
-        append_expr_fingerprint(item, data);
-        data.push(']');
-    }
-    for arm in &expr.arms {
-        data.push('(');
-        append_expr_fingerprint(arm, data);
-        data.push(')');
-    }
-    if let Some(body) = &expr.body {
-        data.push('{');
-        append_expr_fingerprint(body, data);
-        data.push('}');
-    }
-    if let Some(annotation) = &expr.annotation {
-        data.push_str(";ann=");
-        data.push_str(&annotation.name);
-        for arg in &annotation.args {
-            data.push_str(";arg=");
-            data.push_str(arg);
-        }
-    }
-    data.push_str(";min=");
-    data.push_str(&expr.min.to_string());
-    data.push_str(";max=");
-    data.push_str(
-        &expr
-            .max
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| "null".to_string()),
-    );
-}
-
-fn fingerprint_lexer(lexicon: &Lexicon) -> String {
-    let mut data = String::new();
-    data.push_str(&lexicon.match_policy.primary);
-    data.push(';');
-    data.push_str(&lexicon.match_policy.tie_breaker);
-    for terminal in &lexicon.terminals {
-        data.push_str(";term=");
-        data.push_str(&terminal.fingerprint);
-    }
-    for skip in &lexicon.skip {
-        data.push_str(";skip=");
-        data.push_str(skip);
-    }
-    fingerprint_str(data)
-}
-
-fn fingerprint_grammar(doc: &IrDocument) -> String {
-    let mut data = String::new();
-    data.push_str(&doc.grammar.name);
-    data.push_str(";version=");
-    data.push_str(&doc.grammar.version.to_string());
-
-    for import in &doc.imports {
-        data.push_str(";import=");
-        data.push_str(&import.source);
-    }
-
-    for (id, symbol) in &doc.symbols {
-        data.push_str(";symbol=");
-        data.push_str(id);
-        data.push(':');
-        data.push_str(&symbol.kind);
-    }
-
-    for terminal in &doc.lexicon.terminals {
-        data.push_str(";terminal=");
-        data.push_str(&terminal.fingerprint);
-    }
-
-    for rule in &doc.syntax.rules {
-        data.push_str(";rule=");
-        data.push_str(&rule.fingerprint);
-    }
-
-    fingerprint_str(data)
 }
 
 #[cfg(test)]
