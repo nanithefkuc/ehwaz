@@ -570,6 +570,14 @@ impl ParserOp {
             ..Default::default()
         }
     }
+
+    pub fn match_token(terminal: impl Into<String>) -> Self {
+        Self {
+            op: "match_token".to_string(),
+            terminal: Some(terminal.into()),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
