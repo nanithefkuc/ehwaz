@@ -626,7 +626,7 @@ useless function entry/exit overhead.
 
 ---
 
-- [ ] ### Pass L4 — Adjacent CST Node Collapse
+- [x] ### Pass L4 — Adjacent CST Node Collapse
 
 **Handler:** `lower::lower` (global post-pass after all units are lowered).
 
