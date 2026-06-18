@@ -17,7 +17,16 @@ impl Analyzer {
         Self
     }
 
-    pub fn analyze(&self, mut ir: IrDocument) -> IrDocument {
+    pub fn analyze(&self, ir: IrDocument) -> IrDocument {
+        self.analyze_internal(ir, true)
+    }
+
+    /// Analyze without running optimization passes (A1..A5).
+    pub fn analyze_without_passes(&self, ir: IrDocument) -> IrDocument {
+        self.analyze_internal(ir, false)
+    }
+
+    fn analyze_internal(&self, mut ir: IrDocument, run_passes: bool) -> IrDocument {
         let mut first_follow = FirstFollow::new();
         first_follow.compute(&ir.syntax.rules);
 
@@ -34,7 +43,7 @@ impl Analyzer {
 
         // Pass A1 — Dead Arm Pruning.
         let mut pruned_dead_arms = Vec::new();
-        if cycles.is_empty() {
+        if run_passes && cycles.is_empty() {
             let prune_result =
                 prune_dead_alternative_arms(&mut ir, &first_follow, &mut all_decisions);
             pruned_dead_arms = prune_result.pruned_arms;
@@ -55,7 +64,7 @@ impl Analyzer {
         }
 
         // Pass A2 — Common Prefix Factoring.
-        if cycles.is_empty() {
+        if run_passes && cycles.is_empty() {
             let mut id_allocator = AnalyzerExprIdAllocator::default();
             let changed = factor_common_terminal_prefixes(&mut ir, &mut id_allocator);
             if changed {
@@ -74,7 +83,7 @@ impl Analyzer {
         }
 
         // Pass A4 — Tail-Call to Loop Conversion.
-        if cycles.is_empty() {
+        if run_passes && cycles.is_empty() {
             let mut id_allocator = AnalyzerExprIdAllocator::default();
             let changed = convert_tail_calls_to_repeat_loops(&mut ir, &mut id_allocator);
             if changed {
@@ -92,7 +101,7 @@ impl Analyzer {
         }
 
         // Pass A5 — Trivial Rule Inlining.
-        if cycles.is_empty() {
+        if run_passes && cycles.is_empty() {
             let mut id_allocator = AnalyzerExprIdAllocator::default();
             let changed = inline_trivial_rules(&mut ir, &mut id_allocator, MAX_INLINE_CALLERS);
             if changed {
@@ -110,7 +119,9 @@ impl Analyzer {
         }
 
         // Pass A3 — Single-Token Switch Annotation.
-        annotate_single_token_switches(&mut all_decisions, effective_k);
+        if run_passes {
+            annotate_single_token_switches(&mut all_decisions, effective_k);
+        }
 
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();

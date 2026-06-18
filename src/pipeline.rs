@@ -8,9 +8,37 @@ use crate::parser::parser::Parser;
 use anyhow::{Result, bail};
 use std::fs;
 
+/// Parsed skip-passes configuration.
+#[derive(Debug, Clone, Default)]
+pub struct SkipPasses {
+    pub skip_canonicalizer: bool,
+    pub skip_analyzer: bool,
+    pub skip_lowerer: bool,
+}
+
+impl SkipPasses {
+    pub fn from_arg(arg: Option<&str>) -> Result<Self> {
+        let Some(arg) = arg else {
+            return Ok(Self::default());
+        };
+        let mut skip = Self::default();
+        for token in arg.split(',') {
+            match token.trim().to_uppercase().as_str() {
+                "C" => skip.skip_canonicalizer = true,
+                "A" => skip.skip_analyzer = true,
+                "L" => skip.skip_lowerer = true,
+                other => bail!("unknown pass group '{other}'; expected C, A, or L"),
+            }
+        }
+        Ok(skip)
+    }
+}
+
 /// Run the full Ehwaz compiler pipeline.
 pub fn run(args: &Args) -> Result<()> {
     fs::create_dir_all(&args.out_dir)?;
+
+    let skip_passes = SkipPasses::from_arg(args.skip_passes.as_deref())?;
 
     let source = fs::read_to_string(&args.input)?;
 
@@ -18,15 +46,27 @@ pub fn run(args: &Args) -> Result<()> {
     let surface = parser.parse(&source)?;
 
     let canonicalizer = Canonicalizer::new(&args.input, &source);
-    let ir = canonicalizer.canonicalize(surface)?;
+    let ir = if skip_passes.skip_canonicalizer {
+        canonicalizer.canonicalize_without_passes(surface)?
+    } else {
+        canonicalizer.canonicalize(surface)?
+    };
 
     let analyzer = Analyzer::new();
-    let ir = analyzer.analyze(ir);
+    let ir = if skip_passes.skip_analyzer {
+        analyzer.analyze_without_passes(ir)
+    } else {
+        analyzer.analyze(ir)
+    };
 
     fail_on_error_diagnostics(&ir)?;
 
     let lowerer = Lowerer::new();
-    let ir = lowerer.lower(ir);
+    let ir = if skip_passes.skip_lowerer {
+        lowerer.lower_without_passes(ir)
+    } else {
+        lowerer.lower(ir)
+    };
 
     let ir_json = serde_json::to_string_pretty(&ir)?;
     let ir_path = args.out_dir.join("ir.json");

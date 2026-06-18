@@ -69,6 +69,22 @@ impl Canonicalizer {
     }
 
     pub fn canonicalize(&self, surface: GrammarFile) -> Result<IrDocument, CanonicalizeError> {
+        self.canonicalize_internal(surface, true)
+    }
+
+    /// Canonicalize without running optimization passes (C1..C4).
+    pub fn canonicalize_without_passes(
+        &self,
+        surface: GrammarFile,
+    ) -> Result<IrDocument, CanonicalizeError> {
+        self.canonicalize_internal(surface, false)
+    }
+
+    fn canonicalize_internal(
+        &self,
+        surface: GrammarFile,
+        run_passes: bool,
+    ) -> Result<IrDocument, CanonicalizeError> {
         let grammar_name = self.resolve_grammar_name(&surface);
         let mut doc = IrDocument::new(&grammar_name);
 
@@ -98,7 +114,9 @@ impl Canonicalizer {
         ctx.process_rules(&surface.rules)?;
 
         // Run canonicalizer optimization passes (C1, C3, C2) to fixpoint.
-        ctx.run_optimization_passes();
+        if run_passes {
+            ctx.run_optimization_passes();
+        }
 
         // Resolve %start if present.
         ctx.resolve_start_rule()?;

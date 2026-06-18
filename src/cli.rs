@@ -34,6 +34,12 @@ pub struct Args {
     /// Intended for benchmarking comparisons.
     #[arg(long, hide = true)]
     pub regex_lexer: bool,
+
+    /// Skip optimization pass groups. Comma-separated: C (canonicalizer), A (analyzer), L (lowerer).
+    /// Example: `--skip-passes A,L` runs only canonicalizer passes.
+    /// Intended for per-pass performance profiling.
+    #[arg(long, hide = true)]
+    pub skip_passes: Option<String>,
 }
 
 /// Parse command-line arguments.

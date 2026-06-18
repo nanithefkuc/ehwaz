@@ -13,7 +13,16 @@ impl Lowerer {
         Self
     }
 
-    pub fn lower(&self, mut ir: IrDocument) -> IrDocument {
+    pub fn lower(&self, ir: IrDocument) -> IrDocument {
+        self.lower_internal(ir, true)
+    }
+
+    /// Lower without running optimization passes (L1..L4).
+    pub fn lower_without_passes(&self, ir: IrDocument) -> IrDocument {
+        self.lower_internal(ir, false)
+    }
+
+    fn lower_internal(&self, mut ir: IrDocument, run_passes: bool) -> IrDocument {
         let decision_map = build_decision_map(&ir.analysis.decisions);
 
         let mut units = Vec::new();
@@ -33,13 +42,15 @@ impl Lowerer {
             });
         }
 
-        if !empty_rules.is_empty() {
+        if run_passes && !empty_rules.is_empty() {
             for unit in &mut units {
                 unit.body = prune_empty_rule_calls(&unit.body, &empty_rules);
             }
         }
 
-        collapse_adjacent_cst_nodes(&mut units);
+        if run_passes {
+            collapse_adjacent_cst_nodes(&mut units);
+        }
 
         for unit in &mut units {
             unit.fingerprint = fingerprint_ops(&unit.body);
