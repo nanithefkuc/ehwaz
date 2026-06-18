@@ -513,7 +513,7 @@ These passes run within `Lowerer::lower`, transforming the analyzed
 lowering; L4 is a global post-pass that runs after every `ParserUnit` body
 exists.
 
-- [ ] ### Pass L1 — Fused Token Operations
+- [x] ### Pass L1 — Fused Token Operations
 
 **Handler:** `lower::lower` (within `lower_expr`).
 
@@ -553,7 +553,7 @@ terminal consumed.
 
 ---
 
-- [ ] ### Pass L2 — Redundant Error Elimination
+- [x] ### Pass L2 — Redundant Error Elimination
 
 **Handler:** `lower::lower` (within `lower_alternative`).
 
@@ -591,7 +591,7 @@ dead code in the backend — the error path is statically unreachable.
 
 ---
 
-- [ ] ### Pass L3 — Empty-Rule Skip
+- [x] ### Pass L3 — Empty-Rule Skip
 
 **Handler:** `lower::lower` (within `lower_rule`).
 
@@ -626,7 +626,7 @@ useless function entry/exit overhead.
 
 ---
 
-- [ ] ### Pass L4 — Adjacent CST Node Collapse
+- [x] ### Pass L4 — Adjacent CST Node Collapse
 
 **Handler:** `lower::lower` (global post-pass after all units are lowered).
 

@@ -17,16 +17,32 @@ impl Lowerer {
         let decision_map = build_decision_map(&ir.analysis.decisions);
 
         let mut units = Vec::new();
+        let mut empty_rules = BTreeSet::new();
+
         for rule in &ir.syntax.rules {
             let body = lower_rule(rule, &decision_map, &ir);
-            let fingerprint = fingerprint_ops(&body);
+            if body.is_empty() {
+                empty_rules.insert(rule.id.clone());
+            }
 
             units.push(ParserUnit {
                 id: format!("parsefn:{}", rule.id.trim_start_matches("rule:")),
                 rule: rule.id.clone(),
                 body,
-                fingerprint,
+                fingerprint: String::new(),
             });
+        }
+
+        if !empty_rules.is_empty() {
+            for unit in &mut units {
+                unit.body = prune_empty_rule_calls(&unit.body, &empty_rules);
+            }
+        }
+
+        collapse_adjacent_cst_nodes(&mut units);
+
+        for unit in &mut units {
+            unit.fingerprint = fingerprint_ops(&unit.body);
         }
 
         ir.parser = ParserSection {
@@ -62,18 +78,47 @@ fn lower_rule(
     decision_map: &BTreeMap<String, &Decision>,
     ir: &IrDocument,
 ) -> Vec<ParserOp> {
+    let body_ops = lower_expr(&rule.expr, decision_map, ir);
+    if body_ops.is_empty() {
+        return Vec::new();
+    }
+
     let mut body = Vec::new();
-
-    // CST: start a node for this rule.
     body.push(ParserOp::start_node(rule.name.clone()));
-
-    // Lower the rule expression.
-    body.extend(lower_expr(&rule.expr, decision_map, ir));
-
-    // CST: finish the node.
+    body.extend(body_ops);
     body.push(ParserOp::finish_node());
-
     body
+}
+
+fn prune_empty_rule_calls(ops: &[ParserOp], empty_rules: &BTreeSet<String>) -> Vec<ParserOp> {
+    let mut out = Vec::new();
+
+    for op in ops {
+        if op.op == "call"
+            && op
+                .rule
+                .as_ref()
+                .is_some_and(|rule_id| empty_rules.contains(rule_id))
+        {
+            continue;
+        }
+
+        let mut rewritten = op.clone();
+        if !rewritten.arms.is_empty() {
+            rewritten.arms = rewritten
+                .arms
+                .iter()
+                .map(|arm| ParserOpArm {
+                    when: arm.when.clone(),
+                    do_ops: prune_empty_rule_calls(&arm.do_ops, empty_rules),
+                })
+                .collect();
+        }
+
+        out.push(rewritten);
+    }
+
+    out
 }
 
 fn lower_expr(
@@ -85,10 +130,7 @@ fn lower_expr(
         "empty" => Vec::new(),
         "terminal" => {
             let ref_id = expr.ref_id.as_ref().expect("terminal ref missing");
-            vec![
-                ParserOp::emit_token(ref_id.clone()),
-                ParserOp::expect(ref_id.clone()),
-            ]
+            vec![ParserOp::match_token(ref_id.clone())]
         }
         "rule" => {
             let ref_id = expr.ref_id.as_ref().expect("rule ref missing");
@@ -146,7 +188,53 @@ fn lower_alternative(
 
     let choice_op = ParserOp::choice(decision.id.clone(), arms, expected.clone(), message.clone());
 
-    vec![choice_op, ParserOp::error(expected, message)]
+    if should_omit_choice_error(decision, ir) {
+        vec![choice_op]
+    } else {
+        vec![choice_op, ParserOp::error(expected, message)]
+    }
+}
+
+fn should_omit_choice_error(decision: &Decision, ir: &IrDocument) -> bool {
+    if ir
+        .analysis
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == "error")
+    {
+        return false;
+    }
+
+    // If any arm has epsilon lookahead, the choice is nullable-open.
+    if decision
+        .arms
+        .iter()
+        .any(|arm| arm.lookahead.iter().any(|seq| seq.is_empty()))
+    {
+        return false;
+    }
+
+    let all_terminals: BTreeSet<String> = ir
+        .lexicon
+        .terminals
+        .iter()
+        .map(|terminal| terminal.id.clone())
+        .collect();
+
+    if all_terminals.is_empty() {
+        return false;
+    }
+
+    let mut coverage = BTreeSet::new();
+    for arm in &decision.arms {
+        for seq in &arm.lookahead {
+            for token_id in seq {
+                coverage.insert(token_id.clone());
+            }
+        }
+    }
+
+    coverage == all_terminals
 }
 
 fn lower_repeat(
@@ -185,6 +273,121 @@ fn lower_repeat(
 
 fn find_expr_by_id<'a>(exprs: &'a [Expr], id: &str) -> Option<&'a Expr> {
     exprs.iter().find(|e| e.id == id)
+}
+
+fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>) {
+    loop {
+        let incoming_calls = build_incoming_call_counts(units);
+        let mut collapse: Option<(usize, usize)> = None;
+
+        for (caller_idx, caller) in units.iter().enumerate() {
+            if caller.body.len() != 3 {
+                continue;
+            }
+
+            let start_node = &caller.body[0];
+            let call = &caller.body[1];
+            let finish_node = &caller.body[2];
+
+            if start_node.op != "start_node" || call.op != "call" || finish_node.op != "finish_node"
+            {
+                continue;
+            }
+
+            let Some(callee_rule_id) = call.rule.as_ref() else {
+                continue;
+            };
+
+            if callee_rule_id == &caller.rule {
+                continue;
+            }
+
+            if incoming_calls.get(callee_rule_id).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+
+            let Some(callee_idx) = units.iter().position(|unit| unit.rule == *callee_rule_id)
+            else {
+                continue;
+            };
+
+            if callee_idx == caller_idx {
+                continue;
+            }
+
+            let callee = &units[callee_idx];
+            if callee.body.len() < 2 {
+                continue;
+            }
+            if callee.body.first().is_none_or(|op| op.op != "start_node")
+                || callee.body.last().is_none_or(|op| op.op != "finish_node")
+            {
+                continue;
+            }
+
+            let inner_ops = &callee.body[1..callee.body.len() - 1];
+            if contains_op(inner_ops, "choice") {
+                continue;
+            }
+
+            collapse = Some((caller_idx, callee_idx));
+            break;
+        }
+
+        let Some((caller_idx, callee_idx)) = collapse else {
+            break;
+        };
+
+        let caller_start = units[caller_idx].body[0].clone();
+        let caller_finish = units[caller_idx].body[2].clone();
+        let callee_inner = units[callee_idx].body[1..units[callee_idx].body.len() - 1].to_vec();
+
+        let mut rewritten = Vec::new();
+        rewritten.push(caller_start);
+        rewritten.extend(callee_inner);
+        rewritten.push(caller_finish);
+        units[caller_idx].body = rewritten;
+
+        units.remove(callee_idx);
+    }
+}
+
+fn build_incoming_call_counts(units: &[ParserUnit]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for unit in units {
+        count_calls_in_ops(&unit.body, &mut counts);
+    }
+    counts
+}
+
+fn count_calls_in_ops(ops: &[ParserOp], counts: &mut BTreeMap<String, usize>) {
+    for op in ops {
+        if op.op == "call" {
+            if let Some(rule_id) = &op.rule {
+                *counts.entry(rule_id.clone()).or_insert(0) += 1;
+            }
+        }
+
+        for arm in &op.arms {
+            count_calls_in_ops(&arm.do_ops, counts);
+        }
+    }
+}
+
+fn contains_op(ops: &[ParserOp], target: &str) -> bool {
+    for op in ops {
+        if op.op == target {
+            return true;
+        }
+
+        for arm in &op.arms {
+            if contains_op(&arm.do_ops, target) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn fingerprint_ops(ops: &[ParserOp]) -> String {
@@ -232,6 +435,7 @@ mod tests {
     use super::*;
     use crate::analyze::analyzer::Analyzer;
     use crate::canonical::canonicalizer::Canonicalizer;
+    use crate::canonical::ir::Expr;
     use crate::parser::parser::Parser;
 
     fn lower(source: &str) -> IrDocument {
@@ -243,12 +447,21 @@ mod tests {
         Lowerer::new().lower(ir)
     }
 
+    fn canonicalize_analyze(source: &str) -> IrDocument {
+        let surface = Parser::new().parse(source).unwrap();
+        let ir = Canonicalizer::new("test.ehwaz", source)
+            .canonicalize(surface)
+            .unwrap();
+        Analyzer::new().analyze(ir)
+    }
+
     #[test]
     fn lower_simple_rule() {
         let source = "%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;";
         let ir = lower(source);
         assert_eq!(ir.parser.units.len(), 1);
-        assert_eq!(ir.parser.units[0].body.len(), 4); // start_node, emit_token, expect, finish_node
+        assert_eq!(ir.parser.units[0].body.len(), 3); // start_node, match_token, finish_node
+        assert_eq!(ir.parser.units[0].body[1].op, "match_token");
     }
 
     #[test]
@@ -257,6 +470,36 @@ mod tests {
         let ir = lower(source);
         let unit = &ir.parser.units[0];
         assert!(unit.body.iter().any(|op| op.op == "choice"));
+    }
+
+    #[test]
+    fn pass_l2_omits_redundant_error_for_full_coverage_choice() {
+        let source = "%grammar Test; %start expr; expr = \"a\" | \"b\";";
+        let ir = lower(source);
+        let unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        assert!(unit.body.iter().any(|op| op.op == "choice"));
+        assert!(!unit.body.iter().any(|op| op.op == "error"));
+    }
+
+    #[test]
+    fn pass_l2_keeps_error_when_terminal_set_is_not_fully_covered() {
+        let source = "%grammar Test; %start expr; expr = \"a\" | \"b\"; EXTRA = /x/;";
+        let ir = lower(source);
+        let unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        assert!(unit.body.iter().any(|op| op.op == "choice"));
+        assert!(unit.body.iter().any(|op| op.op == "error"));
     }
 
     #[test]
@@ -270,5 +513,53 @@ mod tests {
             .find(|u| u.rule == "rule:Test.list")
             .unwrap();
         assert!(unit.body.iter().any(|op| op.op == "repeat"));
+    }
+
+    #[test]
+    fn pass_l3_empty_rule_has_no_node_wrappers_and_callers_skip_call() {
+        let source = "%grammar Test; %start s; s = t; t = NUMBER; NUMBER = /[0-9]+/;";
+        let mut ir = canonicalize_analyze(source);
+
+        let t_rule = ir
+            .syntax
+            .rules
+            .iter_mut()
+            .find(|rule| rule.name == "t")
+            .expect("t rule missing");
+        t_rule.expr = Expr::empty("expr:test:t_empty");
+
+        let lowered = Lowerer::new().lower(ir);
+        let t_unit = lowered
+            .parser
+            .units
+            .iter()
+            .find(|unit| unit.rule == "rule:Test.t")
+            .expect("t parser unit missing");
+        assert!(t_unit.body.is_empty());
+
+        let s_unit = lowered
+            .parser
+            .units
+            .iter()
+            .find(|unit| unit.rule == "rule:Test.s")
+            .expect("s parser unit missing");
+        assert!(!s_unit.body.iter().any(|op| op.op == "call"));
+    }
+
+    #[test]
+    fn pass_l4_collapses_single_use_wrapper_unit() {
+        let source = "%grammar Test; %start s; s = t; t = NUMBER; NUMBER = /[0-9]+/;";
+        let ir = lower(source);
+
+        assert!(!ir.parser.units.iter().any(|u| u.rule == "rule:Test.t"));
+
+        let s_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.s")
+            .expect("s parser unit missing");
+        assert!(!s_unit.body.iter().any(|op| op.op == "call"));
+        assert!(s_unit.body.iter().any(|op| op.op == "match_token"));
     }
 }
