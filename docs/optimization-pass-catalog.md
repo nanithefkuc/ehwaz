@@ -158,7 +158,7 @@ if it does not, C1 is dead code.
 
 ---
 
-- [ ] ### Pass C3 — Nested Sequence Flattening
+- [x] ### Pass C3 — Nested Sequence Flattening
 
 **Handler:** `canonical::canonicalizer` (post-processing pass after
 `process_rules`).
