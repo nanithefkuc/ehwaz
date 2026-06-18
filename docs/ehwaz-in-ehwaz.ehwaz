@@ -1,0 +1,34 @@
+%grammar EhwazDraft
+
+// Draft fixture for future self-hosting work.
+// This is intentionally partial in MVP.
+
+%start grammar_file
+%skip WHITESPACE
+%skip COMMENT_SL
+
+@import std.IDENT
+@import std.WHITESPACE
+@import std.STRING_DQ
+
+grammar_file = statement*
+
+statement = directive
+          | import_stmt
+          | terminal_def
+          | rule_def
+
+directive = "%" IDENT directive_value?
+import_stmt = "@" "import" (IDENT ("." IDENT)* | STRING_DQ)
+terminal_def = IDENT "=" regex_lit
+rule_def = IDENT "=" expr
+
+expr = sequence ("|" sequence)*
+sequence = postfix+
+postfix = primary ("*" | "+" | "?")?
+primary = IDENT | STRING_DQ | "(" expr ")"
+
+directive_value = IDENT | regex_lit
+regex_lit = "/" IDENT "/"
+
+COMMENT_SL = /\/\/.*/

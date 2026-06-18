@@ -1,0 +1,113 @@
+use crate::analyze::analyzer::Analyzer;
+use crate::backend::rust::codegen::RustBackend;
+use crate::backend::rust::manifest::{GeneratedFile, GenerationManifest};
+use crate::canonical::canonicalizer::Canonicalizer;
+use crate::cli::Args;
+use crate::lower::lower::Lowerer;
+use crate::parser::parser::Parser;
+use anyhow::{Result, bail};
+use std::fs;
+
+/// Run the full Ehwaz compiler pipeline.
+pub fn run(args: &Args) -> Result<()> {
+    fs::create_dir_all(&args.out_dir)?;
+
+    let source = fs::read_to_string(&args.input)?;
+
+    let mut parser = Parser::new();
+    let surface = parser.parse(&source)?;
+
+    let canonicalizer = Canonicalizer::new(&args.input, &source);
+    let ir = canonicalizer.canonicalize(surface)?;
+
+    let analyzer = Analyzer::new();
+    let ir = analyzer.analyze(ir);
+
+    fail_on_error_diagnostics(&ir)?;
+
+    let lowerer = Lowerer::new();
+    let ir = lowerer.lower(ir);
+
+    let ir_json = serde_json::to_string_pretty(&ir)?;
+    let ir_path = args.out_dir.join("ir.json");
+    fs::write(&ir_path, ir_json)?;
+
+    let has_start = ir.grammar.start_rule.is_some();
+    let parser_entry = resolve_parser_entry(&ir, args)?;
+    if !args.lib && !has_start && parser_entry.is_none() {
+        eprintln!(
+            "warning: grammar has no %start rule and --lib was not provided; generating lexer/symbols without top-level parser entry point"
+        );
+    }
+
+    let backend = RustBackend::new(parser_entry, args.lib);
+    let backend = if args.regex_lexer {
+        backend.with_regex_lexer()
+    } else {
+        backend
+    };
+    let generated = backend.generate(&ir);
+
+    let parser_path = args.out_dir.join("parser.rs");
+    fs::write(&parser_path, &generated.source)?;
+
+    let manifest = GenerationManifest::new(
+        &ir,
+        vec![GeneratedFile {
+            path: "parser.rs".to_string(),
+            regions: generated.regions,
+        }],
+    );
+    let manifest_path = args.out_dir.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    Ok(())
+}
+
+fn fail_on_error_diagnostics(ir: &crate::canonical::ir::IrDocument) -> Result<()> {
+    let errors: Vec<&crate::canonical::ir::Diagnostic> = ir
+        .analysis
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == "error")
+        .collect();
+
+    if errors.is_empty() {
+        return Ok(());
+    }
+
+    let mut message = String::from("analysis failed with diagnostics:\n");
+    for diagnostic in errors {
+        message.push_str("- ");
+        message.push_str(&diagnostic.message);
+        message.push('\n');
+    }
+
+    bail!(message)
+}
+
+fn resolve_parser_entry(
+    ir: &crate::canonical::ir::IrDocument,
+    args: &Args,
+) -> Result<Option<String>> {
+    if args.lib {
+        return Ok(None);
+    }
+
+    let Some(entry) = args.entry.as_deref() else {
+        return Ok(ir.grammar.start_rule.clone());
+    };
+
+    let entry_id = if entry.starts_with("rule:") {
+        entry.to_string()
+    } else {
+        format!("rule:{}.{}", ir.grammar.name, entry)
+    };
+
+    let exists = ir.syntax.rules.iter().any(|rule| rule.id == entry_id);
+    if !exists {
+        bail!("entry rule not found: {entry}");
+    }
+
+    Ok(Some(entry_id))
+}

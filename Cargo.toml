@@ -1,0 +1,28 @@
+[package]
+name = "ehwaz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+regex-automata = { version = "0.4", features = ["dfa-build", "dfa-search", "syntax", "unicode"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+prettyplease = "0.2"
+proc-macro2 = "1"
+quote = "1"
+sha2 = "0.10"
+syn = { version = "2", features = ["full", "extra-traits"] }
+thiserror = "2"
+
+[dev-dependencies]
+criterion = "0.5"
+insta = "1"
+pretty_assertions = "1"
+tempfile = "3"
+
+[[bench]]
+name = "lexer_match"
+harness = false

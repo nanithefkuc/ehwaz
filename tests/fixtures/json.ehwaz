@@ -1,0 +1,20 @@
+%grammar Json
+%start value
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+value = object
+      | array
+      | STRING
+      | NUMBER
+      | "true"
+      | "false"
+      | "null"
+
+object = "{" (pair ("," pair)*)? "}"
+pair   = STRING ":" value
+array  = "[" (value ("," value)*)? "]"
+
+STRING = /"(?:[^"\\]|\\.)*"/

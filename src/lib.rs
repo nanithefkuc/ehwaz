@@ -1,0 +1,10 @@
+pub mod analyze;
+pub mod backend;
+pub mod canonical;
+pub mod cli;
+pub mod dfa_compiler;
+pub mod lexer;
+pub mod lower;
+pub mod parser;
+pub mod pipeline;
+pub mod util;
