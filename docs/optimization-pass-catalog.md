@@ -357,7 +357,7 @@ lookahead and simplifying branch prediction.
 
 ---
 
-- [ ] ### Pass A4 — Tail-Call to Loop Conversion
+- [x] ### Pass A4 — Tail-Call to Loop Conversion
 
 **Handler:** `analyze::analyzer` (rewrites `Expr` trees; requires
 re-analysis afterward).

@@ -2,7 +2,10 @@ use super::decisions::{Conflict, DecisionBuilder, detect_conflicts};
 use super::diagnostics::DiagnosticCollector;
 use super::first_follow::FirstFollow;
 use super::left_recursion::LeftRecursionDetector;
-use crate::canonical::ir::{Decision, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis};
+use crate::canonical::finalize::finalize;
+use crate::canonical::ir::{
+    Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Grammar analyzer: computes FIRST/FOLLOW, decisions, and diagnostics.
@@ -22,11 +25,29 @@ impl Analyzer {
         let cycles = lr_detector.detect(&ir.syntax.rules);
 
         // Build decisions, bumping k automatically if configured.
-        let (effective_k, all_decisions, conflicts) = if !cycles.is_empty() {
+        let (mut effective_k, mut all_decisions, mut conflicts) = if !cycles.is_empty() {
             (0, Vec::new(), Vec::new())
         } else {
             build_decisions_with_k_bumping(&mut first_follow, &ir)
         };
+
+        // Pass A4 — Tail-Call to Loop Conversion.
+        if cycles.is_empty() {
+            let mut id_allocator = AnalyzerExprIdAllocator::default();
+            let changed = convert_tail_calls_to_repeat_loops(&mut ir, &mut id_allocator);
+            if changed {
+                // Tree rewrites invalidate dependencies/fingerprints and analysis.
+                finalize(&mut ir);
+                first_follow = FirstFollow::new();
+                first_follow.compute(&ir.syntax.rules);
+
+                let (new_effective_k, new_decisions, new_conflicts) =
+                    build_decisions_with_k_bumping(&mut first_follow, &ir);
+                effective_k = new_effective_k;
+                all_decisions = new_decisions;
+                conflicts = new_conflicts;
+            }
+        }
 
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();
@@ -100,6 +121,118 @@ impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Default)]
+struct AnalyzerExprIdAllocator {
+    counter: usize,
+}
+
+impl AnalyzerExprIdAllocator {
+    fn next_id(&mut self, base: &str, suffix: &str) -> String {
+        self.counter += 1;
+        format!("{base}.{suffix}{}", self.counter)
+    }
+}
+
+fn convert_tail_calls_to_repeat_loops(
+    ir: &mut IrDocument,
+    id_allocator: &mut AnalyzerExprIdAllocator,
+) -> bool {
+    let mut changed = false;
+
+    for rule in &mut ir.syntax.rules {
+        changed |= rewrite_rule_tail_call_to_loop(rule.id.as_str(), &mut rule.expr, id_allocator);
+    }
+
+    changed
+}
+
+fn rewrite_rule_tail_call_to_loop(
+    rule_id: &str,
+    expr: &mut Expr,
+    id_allocator: &mut AnalyzerExprIdAllocator,
+) -> bool {
+    if expr.kind != "alternative" || expr.arms.len() != 2 {
+        return false;
+    }
+
+    let (recursive_idx, base_idx) = if is_tail_recursive_arm(&expr.arms[0], rule_id) {
+        (0usize, 1usize)
+    } else if is_tail_recursive_arm(&expr.arms[1], rule_id) {
+        (1usize, 0usize)
+    } else {
+        return false;
+    };
+
+    let recursive_arm = &expr.arms[recursive_idx];
+    let base_arm = &expr.arms[base_idx];
+
+    if references_rule(base_arm, rule_id) {
+        return false;
+    }
+
+    let prefix_items = &recursive_arm.items[..recursive_arm.items.len() - 1];
+    if prefix_items.is_empty() {
+        return false;
+    }
+
+    if prefix_items
+        .iter()
+        .any(|item| references_rule(item, rule_id))
+    {
+        return false;
+    }
+
+    let repeat_body = if prefix_items.len() == 1 {
+        prefix_items[0].clone()
+    } else {
+        Expr::sequence(
+            id_allocator.next_id(&expr.id, "a4.prefix"),
+            prefix_items.to_vec(),
+        )
+    };
+
+    let repeat_expr = Expr::repeat(
+        id_allocator.next_id(&expr.id, "a4.repeat"),
+        0,
+        None,
+        repeat_body,
+    );
+
+    let new_expr = Expr::sequence(
+        id_allocator.next_id(&expr.id, "a4.seq"),
+        vec![base_arm.clone(), repeat_expr],
+    );
+
+    *expr = new_expr;
+    true
+}
+
+fn is_tail_recursive_arm(arm: &Expr, rule_id: &str) -> bool {
+    if arm.kind != "sequence" || arm.items.is_empty() {
+        return false;
+    }
+
+    let Some(last) = arm.items.last() else {
+        return false;
+    };
+
+    last.kind == "rule" && last.ref_id.as_deref() == Some(rule_id)
+}
+
+fn references_rule(expr: &Expr, rule_id: &str) -> bool {
+    if expr.kind == "rule" && expr.ref_id.as_deref() == Some(rule_id) {
+        return true;
+    }
+
+    expr.items.iter().any(|item| references_rule(item, rule_id))
+        || expr.arms.iter().any(|arm| references_rule(arm, rule_id))
+        || expr
+            .body
+            .as_ref()
+            .map(|body| references_rule(body, rule_id))
+            .unwrap_or(false)
 }
 
 /// Build decisions for the grammar, automatically increasing lookahead length
@@ -240,6 +373,46 @@ mod tests {
             .canonicalize(surface)
             .unwrap();
         Analyzer::new().analyze(ir)
+    }
+
+    #[test]
+    fn pass_a4_converts_tail_recursive_alternative_to_repeat() {
+        let mut ir = IrDocument::new("Loop");
+        ir.grammar.start_rule = Some("rule:Loop.tail".to_string());
+        ir.syntax.rules.push(crate::canonical::ir::RuleDef {
+            id: "rule:Loop.tail".to_string(),
+            name: "tail".to_string(),
+            expr: Expr::alternative(
+                "expr:Loop.tail.root",
+                vec![
+                    Expr::sequence(
+                        "expr:Loop.tail.rec",
+                        vec![
+                            Expr::terminal("expr:Loop.tail.comma", "term:Loop.COMMA"),
+                            Expr::rule("expr:Loop.tail.self", "rule:Loop.tail"),
+                        ],
+                    ),
+                    Expr::empty("expr:Loop.tail.base"),
+                ],
+            ),
+            annotations: Vec::new(),
+            fingerprint: String::new(),
+        });
+
+        let analyzed = Analyzer::new().analyze(ir);
+        let tail = analyzed
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "tail")
+            .expect("tail rule missing");
+
+        assert_eq!(tail.expr.kind, "sequence");
+        assert_eq!(tail.expr.items.len(), 2);
+        assert_eq!(tail.expr.items[0].kind, "empty");
+        assert_eq!(tail.expr.items[1].kind, "repeat");
+        assert_eq!(tail.expr.items[1].min, 0);
+        assert_eq!(tail.expr.items[1].max, None);
     }
 
     #[test]
