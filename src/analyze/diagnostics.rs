@@ -108,6 +108,23 @@ impl DiagnosticCollector {
         });
     }
 
+    pub fn add_dead_arm(&mut self, grammar_name: &str, decision_id: &str, arm_expr_id: &str) {
+        self.counter += 1;
+        self.diagnostics.push(Diagnostic {
+            id: format!("diag:{grammar_name}.dead_arm.{}", self.counter),
+            kind: "dead_arm".to_string(),
+            severity: "warning".to_string(),
+            decision: Some(decision_id.to_string()),
+            lookahead_k: None,
+            conflicting_arms: vec![arm_expr_id.to_string()],
+            witness: Vec::new(),
+            message: format!(
+                "Alternative arm '{arm_expr_id}' can never be selected and was pruned."
+            ),
+            suggestions: vec![],
+        });
+    }
+
     pub fn into_diagnostics(self) -> Vec<Diagnostic> {
         self.diagnostics
     }

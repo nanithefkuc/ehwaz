@@ -33,7 +33,7 @@ These are shared requirements that several passes depend on. They must be
 in place before the passes that reference them can be implemented
 correctly.
 
-### Structural equality for `Expr`
+- [x] ### Structural equality for `Expr`
 
 Several passes need to decide whether two `Expr` subtrees are *the same
 expression* (C4's spirit, and critically A2's common-prefix detection and
@@ -61,7 +61,7 @@ correct basis for any future deduplication pass. Implement and unit-test
 it before those passes. C1/C2/C3 do **not** need it (they branch on
 `kind` alone), and C4 keys on literal text rather than `Expr` identity.
 
-### Fingerprint and dependency freeze point
+- [x] ### Fingerprint and dependency freeze point
 
 `build_dependencies` and `compute_fingerprints` run once, at the end of
 `Canonicalizer::canonicalize`, over the final tree. Today the analyzer
@@ -91,7 +91,7 @@ These passes run inside `Canonicalizer::canonicalize`. C4 fires earliest
 C1/C3/C2 run after `process_rules` and before `build_dependencies` /
 `compute_fingerprints`.
 
-### Pass C4 — Identical Literal Deduplication
+- [x] ### Pass C4 — Identical Literal Deduplication
 
 **Handler:** `canonical::canonicalizer` (already implemented in
 `collect_anonymous_literals`; runs *before* `process_rules`).
@@ -122,7 +122,7 @@ behavior, duplicating lexer entries and DFA states.
 
 ---
 
-### Pass C1 — Empty Node Elimination
+- [x] ### Pass C1 — Empty Node Elimination
 
 **Handler:** `canonical::canonicalizer` (post-processing pass after
 `process_rules`).
@@ -158,7 +158,7 @@ if it does not, C1 is dead code.
 
 ---
 
-### Pass C3 — Nested Sequence Flattening
+- [x] ### Pass C3 — Nested Sequence Flattening
 
 **Handler:** `canonical::canonicalizer` (post-processing pass after
 `process_rules`).
@@ -187,7 +187,7 @@ single flat sequence of ops.
 
 ---
 
-### Pass C2 — Singleton Alternative Unwrap
+- [x] ### Pass C2 — Singleton Alternative Unwrap
 
 **Handler:** `canonical::canonicalizer` (post-processing pass after
 `process_rules`).
@@ -243,7 +243,7 @@ fully-rewritten shape.
 > affected rules" below should be read as "re-run the global analysis";
 > chasing an affected-rules closure is not worth the fragility.
 
-### Pass A1 — Dead Arm Pruning
+- [x] ### Pass A1 — Dead Arm Pruning
 
 **Handler:** `analyze::analyzer` (after `build_decisions_with_k_bumping`,
 before `compute_reachable_rules`).
@@ -287,7 +287,7 @@ reports and reduces generated code.
 
 ---
 
-### Pass A2 — Common Prefix Factoring
+- [x] ### Pass A2 — Common Prefix Factoring
 
 **Handler:** `analyze::analyzer` (rewrites `Expr` trees; requires
 re-analysis afterward).
@@ -357,7 +357,7 @@ lookahead and simplifying branch prediction.
 
 ---
 
-### Pass A4 — Tail-Call to Loop Conversion
+- [x] ### Pass A4 — Tail-Call to Loop Conversion
 
 **Handler:** `analyze::analyzer` (rewrites `Expr` trees; requires
 re-analysis afterward).
@@ -414,7 +414,7 @@ function-call overhead per element.
 
 ---
 
-### Pass A5 — Trivial Rule Inlining
+- [x] ### Pass A5 — Trivial Rule Inlining
 
 **Handler:** `analyze::analyzer` (rewrites call sites and removes rules;
 requires a dependency + fingerprint recompute afterward).
@@ -459,7 +459,7 @@ call and the rule method body.
 
 ---
 
-### Pass A3 — Single-Token Switch Annotation
+- [x] ### Pass A3 — Single-Token Switch Annotation
 
 **Handler:** `analyze::analyzer` (annotation only; runs **last**, after
 all tree rewrites).
@@ -513,7 +513,7 @@ These passes run within `Lowerer::lower`, transforming the analyzed
 lowering; L4 is a global post-pass that runs after every `ParserUnit` body
 exists.
 
-### Pass L1 — Fused Token Operations
+- [x] ### Pass L1 — Fused Token Operations
 
 **Handler:** `lower::lower` (within `lower_expr`).
 
@@ -553,7 +553,7 @@ terminal consumed.
 
 ---
 
-### Pass L2 — Redundant Error Elimination
+- [x] ### Pass L2 — Redundant Error Elimination
 
 **Handler:** `lower::lower` (within `lower_alternative`).
 
@@ -591,7 +591,7 @@ dead code in the backend — the error path is statically unreachable.
 
 ---
 
-### Pass L3 — Empty-Rule Skip
+- [x] ### Pass L3 — Empty-Rule Skip
 
 **Handler:** `lower::lower` (within `lower_rule`).
 
@@ -626,7 +626,7 @@ useless function entry/exit overhead.
 
 ---
 
-### Pass L4 — Adjacent CST Node Collapse
+- [x] ### Pass L4 — Adjacent CST Node Collapse
 
 **Handler:** `lower::lower` (global post-pass after all units are lowered).
 

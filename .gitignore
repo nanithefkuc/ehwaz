@@ -3,3 +3,6 @@
 /benches
 /bench-results
 /scripts
+/ir.json
+/manifest.json
+/parser.rs

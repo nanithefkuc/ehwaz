@@ -156,10 +156,10 @@ impl RustBackend {
                  pub start: usize,\n\
                  pub end: usize,\n\
              }}\n\n\
-             #[derive(Debug, Clone)]\n\
-             pub struct Token {{\n\
+             #[derive(Debug, Clone, Copy)]\n\
+                 pub struct Token<'a> {{\n\
                  pub kind: TokenKind,\n\
-                 pub text: String,\n\
+                 pub text: &'a str,\n\
                  pub span: Span,\n\
              }}\n"
         );
@@ -299,7 +299,7 @@ impl RustBackend {
              {specs}\
                     Self {{ input, specs }}\n\
                  }}\n\n\
-                 pub fn tokenize(&self) -> ParseResult<Vec<Token>> {{\n\
+                 pub fn tokenize(&self) -> ParseResult<Vec<Token<'a>>> {{\n\
                      let mut tokens = Vec::new();\n\
                      let mut pos = 0usize;\n\
             \
@@ -357,7 +357,7 @@ impl RustBackend {
                          }}\n\
             \
 \
-                         let text = self.input[pos..pos + best_len].to_string();\n\
+                         let text = &self.input[pos..pos + best_len];\n\
                          let token = Token {{\n\
                              kind: best_kind,\n\
                              text,\n\
@@ -376,7 +376,7 @@ impl RustBackend {
 \
                      tokens.push(Token {{\n\
                          kind: TokenKind::Eof,\n\
-                         text: String::new(),\n\
+                         text: \"\",\n\
                          span: Span {{\n\
                              start: self.input.len(),\n\
                              end: self.input.len(),\n\
@@ -475,7 +475,7 @@ impl RustBackend {
              {specs}\
                     Self {{ input, specs }}\n\
                  }}\n\n\
-                 pub fn tokenize(&self) -> ParseResult<Vec<Token>> {{\n\
+                 pub fn tokenize(&self) -> ParseResult<Vec<Token<'a>>> {{\n\
                      let mut tokens = Vec::new();\n\
                      let mut pos = 0usize;\n\
             \
@@ -533,7 +533,7 @@ impl RustBackend {
                          }}\n\
             \
 \
-                         let text = self.input[pos..pos + best_len].to_string();\n\
+                         let text = &self.input[pos..pos + best_len];\n\
                          let token = Token {{\n\
                              kind: best_kind,\n\
                              text,\n\
@@ -552,7 +552,7 @@ impl RustBackend {
 \
                      tokens.push(Token {{\n\
                          kind: TokenKind::Eof,\n\
-                         text: String::new(),\n\
+                         text: \"\",\n\
                          span: Span {{\n\
                              start: self.input.len(),\n\
                              end: self.input.len(),\n\
@@ -586,28 +586,78 @@ impl ParseError {
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
-#[derive(Debug, Clone)]
-pub struct CstNode {
-    pub kind: String,
-    pub children: Vec<CstNode>,
-    pub token: Option<Token>,
+/// Index of a node within a `Cst` arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(pub u32);
+
+/// A single CST node.
+///
+/// Child links are stored as a `(children_start, children_len)` range into the
+/// owning `Cst`'s flat child-index arena rather than as an owned `Vec`. This
+/// keeps `CstNode` free of heap-owning fields, so dropping a whole tree is two
+/// trivial `Vec` deallocations with no recursive `Drop`.
+#[derive(Debug, Clone, Copy)]
+pub struct CstNode<'a> {
+    pub kind: &'static str,
+    pub token: Option<Token<'a>>,
+    children_start: u32,
+    children_len: u32,
 }
 
-impl CstNode {
-    fn branch(kind: impl Into<String>) -> Self {
+impl<'a> CstNode<'a> {
+    fn branch(kind: &'static str) -> Self {
         Self {
-            kind: kind.into(),
-            children: Vec::new(),
+            kind,
             token: None,
+            children_start: 0,
+            children_len: 0,
         }
     }
 
-    fn leaf(token: Token) -> Self {
+    fn leaf(token: Token<'a>) -> Self {
         Self {
-            kind: token.kind.as_str().to_string(),
-            children: Vec::new(),
+            kind: token.kind.as_str(),
             token: Some(token),
+            children_start: 0,
+            children_len: 0,
         }
+    }
+
+    pub fn child_count(&self) -> usize {
+        self.children_len as usize
+    }
+}
+
+/// A parsed concrete syntax tree backed by flat arenas.
+///
+/// All nodes live in a single `nodes` arena and all parent->child links live in
+/// a single `child_indices` arena, so the entire tree is freed in one shot.
+/// Navigate the tree via [`Cst::root`], [`Cst::node`], and [`Cst::children`].
+#[derive(Debug, Clone)]
+pub struct Cst<'a> {
+    nodes: Vec<CstNode<'a>>,
+    child_indices: Vec<u32>,
+    root: NodeId,
+}
+
+impl<'a> Cst<'a> {
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub fn node(&self, id: NodeId) -> &CstNode<'a> {
+        &self.nodes[id.0 as usize]
+    }
+
+    pub fn kind(&self, id: NodeId) -> &'static str {
+        self.nodes[id.0 as usize].kind
+    }
+
+    pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let node = &self.nodes[id.0 as usize];
+        let start = node.children_start as usize;
+        let end = start + node.children_len as usize;
+        self.child_indices[start..end].iter().copied().map(NodeId)
     }
 }";
 
@@ -636,7 +686,7 @@ impl CstNode {
                     syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
                 let rule_label = &unit.rule;
                 quote! {
-                    pub fn #method_ident(&mut self) -> ParseResult<CstNode> {
+                    pub fn #method_ident(&mut self) -> ParseResult<Cst<'a>> {
                         self.reset_cst();
                         self.#impl_ident()?;
                         self.take_root(#rule_label)
@@ -686,35 +736,41 @@ impl CstNode {
 
         let source = format!(
             "#[derive(Debug)]
-pub struct Parser {{
-    tokens: Vec<Token>,
+pub struct Parser<'a> {{
+    tokens: Vec<Token<'a>>,
     position: usize,
-    node_stack: Vec<CstNode>,
-    root: Option<CstNode>,
+    nodes: Vec<CstNode<'a>>,
+    child_indices: Vec<u32>,
+    pending: Vec<u32>,
+    open: Vec<(&'static str, u32)>,
 }}
 
-impl Parser {{
-    pub fn from_source(input: &str) -> ParseResult<Self> {{
+impl<'a> Parser<'a> {{
+    pub fn from_source(input: &'a str) -> ParseResult<Self> {{
         let lexer = Lexer::new(input);
         let tokens = lexer.tokenize()?;
         Ok(Self::new(tokens))
     }}
 
-    pub fn new(tokens: Vec<Token>) -> Self {{
+    pub fn new(tokens: Vec<Token<'a>>) -> Self {{
         Self {{
             tokens,
             position: 0,
-            node_stack: Vec::new(),
-            root: None,
+            nodes: Vec::new(),
+            child_indices: Vec::new(),
+            pending: Vec::new(),
+            open: Vec::new(),
         }}
     }}
 
     fn reset_cst(&mut self) {{
-        self.node_stack.clear();
-        self.root = None;
+        self.nodes.clear();
+        self.child_indices.clear();
+        self.pending.clear();
+        self.open.clear();
     }}
 
-    fn peek(&self) -> &Token {{
+    fn peek(&self) -> &Token<'a> {{
         &self.tokens[self.position]
     }}
 
@@ -735,42 +791,56 @@ impl Parser {{
         self.peek_kind() == TokenKind::Eof
     }}
 
-    fn bump(&mut self) -> Token {{
-        let token = self.tokens[self.position].clone();
+    fn bump(&mut self) -> Token<'a> {{
+        let token = self.tokens[self.position];
         self.position += 1;
         token
     }}
 
-    fn start_node(&mut self, kind: &str) {{
-        self.node_stack.push(CstNode::branch(kind));
+    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{
+        let id = self.nodes.len() as u32;
+        self.nodes.push(node);
+        id
+    }}
+
+    fn start_node(&mut self, kind: &'static str) {{
+        self.open.push((kind, self.pending.len() as u32));
     }}
 
     fn finish_node(&mut self) -> ParseResult<()> {{
-        let node = self.node_stack.pop().ok_or_else(|| {{
+        let (kind, mark) = self.open.pop().ok_or_else(|| {{
             ParseError::new(
                 \"internal parser error: finish_node with empty stack\".to_string(),
                 self.peek().span.start,
                 self.peek().span.end,
             )
         }})?;
+        let mark = mark as usize;
 
-        if let Some(parent) = self.node_stack.last_mut() {{
-            parent.children.push(node);
-        }} else {{
-            self.root = Some(node);
-        }}
+        // Flatten this node's children into a contiguous range of the child arena.
+        let children_start = self.child_indices.len() as u32;
+        self.child_indices.extend_from_slice(&self.pending[mark..]);
+        let children_len = (self.pending.len() - mark) as u32;
+        self.pending.truncate(mark);
+
+        let mut node = CstNode::branch(kind);
+        node.children_start = children_start;
+        node.children_len = children_len;
+        let id = self.push_node(node);
+        self.pending.push(id);
 
         Ok(())
     }}
 
     fn emit_token(&mut self, _token_id: &str) {{}}
 
-    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token> {{
-        let current = self.peek().clone();
+    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{
+        let current = *self.peek();
         if current.kind == expected {{
             let consumed = self.bump();
-            if let Some(parent) = self.node_stack.last_mut() {{
-                parent.children.push(CstNode::leaf(consumed.clone()));
+            if !self.open.is_empty() {{
+                let id = self.push_node(CstNode::leaf(consumed));
+                self.pending.push(id);
             }}
             Ok(consumed)
         }} else {{
@@ -787,14 +857,18 @@ impl Parser {{
         ParseError::new(message.to_string(), token.span.start, token.span.end)
     }}
 
-    fn take_root(&mut self, fallback_kind: &str) -> ParseResult<CstNode> {{
-        if let Some(root) = self.root.take() {{
-            Ok(root)
-        }} else if let Some(node) = self.node_stack.pop() {{
-            Ok(node)
+    fn take_root(&mut self, fallback_kind: &'static str) -> ParseResult<Cst<'a>> {{
+        let root = if let Some(&last) = self.pending.last() {{
+            NodeId(last)
         }} else {{
-            Ok(CstNode::branch(fallback_kind))
-        }}
+            NodeId(self.push_node(CstNode::branch(fallback_kind)))
+        }};
+
+        Ok(Cst {{
+            nodes: std::mem::take(&mut self.nodes),
+            child_indices: std::mem::take(&mut self.child_indices),
+            root,
+        }})
     }}
 
     {entry_str}
@@ -841,7 +915,7 @@ impl Parser {{
         );
 
         quote! {
-            pub fn parse(&mut self) -> ParseResult<CstNode> {
+            pub fn parse(&mut self) -> ParseResult<Cst<'a>> {
                 self.reset_cst();
                 self.#impl_ident()?;
                 if !self.is_eof() {
@@ -1030,7 +1104,7 @@ fn emit_single_op(
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             quote! { self.emit_token(#terminal_id); }
         }
-        "expect" => {
+        "expect" | "match_token" => {
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             if let Some(kind) = terminal_map.get(terminal_id) {
                 let kind_ident = syn::Ident::new(kind, proc_macro2::Span::call_site());

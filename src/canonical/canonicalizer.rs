@@ -1,7 +1,9 @@
+use super::finalize::finalize;
 use super::ir::{
-    Expr, Import, ImportProvider, IrDocument, Lexicon, RuleDef, SourceInfo, Span, Symbol,
-    SymbolOrigin, TerminalDef,
+    Expr, Import, ImportProvider, IrDocument, RuleDef, SourceInfo, Span, Symbol, SymbolOrigin,
+    TerminalDef,
 };
+use super::passes::run_to_fixpoint;
 use super::stdlib::find_std_terminal;
 use crate::dfa_compiler::compiler::{DfaCompileError, compile_dfa};
 use crate::dfa_compiler::dense::extract_dfa;
@@ -10,7 +12,7 @@ use crate::parser::surface::{
     GrammarFile, ImportArg, Rule as SurfaceRule, Terminal as SurfaceTerminal,
 };
 use crate::util::fingerprint::fingerprint_str;
-use crate::util::id::{expr_id, grammar_id, rule_id, terminal_id};
+use crate::util::id::{expr_id, rule_id, terminal_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -67,6 +69,22 @@ impl Canonicalizer {
     }
 
     pub fn canonicalize(&self, surface: GrammarFile) -> Result<IrDocument, CanonicalizeError> {
+        self.canonicalize_internal(surface, true)
+    }
+
+    /// Canonicalize without running optimization passes (C1..C4).
+    pub fn canonicalize_without_passes(
+        &self,
+        surface: GrammarFile,
+    ) -> Result<IrDocument, CanonicalizeError> {
+        self.canonicalize_internal(surface, false)
+    }
+
+    fn canonicalize_internal(
+        &self,
+        surface: GrammarFile,
+        run_passes: bool,
+    ) -> Result<IrDocument, CanonicalizeError> {
         let grammar_name = self.resolve_grammar_name(&surface);
         let mut doc = IrDocument::new(&grammar_name);
 
@@ -95,14 +113,19 @@ impl Canonicalizer {
         // Process local rule definitions.
         ctx.process_rules(&surface.rules)?;
 
+        // Run canonicalizer optimization passes (C1, C3, C2) to fixpoint.
+        if run_passes {
+            ctx.run_optimization_passes();
+        }
+
         // Resolve %start if present.
         ctx.resolve_start_rule()?;
 
-        // Build dependency graph.
-        ctx.build_dependencies();
+        // `ctx` borrows `doc` mutably; drop it before the shared finalize step.
+        drop(ctx);
 
-        // Compute fingerprints.
-        ctx.compute_fingerprints();
+        // Recompute dependency graph and fingerprints after all canonicalization.
+        finalize(&mut doc);
 
         Ok(doc)
     }
@@ -673,59 +696,8 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    fn build_dependencies(&mut self) {
-        let grammar_name = self.doc.grammar.name.clone();
-
-        for rule in &self.doc.syntax.rules {
-            let mut deps = BTreeSet::new();
-            collect_expr_deps(&rule.expr, &mut deps);
-            self.doc
-                .dependencies
-                .insert(rule.id.clone(), deps.into_iter().collect());
-        }
-
-        // Lexer dependencies.
-        let lexer_deps: Vec<String> = self
-            .doc
-            .lexicon
-            .terminals
-            .iter()
-            .map(|t| t.id.clone())
-            .collect();
-        self.doc
-            .dependencies
-            .insert(format!("lexer:{grammar_name}.default"), lexer_deps);
-    }
-
-    fn compute_fingerprints(&mut self) {
-        let grammar_name = self.doc.grammar.name.clone();
-
-        // Terminal fingerprints.
-        for terminal in &mut self.doc.lexicon.terminals {
-            let fingerprint = fingerprint_terminal(terminal);
-            terminal.fingerprint = fingerprint.clone();
-            self.doc
-                .fingerprints
-                .insert(terminal.id.clone(), fingerprint);
-        }
-
-        // Rule fingerprints.
-        for rule in &mut self.doc.syntax.rules {
-            let fingerprint = fingerprint_rule(rule);
-            rule.fingerprint = fingerprint.clone();
-            self.doc.fingerprints.insert(rule.id.clone(), fingerprint);
-        }
-
-        // Lexer fingerprint.
-        let lexer_id = format!("lexer:{grammar_name}.default");
-        let lexer_fingerprint = fingerprint_lexer(&self.doc.lexicon);
-        self.doc.fingerprints.insert(lexer_id, lexer_fingerprint);
-
-        // Grammar fingerprint.
-        let grammar_fingerprint = fingerprint_grammar(self.doc);
-        self.doc
-            .fingerprints
-            .insert(grammar_id(&grammar_name), grammar_fingerprint);
+    fn run_optimization_passes(&mut self) {
+        run_to_fixpoint(&mut self.doc.syntax.rules, &self.doc.grammar.name);
     }
 }
 
@@ -785,42 +757,6 @@ fn collect_literals(expr: &SurfaceExpr, literals: &mut BTreeSet<String>) {
         }
         SurfaceExprKind::Annotation(_, _, body) => {
             collect_literals(body, literals);
-        }
-        _ => {}
-    }
-}
-
-fn collect_expr_deps(expr: &Expr, deps: &mut BTreeSet<String>) {
-    match expr.kind.as_str() {
-        "terminal" => {
-            if let Some(ref_id) = &expr.ref_id {
-                deps.insert(ref_id.clone());
-            }
-        }
-        "rule" => {
-            if let Some(ref_id) = &expr.ref_id {
-                deps.insert(ref_id.clone());
-            }
-        }
-        "sequence" => {
-            for item in &expr.items {
-                collect_expr_deps(item, deps);
-            }
-        }
-        "alternative" => {
-            for arm in &expr.arms {
-                collect_expr_deps(arm, deps);
-            }
-        }
-        "repeat" => {
-            if let Some(body) = &expr.body {
-                collect_expr_deps(body, deps);
-            }
-        }
-        "annotation" => {
-            if let Some(body) = &expr.body {
-                collect_expr_deps(body, deps);
-            }
         }
         _ => {}
     }
@@ -902,125 +838,6 @@ fn literal_id_suffix(value: &str) -> String {
     }
 }
 
-fn fingerprint_terminal(terminal: &TerminalDef) -> String {
-    let mut data = String::new();
-    data.push_str(&terminal.kind);
-    if let Some(value) = &terminal.value {
-        data.push_str(";value=");
-        data.push_str(value);
-    }
-    if let Some(pattern) = &terminal.pattern {
-        data.push_str(";pattern=");
-        data.push_str(pattern);
-    }
-    for flag in &terminal.flags {
-        data.push_str(";flag=");
-        data.push_str(flag);
-    }
-    data.push_str(";priority=");
-    data.push_str(&terminal.priority.to_string());
-    data.push_str(";skip=");
-    data.push_str(&terminal.skip.to_string());
-    data.push_str(";anonymous=");
-    data.push_str(&terminal.anonymous.to_string());
-    fingerprint_str(data)
-}
-
-fn fingerprint_rule(rule: &RuleDef) -> String {
-    let mut data = String::new();
-    data.push_str(&rule.name);
-    data.push(';');
-    append_expr_fingerprint(&rule.expr, &mut data);
-    fingerprint_str(data)
-}
-
-fn append_expr_fingerprint(expr: &Expr, data: &mut String) {
-    data.push_str(&expr.kind);
-    data.push(':');
-    if let Some(ref_id) = &expr.ref_id {
-        data.push_str(ref_id);
-    }
-    for item in &expr.items {
-        data.push('[');
-        append_expr_fingerprint(item, data);
-        data.push(']');
-    }
-    for arm in &expr.arms {
-        data.push('(');
-        append_expr_fingerprint(arm, data);
-        data.push(')');
-    }
-    if let Some(body) = &expr.body {
-        data.push('{');
-        append_expr_fingerprint(body, data);
-        data.push('}');
-    }
-    if let Some(annotation) = &expr.annotation {
-        data.push_str(";ann=");
-        data.push_str(&annotation.name);
-        for arg in &annotation.args {
-            data.push_str(";arg=");
-            data.push_str(arg);
-        }
-    }
-    data.push_str(";min=");
-    data.push_str(&expr.min.to_string());
-    data.push_str(";max=");
-    data.push_str(
-        &expr
-            .max
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| "null".to_string()),
-    );
-}
-
-fn fingerprint_lexer(lexicon: &Lexicon) -> String {
-    let mut data = String::new();
-    data.push_str(&lexicon.match_policy.primary);
-    data.push(';');
-    data.push_str(&lexicon.match_policy.tie_breaker);
-    for terminal in &lexicon.terminals {
-        data.push_str(";term=");
-        data.push_str(&terminal.fingerprint);
-    }
-    for skip in &lexicon.skip {
-        data.push_str(";skip=");
-        data.push_str(skip);
-    }
-    fingerprint_str(data)
-}
-
-fn fingerprint_grammar(doc: &IrDocument) -> String {
-    let mut data = String::new();
-    data.push_str(&doc.grammar.name);
-    data.push_str(";version=");
-    data.push_str(&doc.grammar.version.to_string());
-
-    for import in &doc.imports {
-        data.push_str(";import=");
-        data.push_str(&import.source);
-    }
-
-    for (id, symbol) in &doc.symbols {
-        data.push_str(";symbol=");
-        data.push_str(id);
-        data.push(':');
-        data.push_str(&symbol.kind);
-    }
-
-    for terminal in &doc.lexicon.terminals {
-        data.push_str(";terminal=");
-        data.push_str(&terminal.fingerprint);
-    }
-
-    for rule in &doc.syntax.rules {
-        data.push_str(";rule=");
-        data.push_str(&rule.fingerprint);
-    }
-
-    fingerprint_str(data)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,6 +878,180 @@ factor = NUMBER | "(" expr ")"
                 .terminals
                 .iter()
                 .any(|t| t.anonymous && t.value == Some("+".to_string()))
+        );
+    }
+
+    #[test]
+    fn identical_literal_deduplicated_across_rules() {
+        let source = r#"
+            %grammar Dup
+            %start a
+
+            a = "x" b
+            b = "x" c
+            c = "x"
+        "#;
+
+        let doc = canonicalize(source).unwrap();
+
+        // Exactly one anonymous terminal should be generated for "x".
+        let x_terminals: Vec<_> = doc
+            .lexicon
+            .terminals
+            .iter()
+            .filter(|t| t.anonymous && t.value == Some("x".to_string()))
+            .collect();
+        assert_eq!(x_terminals.len(), 1);
+
+        // Every reference to "x" in every rule body must share that terminal ID.
+        let x_id = &x_terminals[0].id;
+        for rule in &doc.syntax.rules {
+            assert_all_terminal_refs_eq(&rule.expr, x_id);
+        }
+    }
+
+    fn assert_all_terminal_refs_eq(expr: &Expr, expected: &str) {
+        if expr.kind == "terminal" {
+            assert_eq!(expr.ref_id.as_deref(), Some(expected));
+        }
+        for item in &expr.items {
+            assert_all_terminal_refs_eq(item, expected);
+        }
+        for arm in &expr.arms {
+            assert_all_terminal_refs_eq(arm, expected);
+        }
+        if let Some(body) = &expr.body {
+            assert_all_terminal_refs_eq(body, expected);
+        }
+    }
+
+    #[test]
+    fn pass_c3_flattens_nested_sequences_in_rule_root() {
+        let source = r#"
+%grammar Flatten
+%start expr
+
+expr = (("a" "b") "c")
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|rule| rule.name == "expr")
+            .expect("expr rule missing");
+
+        assert_eq!(expr_rule.expr.kind, "sequence");
+        assert_eq!(expr_rule.expr.items.len(), 3);
+        assert!(
+            expr_rule
+                .expr
+                .items
+                .iter()
+                .all(|item| item.kind != "sequence"),
+            "C3 should flatten nested sequences at rule root"
+        );
+    }
+
+    #[test]
+    fn pass_c3_flattens_nested_sequences_in_descendants() {
+        let source = r#"
+%grammar FlattenNested
+%start expr
+
+expr = (("a" "b") "c") | "d"
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|rule| rule.name == "expr")
+            .expect("expr rule missing");
+
+        assert_eq!(expr_rule.expr.kind, "alternative");
+        let first_arm = expr_rule
+            .expr
+            .arms
+            .first()
+            .expect("alternative should have first arm");
+
+        assert_eq!(first_arm.kind, "sequence");
+        assert_eq!(first_arm.items.len(), 3);
+        assert!(
+            first_arm.items.iter().all(|item| item.kind != "sequence"),
+            "C3 should flatten nested sequences under alternatives"
+        );
+    }
+
+    #[test]
+    fn pass_c2_unwraps_singleton_alternative_at_rule_root() {
+        let mut surface = GrammarFile::default();
+        surface.rules.push(Rule {
+            name: "entry".to_string(),
+            expr: SurfaceExpr::alternative(
+                vec![SurfaceExpr::rule("item", Span::new(0, 4))],
+                Span::new(0, 4),
+            ),
+            span: Span::new(0, 4),
+        });
+        surface.rules.push(Rule {
+            name: "item".to_string(),
+            expr: SurfaceExpr::empty(Span::new(5, 5)),
+            span: Span::new(5, 5),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap();
+        let entry = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "entry")
+            .expect("entry rule missing");
+
+        assert_eq!(entry.expr.kind, "rule");
+        assert_eq!(entry.expr.ref_id.as_deref(), Some("rule:Test.item"));
+    }
+
+    #[test]
+    fn pass_c2_unwraps_singleton_alternative_in_descendants() {
+        let mut surface = GrammarFile::default();
+        surface.rules.push(Rule {
+            name: "entry".to_string(),
+            expr: SurfaceExpr::sequence(
+                vec![
+                    SurfaceExpr::string_literal("a", Span::new(0, 1)),
+                    SurfaceExpr::alternative(
+                        vec![SurfaceExpr::string_literal("b", Span::new(2, 3))],
+                        Span::new(2, 3),
+                    ),
+                ],
+                Span::new(0, 3),
+            ),
+            span: Span::new(0, 3),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap();
+        let entry = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "entry")
+            .expect("entry rule missing");
+
+        assert_eq!(entry.expr.kind, "sequence");
+        assert_eq!(entry.expr.items.len(), 2);
+        assert!(
+            entry
+                .expr
+                .items
+                .iter()
+                .all(|item| item.kind != "alternative"),
+            "C2 should unwrap singleton alternatives nested under other nodes"
         );
     }
 

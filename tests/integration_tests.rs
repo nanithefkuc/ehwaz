@@ -41,7 +41,7 @@ edition = "2024"
 fn main() {{
     let mut parser = generated::Parser::from_source(\"{}\").expect(\"lex+init parser failed\");
     let cst = parser.parse().expect(\"parse failed\");
-    assert!(!cst.children.is_empty(), \"expected CST children\");
+    assert!(cst.node(cst.root()).child_count() > 0, \"expected CST children\");
 }}
 ",
         parser_path.display(),
