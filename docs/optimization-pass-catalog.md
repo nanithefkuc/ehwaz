@@ -414,7 +414,7 @@ function-call overhead per element.
 
 ---
 
-- [ ] ### Pass A5 — Trivial Rule Inlining
+- [x] ### Pass A5 — Trivial Rule Inlining
 
 **Handler:** `analyze::analyzer` (rewrites call sites and removes rules;
 requires a dependency + fingerprint recompute afterward).
