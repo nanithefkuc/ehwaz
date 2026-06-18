@@ -2,7 +2,10 @@ use super::decisions::{Conflict, DecisionBuilder, detect_conflicts};
 use super::diagnostics::DiagnosticCollector;
 use super::first_follow::FirstFollow;
 use super::left_recursion::LeftRecursionDetector;
-use crate::canonical::ir::{Decision, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis};
+use crate::canonical::finalize::finalize;
+use crate::canonical::ir::{
+    Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Grammar analyzer: computes FIRST/FOLLOW, decisions, and diagnostics.
@@ -22,11 +25,29 @@ impl Analyzer {
         let cycles = lr_detector.detect(&ir.syntax.rules);
 
         // Build decisions, bumping k automatically if configured.
-        let (effective_k, all_decisions, conflicts) = if !cycles.is_empty() {
+        let (mut effective_k, mut all_decisions, mut conflicts) = if !cycles.is_empty() {
             (0, Vec::new(), Vec::new())
         } else {
             build_decisions_with_k_bumping(&mut first_follow, &ir)
         };
+
+        // Pass A5 — Trivial Rule Inlining.
+        if cycles.is_empty() {
+            let mut id_allocator = AnalyzerExprIdAllocator::default();
+            let changed = inline_trivial_rules(&mut ir, &mut id_allocator, MAX_INLINE_CALLERS);
+            if changed {
+                // Rule/call-site rewrites invalidate dependencies/fingerprints and analysis.
+                finalize(&mut ir);
+                first_follow = FirstFollow::new();
+                first_follow.compute(&ir.syntax.rules);
+
+                let (new_effective_k, new_decisions, new_conflicts) =
+                    build_decisions_with_k_bumping(&mut first_follow, &ir);
+                effective_k = new_effective_k;
+                all_decisions = new_decisions;
+                conflicts = new_conflicts;
+            }
+        }
 
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();
@@ -100,6 +121,120 @@ impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+const MAX_INLINE_CALLERS: usize = 5;
+
+#[derive(Debug, Default)]
+struct AnalyzerExprIdAllocator {
+    counter: usize,
+}
+
+impl AnalyzerExprIdAllocator {
+    fn next_id(&mut self, base: &str, suffix: &str) -> String {
+        self.counter += 1;
+        format!("{base}.{suffix}{}", self.counter)
+    }
+}
+
+fn inline_trivial_rules(
+    ir: &mut IrDocument,
+    id_allocator: &mut AnalyzerExprIdAllocator,
+    max_inline_callers: usize,
+) -> bool {
+    let start_rule = ir.grammar.start_rule.as_deref();
+
+    let mut call_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rule in &ir.syntax.rules {
+        collect_rule_ref_counts(&rule.expr, &mut call_counts);
+    }
+
+    let trivial_rules: BTreeMap<String, String> = ir
+        .syntax
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            let terminal_id = rule.expr.ref_id.as_ref()?;
+            if rule.expr.kind != "terminal" {
+                return None;
+            }
+            if Some(rule.id.as_str()) == start_rule {
+                return None;
+            }
+            if call_counts.get(&rule.id).copied().unwrap_or(0) > max_inline_callers {
+                return None;
+            }
+            Some((rule.id.clone(), terminal_id.clone()))
+        })
+        .collect();
+
+    if trivial_rules.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+
+    for rule in &mut ir.syntax.rules {
+        changed |= inline_rule_refs_in_expr(&mut rule.expr, &trivial_rules, id_allocator);
+    }
+
+    if changed {
+        ir.syntax
+            .rules
+            .retain(|rule| !trivial_rules.contains_key(&rule.id));
+        for rule_id in trivial_rules.keys() {
+            ir.symbols.remove(rule_id);
+        }
+    }
+
+    changed
+}
+
+fn collect_rule_ref_counts(expr: &Expr, counts: &mut BTreeMap<String, usize>) {
+    if expr.kind == "rule"
+        && let Some(rule_id) = &expr.ref_id
+    {
+        *counts.entry(rule_id.clone()).or_insert(0) += 1;
+    }
+
+    for item in &expr.items {
+        collect_rule_ref_counts(item, counts);
+    }
+    for arm in &expr.arms {
+        collect_rule_ref_counts(arm, counts);
+    }
+    if let Some(body) = &expr.body {
+        collect_rule_ref_counts(body, counts);
+    }
+}
+
+fn inline_rule_refs_in_expr(
+    expr: &mut Expr,
+    trivial_rules: &BTreeMap<String, String>,
+    id_allocator: &mut AnalyzerExprIdAllocator,
+) -> bool {
+    let mut changed = false;
+
+    if expr.kind == "rule"
+        && let Some(rule_id) = &expr.ref_id
+        && let Some(terminal_id) = trivial_rules.get(rule_id)
+    {
+        let new_expr = Expr::terminal(id_allocator.next_id(&expr.id, "a5.inlined"), terminal_id);
+        *expr = new_expr;
+        return true;
+    }
+
+    for item in &mut expr.items {
+        changed |= inline_rule_refs_in_expr(item, trivial_rules, id_allocator);
+    }
+    for arm in &mut expr.arms {
+        changed |= inline_rule_refs_in_expr(arm, trivial_rules, id_allocator);
+    }
+    if let Some(body) = expr.body.as_mut() {
+        changed |= inline_rule_refs_in_expr(body, trivial_rules, id_allocator);
+    }
+
+    changed
 }
 
 /// Build decisions for the grammar, automatically increasing lookahead length
@@ -240,6 +375,47 @@ mod tests {
             .canonicalize(surface)
             .unwrap();
         Analyzer::new().analyze(ir)
+    }
+
+    #[test]
+    fn pass_a5_inlines_trivial_rule_and_removes_definition() {
+        let source = r#"
+            %grammar Inline
+            %start s
+            %skip WHITESPACE
+
+            s = semicolon
+            semicolon = ";"
+
+            WHITESPACE = /[ \t\n]+/
+        "#;
+
+        let ir = analyze(source);
+
+        let start_rule = ir
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "s")
+            .expect("start rule missing");
+
+        assert_eq!(start_rule.expr.kind, "terminal");
+        assert!(
+            start_rule
+                .expr
+                .ref_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("term:Inline."))
+        );
+
+        assert!(
+            ir.syntax.rules.iter().all(|r| r.name != "semicolon"),
+            "A5 should remove inlined trivial rule definitions"
+        );
+        assert!(
+            !ir.symbols.contains_key("rule:Inline.semicolon"),
+            "A5 should remove inlined trivial rule symbols"
+        );
     }
 
     #[test]
