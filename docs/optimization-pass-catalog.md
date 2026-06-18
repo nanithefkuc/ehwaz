@@ -553,7 +553,7 @@ terminal consumed.
 
 ---
 
-- [ ] ### Pass L2 — Redundant Error Elimination
+- [x] ### Pass L2 — Redundant Error Elimination
 
 **Handler:** `lower::lower` (within `lower_alternative`).
 
