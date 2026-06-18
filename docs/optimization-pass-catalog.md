@@ -122,7 +122,7 @@ behavior, duplicating lexer entries and DFA states.
 
 ---
 
-- [ ] ### Pass C1 — Empty Node Elimination
+- [x] ### Pass C1 — Empty Node Elimination
 
 **Handler:** `canonical::canonicalizer` (post-processing pass after
 `process_rules`).

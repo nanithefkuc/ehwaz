@@ -3,6 +3,7 @@ use super::ir::{
     Expr, Import, ImportProvider, IrDocument, RuleDef, SourceInfo, Span, Symbol, SymbolOrigin,
     TerminalDef,
 };
+use super::passes::run_to_fixpoint;
 use super::stdlib::find_std_terminal;
 use crate::dfa_compiler::compiler::{DfaCompileError, compile_dfa};
 use crate::dfa_compiler::dense::extract_dfa;
@@ -95,6 +96,9 @@ impl Canonicalizer {
 
         // Process local rule definitions.
         ctx.process_rules(&surface.rules)?;
+
+        // Run canonicalizer optimization passes (C1, C3, C2) to fixpoint.
+        ctx.run_optimization_passes();
 
         // Resolve %start if present.
         ctx.resolve_start_rule()?;
@@ -672,6 +676,10 @@ impl<'a> Context<'a> {
             return Err(CanonicalizeError::UndefinedStartRule(start_id.clone()));
         }
         Ok(())
+    }
+
+    fn run_optimization_passes(&mut self) {
+        run_to_fixpoint(&mut self.doc.syntax.rules, &self.doc.grammar.name);
     }
 }
 
