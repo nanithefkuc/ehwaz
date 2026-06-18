@@ -459,7 +459,7 @@ call and the rule method body.
 
 ---
 
-- [ ] ### Pass A3 — Single-Token Switch Annotation
+- [x] ### Pass A3 — Single-Token Switch Annotation
 
 **Handler:** `analyze::analyzer` (annotation only; runs **last**, after
 all tree rewrites).
