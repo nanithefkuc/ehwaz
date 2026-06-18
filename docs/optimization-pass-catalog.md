@@ -187,7 +187,7 @@ single flat sequence of ops.
 
 ---
 
-- [ ] ### Pass C2 — Singleton Alternative Unwrap
+- [x] ### Pass C2 — Singleton Alternative Unwrap
 
 **Handler:** `canonical::canonicalizer` (post-processing pass after
 `process_rules`).

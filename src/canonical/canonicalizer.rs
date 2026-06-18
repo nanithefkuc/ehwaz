@@ -576,39 +576,6 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// Pass C3 — flatten nested `sequence` expressions in-place.
-    fn flatten_nested_sequences(&mut self) {
-        for rule in &mut self.doc.syntax.rules {
-            Self::flatten_nested_sequences_expr(&mut rule.expr);
-        }
-    }
-
-    fn flatten_nested_sequences_expr(expr: &mut Expr) {
-        for item in &mut expr.items {
-            Self::flatten_nested_sequences_expr(item);
-        }
-
-        for arm in &mut expr.arms {
-            Self::flatten_nested_sequences_expr(arm);
-        }
-
-        if let Some(body) = expr.body.as_mut() {
-            Self::flatten_nested_sequences_expr(body);
-        }
-
-        if expr.kind == "sequence" && expr.items.iter().any(|item| item.kind == "sequence") {
-            let mut flattened = Vec::new();
-            for item in std::mem::take(&mut expr.items) {
-                if item.kind == "sequence" {
-                    flattened.extend(item.items);
-                } else {
-                    flattened.push(item);
-                }
-            }
-            expr.items = flattened;
-        }
-    }
-
     fn normalize_expr(
         &mut self,
         expr: &SurfaceExpr,
@@ -996,6 +963,77 @@ expr = (("a" "b") "c") | "d"
         assert!(
             first_arm.items.iter().all(|item| item.kind != "sequence"),
             "C3 should flatten nested sequences under alternatives"
+        );
+    }
+
+    #[test]
+    fn pass_c2_unwraps_singleton_alternative_at_rule_root() {
+        let mut surface = GrammarFile::default();
+        surface.rules.push(Rule {
+            name: "entry".to_string(),
+            expr: SurfaceExpr::alternative(
+                vec![SurfaceExpr::rule("item", Span::new(0, 4))],
+                Span::new(0, 4),
+            ),
+            span: Span::new(0, 4),
+        });
+        surface.rules.push(Rule {
+            name: "item".to_string(),
+            expr: SurfaceExpr::empty(Span::new(5, 5)),
+            span: Span::new(5, 5),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap();
+        let entry = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "entry")
+            .expect("entry rule missing");
+
+        assert_eq!(entry.expr.kind, "rule");
+        assert_eq!(entry.expr.ref_id.as_deref(), Some("rule:Test.item"));
+    }
+
+    #[test]
+    fn pass_c2_unwraps_singleton_alternative_in_descendants() {
+        let mut surface = GrammarFile::default();
+        surface.rules.push(Rule {
+            name: "entry".to_string(),
+            expr: SurfaceExpr::sequence(
+                vec![
+                    SurfaceExpr::string_literal("a", Span::new(0, 1)),
+                    SurfaceExpr::alternative(
+                        vec![SurfaceExpr::string_literal("b", Span::new(2, 3))],
+                        Span::new(2, 3),
+                    ),
+                ],
+                Span::new(0, 3),
+            ),
+            span: Span::new(0, 3),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap();
+        let entry = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "entry")
+            .expect("entry rule missing");
+
+        assert_eq!(entry.expr.kind, "sequence");
+        assert_eq!(entry.expr.items.len(), 2);
+        assert!(
+            entry
+                .expr
+                .items
+                .iter()
+                .all(|item| item.kind != "alternative"),
+            "C2 should unwrap singleton alternatives nested under other nodes"
         );
     }
 
