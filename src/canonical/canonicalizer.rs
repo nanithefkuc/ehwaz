@@ -576,6 +576,39 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    /// Pass C3 — flatten nested `sequence` expressions in-place.
+    fn flatten_nested_sequences(&mut self) {
+        for rule in &mut self.doc.syntax.rules {
+            Self::flatten_nested_sequences_expr(&mut rule.expr);
+        }
+    }
+
+    fn flatten_nested_sequences_expr(expr: &mut Expr) {
+        for item in &mut expr.items {
+            Self::flatten_nested_sequences_expr(item);
+        }
+
+        for arm in &mut expr.arms {
+            Self::flatten_nested_sequences_expr(arm);
+        }
+
+        if let Some(body) = expr.body.as_mut() {
+            Self::flatten_nested_sequences_expr(body);
+        }
+
+        if expr.kind == "sequence" && expr.items.iter().any(|item| item.kind == "sequence") {
+            let mut flattened = Vec::new();
+            for item in std::mem::take(&mut expr.items) {
+                if item.kind == "sequence" {
+                    flattened.extend(item.items);
+                } else {
+                    flattened.push(item);
+                }
+            }
+            expr.items = flattened;
+        }
+    }
+
     fn normalize_expr(
         &mut self,
         expr: &SurfaceExpr,
@@ -905,6 +938,65 @@ factor = NUMBER | "(" expr ")"
         if let Some(body) = &expr.body {
             assert_all_terminal_refs_eq(body, expected);
         }
+    }
+
+    #[test]
+    fn pass_c3_flattens_nested_sequences_in_rule_root() {
+        let source = r#"
+%grammar Flatten
+%start expr
+
+expr = (("a" "b") "c")
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|rule| rule.name == "expr")
+            .expect("expr rule missing");
+
+        assert_eq!(expr_rule.expr.kind, "sequence");
+        assert_eq!(expr_rule.expr.items.len(), 3);
+        assert!(
+            expr_rule
+                .expr
+                .items
+                .iter()
+                .all(|item| item.kind != "sequence"),
+            "C3 should flatten nested sequences at rule root"
+        );
+    }
+
+    #[test]
+    fn pass_c3_flattens_nested_sequences_in_descendants() {
+        let source = r#"
+%grammar FlattenNested
+%start expr
+
+expr = (("a" "b") "c") | "d"
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|rule| rule.name == "expr")
+            .expect("expr rule missing");
+
+        assert_eq!(expr_rule.expr.kind, "alternative");
+        let first_arm = expr_rule
+            .expr
+            .arms
+            .first()
+            .expect("alternative should have first arm");
+
+        assert_eq!(first_arm.kind, "sequence");
+        assert_eq!(first_arm.items.len(), 3);
+        assert!(
+            first_arm.items.iter().all(|item| item.kind != "sequence"),
+            "C3 should flatten nested sequences under alternatives"
+        );
     }
 
     #[test]
