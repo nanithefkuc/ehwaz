@@ -96,6 +96,9 @@ impl Canonicalizer {
         // Process local rule definitions.
         ctx.process_rules(&surface.rules)?;
 
+        // Pass C2 — Singleton Alternative Unwrap.
+        ctx.unwrap_singleton_alternatives();
+
         // Resolve %start if present.
         ctx.resolve_start_rule()?;
 
@@ -572,6 +575,36 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    /// Pass C2 — unwrap `alternative` expressions that have exactly one arm.
+    fn unwrap_singleton_alternatives(&mut self) {
+        for rule in &mut self.doc.syntax.rules {
+            Self::unwrap_singleton_alternatives_expr(&mut rule.expr);
+        }
+    }
+
+    fn unwrap_singleton_alternatives_expr(expr: &mut Expr) {
+        for item in &mut expr.items {
+            Self::unwrap_singleton_alternatives_expr(item);
+        }
+
+        for arm in &mut expr.arms {
+            Self::unwrap_singleton_alternatives_expr(arm);
+        }
+
+        if let Some(body) = expr.body.as_mut() {
+            Self::unwrap_singleton_alternatives_expr(body);
+        }
+
+        while expr.kind == "alternative" && expr.arms.len() == 1 {
+            // Replace the alternative node with its only arm.
+            let mut only_arm = expr
+                .arms
+                .pop()
+                .expect("singleton alternative must have one arm");
+            std::mem::swap(expr, &mut only_arm);
+        }
+    }
+
     fn normalize_expr(
         &mut self,
         expr: &SurfaceExpr,
@@ -852,6 +885,77 @@ factor = NUMBER | "(" expr ")"
                 .terminals
                 .iter()
                 .any(|t| t.anonymous && t.value == Some("+".to_string()))
+        );
+    }
+
+    #[test]
+    fn pass_c2_unwraps_singleton_alternative_at_rule_root() {
+        let mut surface = GrammarFile::default();
+        surface.rules.push(Rule {
+            name: "entry".to_string(),
+            expr: SurfaceExpr::alternative(
+                vec![SurfaceExpr::rule("item", Span::new(0, 4))],
+                Span::new(0, 4),
+            ),
+            span: Span::new(0, 4),
+        });
+        surface.rules.push(Rule {
+            name: "item".to_string(),
+            expr: SurfaceExpr::empty(Span::new(5, 5)),
+            span: Span::new(5, 5),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap();
+        let entry = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "entry")
+            .expect("entry rule missing");
+
+        assert_eq!(entry.expr.kind, "rule");
+        assert_eq!(entry.expr.ref_id.as_deref(), Some("rule:Test.item"));
+    }
+
+    #[test]
+    fn pass_c2_unwraps_singleton_alternative_in_descendants() {
+        let mut surface = GrammarFile::default();
+        surface.rules.push(Rule {
+            name: "entry".to_string(),
+            expr: SurfaceExpr::sequence(
+                vec![
+                    SurfaceExpr::string_literal("a", Span::new(0, 1)),
+                    SurfaceExpr::alternative(
+                        vec![SurfaceExpr::string_literal("b", Span::new(2, 3))],
+                        Span::new(2, 3),
+                    ),
+                ],
+                Span::new(0, 3),
+            ),
+            span: Span::new(0, 3),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap();
+        let entry = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "entry")
+            .expect("entry rule missing");
+
+        assert_eq!(entry.expr.kind, "sequence");
+        assert_eq!(entry.expr.items.len(), 2);
+        assert!(
+            entry
+                .expr
+                .items
+                .iter()
+                .all(|item| item.kind != "alternative"),
+            "C2 should unwrap singleton alternatives nested under other nodes"
         );
     }
 
