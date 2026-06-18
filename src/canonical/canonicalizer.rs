@@ -1065,6 +1065,50 @@ factor = NUMBER | "(" expr ")"
     }
 
     #[test]
+    fn identical_literal_deduplicated_across_rules() {
+        let source = r#"
+            %grammar Dup
+            %start a
+
+            a = "x" b
+            b = "x" c
+            c = "x"
+        "#;
+
+        let doc = canonicalize(source).unwrap();
+
+        // Exactly one anonymous terminal should be generated for "x".
+        let x_terminals: Vec<_> = doc
+            .lexicon
+            .terminals
+            .iter()
+            .filter(|t| t.anonymous && t.value == Some("x".to_string()))
+            .collect();
+        assert_eq!(x_terminals.len(), 1);
+
+        // Every reference to "x" in every rule body must share that terminal ID.
+        let x_id = &x_terminals[0].id;
+        for rule in &doc.syntax.rules {
+            assert_all_terminal_refs_eq(&rule.expr, x_id);
+        }
+    }
+
+    fn assert_all_terminal_refs_eq(expr: &Expr, expected: &str) {
+        if expr.kind == "terminal" {
+            assert_eq!(expr.ref_id.as_deref(), Some(expected));
+        }
+        for item in &expr.items {
+            assert_all_terminal_refs_eq(item, expected);
+        }
+        for arm in &expr.arms {
+            assert_all_terminal_refs_eq(arm, expected);
+        }
+        if let Some(body) = &expr.body {
+            assert_all_terminal_refs_eq(body, expected);
+        }
+    }
+
+    #[test]
     fn grammar_name_from_filename() {
         let source = "expr = NUMBER; NUMBER = /[0-9]+/;";
         let surface = Parser::new().parse(source).unwrap();
