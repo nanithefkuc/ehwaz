@@ -287,7 +287,7 @@ reports and reduces generated code.
 
 ---
 
-- [ ] ### Pass A2 — Common Prefix Factoring
+- [x] ### Pass A2 — Common Prefix Factoring
 
 **Handler:** `analyze::analyzer` (rewrites `Expr` trees; requires
 re-analysis afterward).

@@ -2,7 +2,11 @@ use super::decisions::{Conflict, DecisionBuilder, detect_conflicts};
 use super::diagnostics::DiagnosticCollector;
 use super::first_follow::FirstFollow;
 use super::left_recursion::LeftRecursionDetector;
-use crate::canonical::ir::{Decision, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis};
+use crate::canonical::expr_eq::expr_structural_eq;
+use crate::canonical::finalize::finalize;
+use crate::canonical::ir::{
+    Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Grammar analyzer: computes FIRST/FOLLOW, decisions, and diagnostics.
@@ -22,11 +26,30 @@ impl Analyzer {
         let cycles = lr_detector.detect(&ir.syntax.rules);
 
         // Build decisions, bumping k automatically if configured.
-        let (effective_k, all_decisions, conflicts) = if !cycles.is_empty() {
+        let (mut effective_k, mut all_decisions, mut conflicts) = if !cycles.is_empty() {
             (0, Vec::new(), Vec::new())
         } else {
             build_decisions_with_k_bumping(&mut first_follow, &ir)
         };
+
+        // Pass A2 — Common Prefix Factoring.
+        if cycles.is_empty() {
+            let mut id_allocator = AnalyzerExprIdAllocator::default();
+            let changed = factor_common_terminal_prefixes(&mut ir, &mut id_allocator);
+            if changed {
+                // Tree rewrites invalidate dependencies/fingerprints and all
+                // analysis products; recompute globally.
+                finalize(&mut ir);
+                first_follow = FirstFollow::new();
+                first_follow.compute(&ir.syntax.rules);
+
+                let (new_effective_k, new_decisions, new_conflicts) =
+                    build_decisions_with_k_bumping(&mut first_follow, &ir);
+                effective_k = new_effective_k;
+                all_decisions = new_decisions;
+                conflicts = new_conflicts;
+            }
+        }
 
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();
@@ -100,6 +123,121 @@ impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Default)]
+struct AnalyzerExprIdAllocator {
+    counter: usize,
+}
+
+impl AnalyzerExprIdAllocator {
+    fn next_id(&mut self, base: &str, suffix: &str) -> String {
+        self.counter += 1;
+        format!("{base}.{suffix}{}", self.counter)
+    }
+}
+
+fn factor_common_terminal_prefixes(
+    ir: &mut IrDocument,
+    id_allocator: &mut AnalyzerExprIdAllocator,
+) -> bool {
+    let mut changed = false;
+    for rule in &mut ir.syntax.rules {
+        changed |= factor_expr_common_terminal_prefixes(&mut rule.expr, id_allocator);
+    }
+    changed
+}
+
+fn factor_expr_common_terminal_prefixes(
+    expr: &mut Expr,
+    id_allocator: &mut AnalyzerExprIdAllocator,
+) -> bool {
+    let mut changed = false;
+
+    for item in &mut expr.items {
+        changed |= factor_expr_common_terminal_prefixes(item, id_allocator);
+    }
+    for arm in &mut expr.arms {
+        changed |= factor_expr_common_terminal_prefixes(arm, id_allocator);
+    }
+    if let Some(body) = expr.body.as_mut() {
+        changed |= factor_expr_common_terminal_prefixes(body, id_allocator);
+    }
+
+    if expr.kind != "alternative" || expr.arms.len() < 2 {
+        return changed;
+    }
+
+    let sequences_per_arm: Vec<Vec<Expr>> = expr.arms.iter().map(normalize_arm_items).collect();
+    let prefix_len = longest_common_terminal_prefix(&sequences_per_arm);
+    if prefix_len == 0 {
+        return changed;
+    }
+
+    let mut suffix_arms = Vec::new();
+    for mut items in sequences_per_arm {
+        let suffix_items = items.split_off(prefix_len);
+        let suffix_expr = if suffix_items.is_empty() {
+            Expr::empty(id_allocator.next_id(&expr.id, "a2.empty"))
+        } else if suffix_items.len() == 1 {
+            suffix_items.into_iter().next().expect("single suffix item")
+        } else {
+            Expr::sequence(id_allocator.next_id(&expr.id, "a2.suffix"), suffix_items)
+        };
+        suffix_arms.push(suffix_expr);
+    }
+
+    let prefix_items: Vec<Expr> = normalize_arm_items(&expr.arms[0])
+        .into_iter()
+        .take(prefix_len)
+        .collect();
+
+    let nested_alt = Expr::alternative(id_allocator.next_id(&expr.id, "a2.alt"), suffix_arms);
+    let replacement = Expr::sequence(
+        id_allocator.next_id(&expr.id, "a2.seq"),
+        prefix_items
+            .into_iter()
+            .chain(std::iter::once(nested_alt))
+            .collect(),
+    );
+
+    *expr = replacement;
+    true
+}
+
+fn normalize_arm_items(arm: &Expr) -> Vec<Expr> {
+    if arm.kind == "sequence" {
+        arm.items.clone()
+    } else {
+        vec![arm.clone()]
+    }
+}
+
+fn longest_common_terminal_prefix(arms: &[Vec<Expr>]) -> usize {
+    let Some(first_arm) = arms.first() else {
+        return 0;
+    };
+
+    let mut prefix_len = 0;
+    while let Some(candidate) = first_arm.get(prefix_len) {
+        if candidate.kind != "terminal" {
+            break;
+        }
+
+        let all_match = arms.iter().all(|arm| {
+            arm.get(prefix_len)
+                .map(|expr| expr.kind == "terminal" && expr_structural_eq(candidate, expr))
+                .unwrap_or(false)
+        });
+
+        if !all_match {
+            break;
+        }
+
+        prefix_len += 1;
+    }
+
+    prefix_len
 }
 
 /// Build decisions for the grammar, automatically increasing lookahead length
@@ -243,14 +381,48 @@ mod tests {
     }
 
     #[test]
+    fn pass_a2_factors_common_terminal_prefix_and_reduces_k() {
+        let source = r#"
+            %grammar Factored
+            %start s
+            %skip WHITESPACE
+
+            s = "a" "b"
+              | "a" "c"
+
+            WHITESPACE = /[ \t\n]+/
+        "#;
+
+        let ir = analyze(source);
+
+        assert_eq!(ir.analysis.grammar_class.effective_k, 1);
+
+        let rule = ir
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "s")
+            .expect("rule s missing");
+
+        assert_eq!(rule.expr.kind, "sequence");
+        assert_eq!(rule.expr.items.len(), 2);
+        assert_eq!(rule.expr.items[0].kind, "terminal");
+        assert_eq!(rule.expr.items[1].kind, "alternative");
+        assert_eq!(rule.expr.items[1].arms.len(), 2);
+    }
+
+    #[test]
     fn auto_k_bumps_to_ll2() {
         let source = r#"
             %grammar Two
             %start s
             %skip WHITESPACE
 
-            s = "a" "a" "b"
-              | "a" "b" "c"
+            s = p "b"
+              | q "c"
+
+            p = "a"
+            q = "a"
 
             WHITESPACE = /[ \t\n]+/
         "#;
