@@ -2,7 +2,10 @@ use super::decisions::{Conflict, DecisionBuilder, detect_conflicts};
 use super::diagnostics::DiagnosticCollector;
 use super::first_follow::FirstFollow;
 use super::left_recursion::LeftRecursionDetector;
-use crate::canonical::ir::{Decision, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis};
+use crate::canonical::finalize::finalize;
+use crate::canonical::ir::{
+    Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis, RuleDef,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Grammar analyzer: computes FIRST/FOLLOW, decisions, and diagnostics.
@@ -22,11 +25,33 @@ impl Analyzer {
         let cycles = lr_detector.detect(&ir.syntax.rules);
 
         // Build decisions, bumping k automatically if configured.
-        let (effective_k, all_decisions, conflicts) = if !cycles.is_empty() {
+        let (mut effective_k, mut all_decisions, mut conflicts) = if !cycles.is_empty() {
             (0, Vec::new(), Vec::new())
         } else {
             build_decisions_with_k_bumping(&mut first_follow, &ir)
         };
+
+        // Pass A1 — Dead Arm Pruning.
+        let mut pruned_dead_arms = Vec::new();
+        if cycles.is_empty() {
+            let prune_result =
+                prune_dead_alternative_arms(&mut ir, &first_follow, &mut all_decisions);
+            pruned_dead_arms = prune_result.pruned_arms;
+
+            if prune_result.changed {
+                // Recompute dependencies/fingerprints and rerun analysis globally
+                // after tree rewrites.
+                finalize(&mut ir);
+                first_follow = FirstFollow::new();
+                first_follow.compute(&ir.syntax.rules);
+
+                let (new_effective_k, new_decisions, new_conflicts) =
+                    build_decisions_with_k_bumping(&mut first_follow, &ir);
+                effective_k = new_effective_k;
+                all_decisions = new_decisions;
+                conflicts = new_conflicts;
+            }
+        }
 
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();
@@ -41,6 +66,9 @@ impl Analyzer {
                 conflict.conflicting_arm_exprs.clone(),
                 conflict.witnesses.clone(),
             );
+        }
+        for pruned in &pruned_dead_arms {
+            diagnostics.add_dead_arm(&ir.grammar.name, &pruned.decision_id, &pruned.arm_expr_id);
         }
 
         // Unreachable rules.
@@ -100,6 +128,153 @@ impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Clone)]
+struct PrunedDeadArm {
+    decision_id: String,
+    arm_expr_id: String,
+}
+
+#[derive(Debug, Default)]
+struct DeadArmPruneResult {
+    changed: bool,
+    pruned_arms: Vec<PrunedDeadArm>,
+}
+
+fn prune_dead_alternative_arms(
+    ir: &mut IrDocument,
+    first_follow: &FirstFollow,
+    decisions: &mut Vec<Decision>,
+) -> DeadArmPruneResult {
+    let mut result = DeadArmPruneResult::default();
+    let mut decisions_to_drop = Vec::new();
+
+    for (decision_idx, decision) in decisions.iter_mut().enumerate() {
+        if decision.kind != "alternative" {
+            continue;
+        }
+
+        let mut dead_arm_ids = BTreeSet::new();
+        for arm in &decision.arms {
+            if !arm.lookahead.is_empty() {
+                continue;
+            }
+
+            let Some(arm_expr) = find_expr_in_rules(&ir.syntax.rules, &arm.expr) else {
+                continue;
+            };
+
+            if !first_follow.expr_facts(arm_expr).nullable {
+                dead_arm_ids.insert(arm.expr.clone());
+                result.pruned_arms.push(PrunedDeadArm {
+                    decision_id: decision.id.clone(),
+                    arm_expr_id: arm.expr.clone(),
+                });
+            }
+        }
+
+        if dead_arm_ids.is_empty() {
+            continue;
+        }
+
+        result.changed = true;
+        decision
+            .arms
+            .retain(|arm| !dead_arm_ids.contains(&arm.expr));
+
+        if let Some(alternative) = find_expr_mut_in_rules(&mut ir.syntax.rules, &decision.expr)
+            && alternative.kind == "alternative"
+        {
+            alternative
+                .arms
+                .retain(|arm| !dead_arm_ids.contains(&arm.id));
+            if alternative.arms.len() == 1 {
+                let mut only_arm = alternative
+                    .arms
+                    .pop()
+                    .expect("singleton alternative must contain one arm");
+                std::mem::swap(alternative, &mut only_arm);
+                decisions_to_drop.push(decision_idx);
+            }
+        }
+    }
+
+    for idx in decisions_to_drop.into_iter().rev() {
+        decisions.remove(idx);
+    }
+
+    result
+}
+
+fn find_expr_in_rules<'a>(rules: &'a [RuleDef], expr_id: &str) -> Option<&'a Expr> {
+    for rule in rules {
+        if let Some(found) = find_expr_by_id(&rule.expr, expr_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_expr_by_id<'a>(expr: &'a Expr, expr_id: &str) -> Option<&'a Expr> {
+    if expr.id == expr_id {
+        return Some(expr);
+    }
+
+    for item in &expr.items {
+        if let Some(found) = find_expr_by_id(item, expr_id) {
+            return Some(found);
+        }
+    }
+
+    for arm in &expr.arms {
+        if let Some(found) = find_expr_by_id(arm, expr_id) {
+            return Some(found);
+        }
+    }
+
+    if let Some(body) = &expr.body
+        && let Some(found) = find_expr_by_id(body, expr_id)
+    {
+        return Some(found);
+    }
+
+    None
+}
+
+fn find_expr_mut_in_rules<'a>(rules: &'a mut [RuleDef], expr_id: &str) -> Option<&'a mut Expr> {
+    for rule in rules {
+        if let Some(found) = find_expr_mut_by_id(&mut rule.expr, expr_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_expr_mut_by_id<'a>(expr: &'a mut Expr, expr_id: &str) -> Option<&'a mut Expr> {
+    if expr.id == expr_id {
+        return Some(expr);
+    }
+
+    for item in &mut expr.items {
+        if let Some(found) = find_expr_mut_by_id(item, expr_id) {
+            return Some(found);
+        }
+    }
+
+    for arm in &mut expr.arms {
+        if let Some(found) = find_expr_mut_by_id(arm, expr_id) {
+            return Some(found);
+        }
+    }
+
+    if let Some(body) = expr.body.as_mut()
+        && let Some(found) = find_expr_mut_by_id(body, expr_id)
+    {
+        return Some(found);
+    }
+
+    None
 }
 
 /// Build decisions for the grammar, automatically increasing lookahead length
@@ -240,6 +415,50 @@ mod tests {
             .canonicalize(surface)
             .unwrap();
         Analyzer::new().analyze(ir)
+    }
+
+    #[test]
+    fn pass_a1_prunes_dead_arm_and_unwraps_singleton_alternative() {
+        let mut ir = IrDocument::new("Test");
+        ir.grammar.start_rule = Some("rule:Test.s".to_string());
+
+        ir.syntax.rules.push(RuleDef {
+            id: "rule:Test.s".to_string(),
+            name: "s".to_string(),
+            expr: Expr::alternative(
+                "expr:Test.s.root",
+                vec![
+                    Expr::terminal("expr:Test.s.alt0", "term:Test.a"),
+                    Expr {
+                        id: "expr:Test.s.alt1".to_string(),
+                        kind: "bogus".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            annotations: Vec::new(),
+            fingerprint: String::new(),
+        });
+
+        let analyzed = Analyzer::new().analyze(ir);
+
+        let root_expr = &analyzed.syntax.rules[0].expr;
+        assert_eq!(root_expr.kind, "terminal");
+        assert_eq!(root_expr.ref_id.as_deref(), Some("term:Test.a"));
+
+        assert!(
+            analyzed.analysis.decisions.is_empty(),
+            "singleton alternative should be unwrapped and decision removed"
+        );
+
+        assert!(
+            analyzed
+                .analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == "dead_arm" && d.severity == "warning"),
+            "A1 should emit warning diagnostics for pruned dead arms"
+        );
     }
 
     #[test]

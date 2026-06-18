@@ -243,7 +243,7 @@ fully-rewritten shape.
 > affected rules" below should be read as "re-run the global analysis";
 > chasing an affected-rules closure is not worth the fragility.
 
-- [ ] ### Pass A1 — Dead Arm Pruning
+- [x] ### Pass A1 — Dead Arm Pruning
 
 **Handler:** `analyze::analyzer` (after `build_decisions_with_k_bumping`,
 before `compute_reachable_rules`).
