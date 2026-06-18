@@ -109,6 +109,9 @@ impl Analyzer {
             }
         }
 
+        // Pass A3 — Single-Token Switch Annotation.
+        annotate_single_token_switches(&mut all_decisions, effective_k);
+
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();
         for cycle in &cycles {
@@ -650,6 +653,27 @@ fn inline_rule_refs_in_expr(
     changed
 }
 
+fn annotate_single_token_switches(decisions: &mut [Decision], effective_k: u32) {
+    if effective_k != 1 {
+        return;
+    }
+
+    for decision in decisions {
+        if decision.kind != "alternative" || decision.lookahead_k != 1 {
+            continue;
+        }
+
+        let all_single_token = decision
+            .arms
+            .iter()
+            .all(|arm| !arm.lookahead.is_empty() && arm.lookahead.iter().all(|seq| seq.len() == 1));
+
+        if all_single_token {
+            decision.kind = "switch".to_string();
+        }
+    }
+}
+
 /// Build decisions for the grammar, automatically increasing lookahead length
 /// `k` when `ParserType.auto_k` is enabled.
 ///
@@ -947,6 +971,30 @@ mod tests {
     }
 
     #[test]
+    fn pass_a3_marks_single_token_alternative_as_switch() {
+        let source = r#"
+            %grammar Switchy
+            %start s
+            %skip WHITESPACE
+
+            s = "a" | "b"
+
+            WHITESPACE = /[ \t\n]+/
+        "#;
+
+        let ir = analyze(source);
+        assert_eq!(ir.analysis.grammar_class.effective_k, 1);
+
+        assert!(
+            ir.analysis
+                .decisions
+                .iter()
+                .any(|d| d.kind == "switch" && d.lookahead_k == 1),
+            "A3 should classify eligible LL(1) alternative decisions as switch"
+        );
+    }
+
+    #[test]
     fn auto_k_bumps_to_ll2() {
         let source = r#"
             %grammar Two
@@ -969,6 +1017,10 @@ mod tests {
                 .diagnostics
                 .iter()
                 .all(|d| d.severity != "error")
+        );
+        assert!(
+            ir.analysis.decisions.iter().all(|d| d.kind != "switch"),
+            "A3 should not mark decisions as switch when effective_k != 1"
         );
     }
 
