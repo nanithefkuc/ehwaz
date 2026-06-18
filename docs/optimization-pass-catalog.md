@@ -91,7 +91,7 @@ These passes run inside `Canonicalizer::canonicalize`. C4 fires earliest
 C1/C3/C2 run after `process_rules` and before `build_dependencies` /
 `compute_fingerprints`.
 
-- [ ] ### Pass C4 — Identical Literal Deduplication
+- [x] ### Pass C4 — Identical Literal Deduplication
 
 **Handler:** `canonical::canonicalizer` (already implemented in
 `collect_anonymous_literals`; runs *before* `process_rules`).
