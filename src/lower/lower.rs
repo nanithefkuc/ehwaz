@@ -85,10 +85,7 @@ fn lower_expr(
         "empty" => Vec::new(),
         "terminal" => {
             let ref_id = expr.ref_id.as_ref().expect("terminal ref missing");
-            vec![
-                ParserOp::emit_token(ref_id.clone()),
-                ParserOp::expect(ref_id.clone()),
-            ]
+            vec![ParserOp::match_token(ref_id.clone())]
         }
         "rule" => {
             let ref_id = expr.ref_id.as_ref().expect("rule ref missing");
@@ -248,7 +245,8 @@ mod tests {
         let source = "%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;";
         let ir = lower(source);
         assert_eq!(ir.parser.units.len(), 1);
-        assert_eq!(ir.parser.units[0].body.len(), 4); // start_node, emit_token, expect, finish_node
+        assert_eq!(ir.parser.units[0].body.len(), 3); // start_node, match_token, finish_node
+        assert_eq!(ir.parser.units[0].body[1].op, "match_token");
     }
 
     #[test]

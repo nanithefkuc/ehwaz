@@ -513,7 +513,7 @@ These passes run within `Lowerer::lower`, transforming the analyzed
 lowering; L4 is a global post-pass that runs after every `ParserUnit` body
 exists.
 
-- [ ] ### Pass L1 — Fused Token Operations
+- [x] ### Pass L1 — Fused Token Operations
 
 **Handler:** `lower::lower` (within `lower_expr`).
 

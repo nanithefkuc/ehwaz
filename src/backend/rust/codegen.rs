@@ -1030,7 +1030,7 @@ fn emit_single_op(
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             quote! { self.emit_token(#terminal_id); }
         }
-        "expect" => {
+        "expect" | "match_token" => {
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             if let Some(kind) = terminal_map.get(terminal_id) {
                 let kind_ident = syn::Ident::new(kind, proc_macro2::Span::call_site());
