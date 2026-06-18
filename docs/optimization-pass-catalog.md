@@ -591,7 +591,7 @@ dead code in the backend — the error path is statically unreachable.
 
 ---
 
-- [ ] ### Pass L3 — Empty-Rule Skip
+- [x] ### Pass L3 — Empty-Rule Skip
 
 **Handler:** `lower::lower` (within `lower_rule`).
 
