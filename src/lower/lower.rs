@@ -143,7 +143,53 @@ fn lower_alternative(
 
     let choice_op = ParserOp::choice(decision.id.clone(), arms, expected.clone(), message.clone());
 
-    vec![choice_op, ParserOp::error(expected, message)]
+    if should_omit_choice_error(decision, ir) {
+        vec![choice_op]
+    } else {
+        vec![choice_op, ParserOp::error(expected, message)]
+    }
+}
+
+fn should_omit_choice_error(decision: &Decision, ir: &IrDocument) -> bool {
+    if ir
+        .analysis
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == "error")
+    {
+        return false;
+    }
+
+    // If any arm has epsilon lookahead, the choice is nullable-open.
+    if decision
+        .arms
+        .iter()
+        .any(|arm| arm.lookahead.iter().any(|seq| seq.is_empty()))
+    {
+        return false;
+    }
+
+    let all_terminals: BTreeSet<String> = ir
+        .lexicon
+        .terminals
+        .iter()
+        .map(|terminal| terminal.id.clone())
+        .collect();
+
+    if all_terminals.is_empty() {
+        return false;
+    }
+
+    let mut coverage = BTreeSet::new();
+    for arm in &decision.arms {
+        for seq in &arm.lookahead {
+            for token_id in seq {
+                coverage.insert(token_id.clone());
+            }
+        }
+    }
+
+    coverage == all_terminals
 }
 
 fn lower_repeat(
@@ -255,6 +301,36 @@ mod tests {
         let ir = lower(source);
         let unit = &ir.parser.units[0];
         assert!(unit.body.iter().any(|op| op.op == "choice"));
+    }
+
+    #[test]
+    fn pass_l2_omits_redundant_error_for_full_coverage_choice() {
+        let source = "%grammar Test; %start expr; expr = \"a\" | \"b\";";
+        let ir = lower(source);
+        let unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        assert!(unit.body.iter().any(|op| op.op == "choice"));
+        assert!(!unit.body.iter().any(|op| op.op == "error"));
+    }
+
+    #[test]
+    fn pass_l2_keeps_error_when_terminal_set_is_not_fully_covered() {
+        let source = "%grammar Test; %start expr; expr = \"a\" | \"b\"; EXTRA = /x/;";
+        let ir = lower(source);
+        let unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        assert!(unit.body.iter().any(|op| op.op == "choice"));
+        assert!(unit.body.iter().any(|op| op.op == "error"));
     }
 
     #[test]
