@@ -29,6 +29,8 @@ impl Lowerer {
             });
         }
 
+        collapse_adjacent_cst_nodes(&mut units);
+
         ir.parser = ParserSection {
             strategy: ParserStrategy {
                 family: "recursive_descent".to_string(),
@@ -187,6 +189,121 @@ fn find_expr_by_id<'a>(exprs: &'a [Expr], id: &str) -> Option<&'a Expr> {
     exprs.iter().find(|e| e.id == id)
 }
 
+fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>) {
+    loop {
+        let incoming_calls = build_incoming_call_counts(units);
+        let mut collapse: Option<(usize, usize)> = None;
+
+        for (caller_idx, caller) in units.iter().enumerate() {
+            if caller.body.len() != 3 {
+                continue;
+            }
+
+            let start_node = &caller.body[0];
+            let call = &caller.body[1];
+            let finish_node = &caller.body[2];
+
+            if start_node.op != "start_node" || call.op != "call" || finish_node.op != "finish_node"
+            {
+                continue;
+            }
+
+            let Some(callee_rule_id) = call.rule.as_ref() else {
+                continue;
+            };
+
+            if callee_rule_id == &caller.rule {
+                continue;
+            }
+
+            if incoming_calls.get(callee_rule_id).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+
+            let Some(callee_idx) = units.iter().position(|unit| unit.rule == *callee_rule_id)
+            else {
+                continue;
+            };
+
+            if callee_idx == caller_idx {
+                continue;
+            }
+
+            let callee = &units[callee_idx];
+            if callee.body.len() < 2 {
+                continue;
+            }
+            if callee.body.first().is_none_or(|op| op.op != "start_node")
+                || callee.body.last().is_none_or(|op| op.op != "finish_node")
+            {
+                continue;
+            }
+
+            let inner_ops = &callee.body[1..callee.body.len() - 1];
+            if contains_op(inner_ops, "choice") {
+                continue;
+            }
+
+            collapse = Some((caller_idx, callee_idx));
+            break;
+        }
+
+        let Some((caller_idx, callee_idx)) = collapse else {
+            break;
+        };
+
+        let caller_start = units[caller_idx].body[0].clone();
+        let caller_finish = units[caller_idx].body[2].clone();
+        let callee_inner = units[callee_idx].body[1..units[callee_idx].body.len() - 1].to_vec();
+
+        let mut rewritten = Vec::new();
+        rewritten.push(caller_start);
+        rewritten.extend(callee_inner);
+        rewritten.push(caller_finish);
+        units[caller_idx].body = rewritten;
+
+        units.remove(callee_idx);
+    }
+}
+
+fn build_incoming_call_counts(units: &[ParserUnit]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for unit in units {
+        count_calls_in_ops(&unit.body, &mut counts);
+    }
+    counts
+}
+
+fn count_calls_in_ops(ops: &[ParserOp], counts: &mut BTreeMap<String, usize>) {
+    for op in ops {
+        if op.op == "call" {
+            if let Some(rule_id) = &op.rule {
+                *counts.entry(rule_id.clone()).or_insert(0) += 1;
+            }
+        }
+
+        for arm in &op.arms {
+            count_calls_in_ops(&arm.do_ops, counts);
+        }
+    }
+}
+
+fn contains_op(ops: &[ParserOp], target: &str) -> bool {
+    for op in ops {
+        if op.op == target {
+            return true;
+        }
+
+        for arm in &op.arms {
+            if contains_op(&arm.do_ops, target) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn fingerprint_ops(ops: &[ParserOp]) -> String {
     let mut data = String::new();
     for op in ops {
@@ -270,5 +387,23 @@ mod tests {
             .find(|u| u.rule == "rule:Test.list")
             .unwrap();
         assert!(unit.body.iter().any(|op| op.op == "repeat"));
+    }
+
+    #[test]
+    fn pass_l4_collapses_single_use_wrapper_unit() {
+        let source = "%grammar Test; %start s; s = t; t = NUMBER; NUMBER = /[0-9]+/;";
+        let ir = lower(source);
+
+        assert!(!ir.parser.units.iter().any(|u| u.rule == "rule:Test.t"));
+
+        let s_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.s")
+            .expect("s parser unit missing");
+        assert!(!s_unit.body.iter().any(|op| op.op == "call"));
+        assert!(s_unit.body.iter().any(|op| op.op == "emit_token"));
+        assert!(s_unit.body.iter().any(|op| op.op == "expect"));
     }
 }
