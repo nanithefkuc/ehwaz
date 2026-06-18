@@ -4,9 +4,8 @@ use std::collections::HashMap;
 
 /// Run the canonicalizer optimization passes to a fixpoint.
 ///
-/// Currently this runs C1 (Empty Node Elimination). C3 and C2 will be added
-/// here as they are implemented, since the three passes interact and must be
-/// iterated until the tree stabilizes.
+/// Runs C1 (Empty Node Elimination), C3 (Nested Sequence Flattening), and
+/// C2 (Singleton Alternative Unwrap) to a fixpoint.
 pub fn run_to_fixpoint(rules: &mut [crate::canonical::ir::RuleDef], grammar_name: &str) -> bool {
     let mut counters: HashMap<String, usize> = HashMap::new();
     let mut any_changed = false;
@@ -19,13 +18,15 @@ pub fn run_to_fixpoint(rules: &mut [crate::canonical::ir::RuleDef], grammar_name
                 let counter = counters.entry(rule_name.clone()).or_insert(0);
                 *counter += 1;
                 let suffix = if *counter == 1 {
-                    "c1".to_string()
+                    "cfix".to_string()
                 } else {
-                    format!("c1_{counter}")
+                    format!("cfix_{counter}")
                 };
                 expr_id(grammar_name, &rule_name, &suffix)
             };
             changed |= eliminate_empty_nodes(&mut rule.expr, &mut next_id);
+            changed |= flatten_nested_sequences(&mut rule.expr);
+            changed |= unwrap_singleton_alternatives(&mut rule.expr);
         }
 
         if !changed {
@@ -75,6 +76,62 @@ where
         } else {
             expr.items = pruned;
         }
+        changed = true;
+    }
+
+    changed
+}
+
+/// C3 — Nested Sequence Flattening.
+pub fn flatten_nested_sequences(expr: &mut Expr) -> bool {
+    let mut changed = false;
+
+    for item in &mut expr.items {
+        changed |= flatten_nested_sequences(item);
+    }
+    for arm in &mut expr.arms {
+        changed |= flatten_nested_sequences(arm);
+    }
+    if let Some(body) = &mut expr.body {
+        changed |= flatten_nested_sequences(body);
+    }
+
+    if expr.kind == "sequence" && expr.items.iter().any(|item| item.kind == "sequence") {
+        let mut flattened = Vec::new();
+        for item in expr.items.drain(..) {
+            if item.kind == "sequence" {
+                flattened.extend(item.items);
+            } else {
+                flattened.push(item);
+            }
+        }
+        expr.items = flattened;
+        changed = true;
+    }
+
+    changed
+}
+
+/// C2 — Singleton Alternative Unwrap.
+pub fn unwrap_singleton_alternatives(expr: &mut Expr) -> bool {
+    let mut changed = false;
+
+    for item in &mut expr.items {
+        changed |= unwrap_singleton_alternatives(item);
+    }
+    for arm in &mut expr.arms {
+        changed |= unwrap_singleton_alternatives(arm);
+    }
+    if let Some(body) = &mut expr.body {
+        changed |= unwrap_singleton_alternatives(body);
+    }
+
+    while expr.kind == "alternative" && expr.arms.len() == 1 {
+        let mut only_arm = expr
+            .arms
+            .pop()
+            .expect("singleton alternative must contain one arm");
+        std::mem::swap(expr, &mut only_arm);
         changed = true;
     }
 

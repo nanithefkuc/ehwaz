@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn pass_l3_empty_rule_has_no_node_wrappers_and_callers_skip_call() {
-        let source = "%grammar Test; %start s; s = t; t = NUMBER; NUMBER = /[0-9]+/;";
+        let source = "%grammar Test; %start s; s = t; t = NUMBER NUMBER; NUMBER = /[0-9]+/;";
         let mut ir = canonicalize_analyze(source);
 
         let t_rule = ir
