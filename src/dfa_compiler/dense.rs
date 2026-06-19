@@ -100,6 +100,12 @@ pub fn extract_dfa(dfa: &dense::DFA<Vec<u32>>, pattern: &str, flags: &[String]) 
 
     let accept_states = compute_accept_states(num_states, &parent, pattern, flags);
 
+    // Pre-compute a boolean accept table for O(1) lookup in the hot loop.
+    let mut accept_table = vec![0u8; num_states];
+    for &accept_state in &accept_states {
+        accept_table[accept_state as usize] = 1;
+    }
+
     Dfa {
         start_state: sid_to_logical[&start_sid],
         dead_state: dead_logical,
@@ -107,6 +113,7 @@ pub fn extract_dfa(dfa: &dense::DFA<Vec<u32>>, pattern: &str, flags: &[String]) 
         byte_classes,
         transitions: flattened,
         accept_states,
+        accept_table,
     }
 }
 
@@ -164,7 +171,7 @@ fn reconstruct_representative(logical: u32, parent: &BTreeMap<u32, (u32, u8)>) -
 /// longest match starting at offset 0, or `None` if no match starts there.
 pub fn match_dfa(dfa: &Dfa, input: &[u8]) -> Option<usize> {
     let mut state = dfa.start_state;
-    let mut last_match: Option<usize> = if dfa.accept_states.contains(&state) {
+    let mut last_match: Option<usize> = if dfa.accept_table[state as usize] != 0 {
         Some(0)
     } else {
         None
@@ -180,7 +187,7 @@ pub fn match_dfa(dfa: &Dfa, input: &[u8]) -> Option<usize> {
             break;
         }
 
-        if dfa.accept_states.contains(&state) {
+        if dfa.accept_table[state as usize] != 0 {
             last_match = Some(i + 1);
         }
     }
