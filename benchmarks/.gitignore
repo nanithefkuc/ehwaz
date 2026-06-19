@@ -1,0 +1,10 @@
+# Generated parsers and harness build artifacts.
+generated-parsers/
+harness/
+external-tools/
+
+# Per-commit raw results.
+results/
+
+# Historical report is generated, not committed.
+historical/report.md
