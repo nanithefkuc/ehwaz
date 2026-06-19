@@ -218,6 +218,11 @@ pub struct Dfa {
     pub transitions: Vec<u32>,
     /// Logical state ids that accept a match.
     pub accept_states: Vec<u32>,
+    /// Pre-computed boolean table indexed by state id.
+    /// `accept_table[state] == 1` iff the state is a match-accepting state.
+    /// This enables O(1) accept-state checks in the hot loop instead of
+    /// O(n) linear scans over `accept_states`.
+    pub accept_table: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

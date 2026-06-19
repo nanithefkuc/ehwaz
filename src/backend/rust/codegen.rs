@@ -225,6 +225,7 @@ impl RustBackend {
                  byte_classes: &'static [u8],\n\
                  transitions: &'static [u32],\n\
                  accept_states: &'static [u32],\n\
+                 accept_table: &'static [u8],\n\
              }}\n\n\
              static DFA_FALLBACK: Dfa = Dfa {{\n\
                  start_state: 0,\n\
@@ -233,10 +234,11 @@ impl RustBackend {
                  byte_classes: &[],\n\
                  transitions: &[],\n\
                  accept_states: &[],\n\
+                 accept_table: &[],\n\
              }};\n\n\
              fn match_dfa(dfa: &Dfa, input: &[u8]) -> Option<usize> {{\n\
                  let mut state = dfa.start_state;\n\
-                 let mut last_match: Option<usize> = if dfa.accept_states.contains(&state) {{\n\
+                 let mut last_match: Option<usize> = if dfa.accept_table[state as usize] != 0 {{\n\
                      Some(0)\n\
                  }} else {{\n\
                      None\n\
@@ -248,7 +250,7 @@ impl RustBackend {
                      if state == dfa.dead_state {{\n\
                          break;\n\
                      }}\n\
-                     if dfa.accept_states.contains(&state) {{\n\
+                     if dfa.accept_table[state as usize] != 0 {{\n\
                          last_match = Some(i + 1);\n\
                      }}\n\
                  }}\n\
@@ -1019,6 +1021,7 @@ fn render_static_dfa(var_name: &str, dfa: &Dfa) -> String {
          byte_classes: &{},\n\
          transitions: &{},\n\
          accept_states: &{},\n\
+         accept_table: &{},\n\
          }};",
         dfa.start_state,
         dfa.dead_state,
@@ -1026,6 +1029,7 @@ fn render_static_dfa(var_name: &str, dfa: &Dfa) -> String {
         render_u8_array(&dfa.byte_classes),
         render_u32_array(&dfa.transitions),
         render_u32_array(&dfa.accept_states),
+        render_u8_array(&dfa.accept_table),
     )
 }
 
