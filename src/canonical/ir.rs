@@ -367,6 +367,12 @@ pub struct AstField {
     pub name: String,
     pub kind: String,
     pub element: String,
+    /// Expression IDs of the labeled sub-expressions that produce this field.
+    /// For labels, this is the ID(s) of the `annotation` expr node(s) with
+    /// `name: "label"`. For `@field` annotations, this is a single-element vec
+    /// containing the selector text.
+    #[serde(default)]
+    pub from: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

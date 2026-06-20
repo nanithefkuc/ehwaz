@@ -103,6 +103,7 @@ impl<'a> Lexer<'a> {
                 ')' => self.emit_single(TokenKind::RParen),
                 '=' => self.emit_single(TokenKind::Equals),
                 '.' => self.emit_single(TokenKind::Dot),
+                ':' => self.emit_single(TokenKind::Colon),
                 _ if is_ident_start(ch) => self.scan_identifier_or_keyword()?,
                 _ => return Err(LexError::UnexpectedChar(ch, self.pos)),
             }

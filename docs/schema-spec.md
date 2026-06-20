@@ -471,8 +471,9 @@ primary   = NUMBER | IDENT | STRING_DQ | "(" expr ")"
 
 ## 8. Future Features (Not in MVP)
 
-- **AST annotations** — `@node`, `@skip`, `@op` for controlling parse tree
-  shape and node structure
+- **AST annotations** — `@node`, `@field`, `@op` for advanced AST shape control
+  beyond labels (labels are the primary field-naming mechanism; `@field` is
+  reserved for overrides like `flatten` and explicit `kind: text`)
 - **`%type LR`** — LR parser generation with `%left`, `%right`, `%prec`
   annotations
 - **`%version`** — Diff-based parser regeneration

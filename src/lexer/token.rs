@@ -64,6 +64,9 @@ pub enum TokenKind {
     // Namespace separator in imports.
     Dot,
 
+    // Label separator in rule bodies.
+    Colon,
+
     // End of file.
     Eof,
 }

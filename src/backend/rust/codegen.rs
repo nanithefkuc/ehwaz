@@ -1,4 +1,4 @@
-use crate::backend::rust::manifest::GeneratedRegion;
+use crate::backend::manifest::GeneratedRegion;
 use crate::canonical::ir::{Dfa, IrDocument, ParserOp, TerminalDef};
 use crate::util::fingerprint::fingerprint_str;
 use proc_macro2::TokenStream;

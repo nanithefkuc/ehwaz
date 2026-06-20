@@ -1,6 +1,7 @@
 use crate::analyze::analyzer::Analyzer;
+use crate::backend::kotlin::generate::KotlinBackend;
+use crate::backend::manifest::{GeneratedFile, GenerationManifest};
 use crate::backend::rust::codegen::RustBackend;
-use crate::backend::rust::manifest::{GeneratedFile, GenerationManifest};
 use crate::canonical::canonicalizer::Canonicalizer;
 use crate::cli::Args;
 use crate::lower::lower::Lowerer;
@@ -80,26 +81,55 @@ pub fn run(args: &Args) -> Result<()> {
         );
     }
 
-    let backend = RustBackend::new(parser_entry, args.lib);
-    let backend = if args.regex_lexer {
-        backend.with_regex_lexer()
-    } else {
-        backend
-    };
-    let generated = backend.generate(&ir);
+    match args.target.as_str() {
+        "rust" => {
+            let backend = RustBackend::new(parser_entry, args.lib);
+            let backend = if args.regex_lexer {
+                backend.with_regex_lexer()
+            } else {
+                backend
+            };
+            let generated = backend.generate(&ir);
 
-    let parser_path = args.out_dir.join("parser.rs");
-    fs::write(&parser_path, &generated.source)?;
+            let parser_path = args.out_dir.join("parser.rs");
+            fs::write(&parser_path, &generated.source)?;
 
-    let manifest = GenerationManifest::new(
-        &ir,
-        vec![GeneratedFile {
-            path: "parser.rs".to_string(),
-            regions: generated.regions,
-        }],
-    );
-    let manifest_path = args.out_dir.join("manifest.json");
-    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            let manifest = GenerationManifest::new(
+                &ir,
+                "rust",
+                vec![GeneratedFile {
+                    path: "parser.rs".to_string(),
+                    regions: generated.regions,
+                }],
+            );
+            let manifest_path = args.out_dir.join("manifest.json");
+            fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        }
+        "kotlin" => {
+            if args.regex_lexer {
+                eprintln!(
+                    "warning: --regex-lexer is not supported for the Kotlin backend; ignoring"
+                );
+            }
+            let backend = KotlinBackend::new(parser_entry, args.lib, args.package.clone());
+            let generated = backend.generate(&ir);
+
+            let parser_path = args.out_dir.join("Parser.kt");
+            fs::write(&parser_path, &generated.source)?;
+
+            let manifest = GenerationManifest::new(
+                &ir,
+                "kotlin",
+                vec![GeneratedFile {
+                    path: "Parser.kt".to_string(),
+                    regions: generated.regions,
+                }],
+            );
+            let manifest_path = args.out_dir.join("manifest.json");
+            fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+        }
+        other => bail!("unsupported target: {other}"),
+    }
 
     Ok(())
 }
