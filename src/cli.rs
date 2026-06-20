@@ -30,6 +30,10 @@ pub struct Args {
     #[arg(long)]
     pub entry: Option<String>,
 
+    /// Kotlin package name for generated code (Kotlin target only).
+    #[arg(long, default_value = "com.ehwaz.generated")]
+    pub package: String,
+
     /// Emit the legacy regex-based lexer instead of the portable DFA lexer.
     /// Intended for benchmarking comparisons.
     #[arg(long, hide = true)]
@@ -52,8 +56,11 @@ pub fn validate_args(args: &Args) -> Result<()> {
     if !args.input.exists() {
         anyhow::bail!("Input file does not exist: {}", args.input.display());
     }
-    if args.target != "rust" {
-        anyhow::bail!("Only the 'rust' target is supported in the MVP");
+    if args.target != "rust" && args.target != "kotlin" {
+        anyhow::bail!(
+            "Unsupported target '{}'. Supported targets: rust, kotlin",
+            args.target
+        );
     }
     if args.lib && args.entry.is_some() {
         anyhow::bail!("--lib cannot be used together with --entry");

@@ -256,6 +256,20 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+        // Check for label: `Ident ':' postfix`
+        if self.peek_kind() == TokenKind::Ident {
+            let saved_pos = self.pos;
+            let label_tok = self.advance();
+            if self.at(TokenKind::Colon) {
+                self.advance(); // consume ':'
+                let body = self.parse_postfix()?;
+                let span = Span::new(label_tok.span.start, body.span.end);
+                return Ok(Expr::label(label_tok.text, body, span));
+            }
+            // Not a label — rewind and parse as a plain rule reference.
+            self.pos = saved_pos;
+        }
+
         let mut expr = self.parse_primary()?;
 
         while let Some((min, max)) = self.match_repetition_op() {

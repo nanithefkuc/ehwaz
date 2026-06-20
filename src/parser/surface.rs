@@ -73,6 +73,9 @@ pub enum ExprKind {
     Alternative(Vec<Expr>),
     Repeat(Box<Expr>, u32, Option<u32>),
     Annotation(String, Vec<String>, Box<Expr>),
+    /// A named label on a sub-expression, e.g. `left:term`.
+    /// The label name is the first field, the labeled expression is the second.
+    Label(String, Box<Expr>),
 }
 
 impl Expr {
@@ -110,5 +113,9 @@ impl Expr {
 
     pub fn repeat(body: Expr, min: u32, max: Option<u32>, span: Span) -> Self {
         Self::new(ExprKind::Repeat(Box::new(body), min, max), span)
+    }
+
+    pub fn label(name: impl Into<String>, body: Expr, span: Span) -> Self {
+        Self::new(ExprKind::Label(name.into(), Box::new(body)), span)
     }
 }

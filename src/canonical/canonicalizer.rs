@@ -1,7 +1,7 @@
 use super::finalize::finalize;
 use super::ir::{
-    Expr, Import, ImportProvider, IrDocument, RuleDef, SourceInfo, Span, Symbol, SymbolOrigin,
-    TerminalDef,
+    AstField, AstNode, Expr, Import, ImportProvider, IrDocument, RuleDef, SourceInfo, Span, Symbol,
+    SymbolOrigin, TerminalDef,
 };
 use super::passes::run_to_fixpoint;
 use super::stdlib::find_std_terminal;
@@ -112,6 +112,9 @@ impl Canonicalizer {
 
         // Process local rule definitions.
         ctx.process_rules(&surface.rules)?;
+
+        // Collect labels from rule expressions and populate AstField entries.
+        ctx.collect_labels()?;
 
         // Run canonicalizer optimization passes (C1, C3, C2) to fixpoint.
         if run_passes {
@@ -667,6 +670,16 @@ impl<'a> Context<'a> {
                     normalized_body,
                 ))
             }
+            SurfaceExprKind::Label(name, body) => {
+                let normalized_body =
+                    self.normalize_expr(body, rule_name, &format!("{suffix}.label_body"))?;
+                Ok(Expr::annotation(
+                    id,
+                    "label",
+                    vec![name.clone()],
+                    normalized_body,
+                ))
+            }
         }
     }
 
@@ -693,6 +706,113 @@ impl<'a> Context<'a> {
         {
             return Err(CanonicalizeError::UndefinedStartRule(start_id.clone()));
         }
+        Ok(())
+    }
+
+    /// Walk each rule's normalized expression tree, find `annotation` nodes with
+    /// `name: "label"`, and populate `AstField` entries in `doc.ast`.
+    ///
+    /// Cardinality is inferred from the labeled expression's shape:
+    /// - `repeat` with `min == 0, max == None` → `many`
+    /// - `repeat` with `min == 1, max == None` → `many`
+    /// - `repeat` with `min == 0, max == Some(1)` → `optional`
+    /// - otherwise → `one`
+    ///
+    /// If the same label name appears multiple times in a rule, the occurrences
+    /// are merged into a single `many` field (option (a) semantics).
+    fn collect_labels(&mut self) -> Result<(), CanonicalizeError> {
+        let grammar_name = self.doc.grammar.name.clone();
+
+        for rule in &self.doc.syntax.rules {
+            let rule_id = rule.id.clone();
+            let rule_name = rule.name.clone();
+
+            // Collect all labels from this rule's expression tree.
+            let mut labels: Vec<(String, String, LabelCardinality, String)> = Vec::new();
+            collect_labels_from_expr(&rule.expr, &mut labels, LabelCardinality::One);
+
+            if labels.is_empty() {
+                continue;
+            }
+
+            self.doc.ast.annotations_enabled = true;
+
+            // Group labels by name.
+            let mut by_name: BTreeMap<String, Vec<(String, LabelCardinality, String)>> =
+                BTreeMap::new();
+            for (name, expr_id, cardinality, element) in labels {
+                by_name
+                    .entry(name)
+                    .or_default()
+                    .push((expr_id, cardinality, element));
+            }
+
+            // Check for duplicate names that aren't valid many-groups.
+            for (name, occurrences) in &by_name {
+                if occurrences.len() > 1 {
+                    // Multiple occurrences → merge into `many`.
+                    // All occurrences must have the same element type.
+                    let first_element = &occurrences[0].2;
+                    for (_, _, element) in &occurrences[1..] {
+                        if element != first_element {
+                            return Err(CanonicalizeError::InvalidDirectiveValue {
+                                name: "label".to_string(),
+                                message: format!(
+                                    "label '{name}' on rule '{rule_name}' has inconsistent element types: '{first_element}' vs '{element}'"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Build AstNode and AstField entries.
+            let ast_node_id = format!("ast:{}:{rule_name}Node", grammar_name);
+            let mut fields = Vec::new();
+
+            for (name, occurrences) in &by_name {
+                let cardinality = if occurrences.len() > 1 {
+                    LabelCardinality::Many
+                } else {
+                    occurrences[0].1
+                };
+                let element = occurrences[0].2.clone();
+                let from: Vec<String> = occurrences.iter().map(|(id, _, _)| id.clone()).collect();
+
+                fields.push(AstField {
+                    name: name.clone(),
+                    kind: format_label_cardinality(cardinality),
+                    element,
+                    from,
+                });
+            }
+
+            // Check if an AstNode already exists for this rule (from @node).
+            if let Some(existing) = self
+                .doc
+                .ast
+                .nodes
+                .iter_mut()
+                .find(|n| n.source_rule == rule_id)
+            {
+                // Merge: @field wins for same-named fields, labels add new ones.
+                let existing_names: BTreeSet<String> =
+                    existing.fields.iter().map(|f| f.name.clone()).collect();
+                for field in fields {
+                    if !existing_names.contains(&field.name) {
+                        existing.fields.push(field);
+                    }
+                }
+            } else {
+                self.doc.ast.nodes.push(AstNode {
+                    id: ast_node_id,
+                    name: format!("{rule_name}Node"),
+                    source_rule: rule_id,
+                    fields,
+                });
+            }
+        }
+
         Ok(())
     }
 
@@ -756,6 +876,9 @@ fn collect_literals(expr: &SurfaceExpr, literals: &mut BTreeSet<String>) {
             collect_literals(body, literals);
         }
         SurfaceExprKind::Annotation(_, _, body) => {
+            collect_literals(body, literals);
+        }
+        SurfaceExprKind::Label(_, body) => {
             collect_literals(body, literals);
         }
         _ => {}
@@ -835,6 +958,122 @@ fn literal_id_suffix(value: &str) -> String {
             let short_hash = hash.strip_prefix("sha256:").unwrap_or(&hash);
             format!("x{}", &short_hash[..8])
         }
+    }
+}
+
+/// Cardinality inferred from a labeled expression's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LabelCardinality {
+    One,
+    Optional,
+    Many,
+}
+
+fn format_label_cardinality(c: LabelCardinality) -> String {
+    match c {
+        LabelCardinality::One => "one".to_string(),
+        LabelCardinality::Optional => "optional".to_string(),
+        LabelCardinality::Many => "many".to_string(),
+    }
+}
+
+/// Walk a normalized expression tree and collect all `annotation` nodes with
+/// `name: "label"`. For each label, record (label_name, expr_id, cardinality, element_type).
+///
+/// `context` tracks the cardinality imposed by ancestor `repeat` nodes.
+fn collect_labels_from_expr(
+    expr: &Expr,
+    out: &mut Vec<(String, String, LabelCardinality, String)>,
+    context: LabelCardinality,
+) {
+    // Determine this node's contribution to cardinality from its own shape.
+    let own_cardinality = if expr.kind == "repeat" {
+        match (expr.min, expr.max) {
+            (0, None) | (1, None) => LabelCardinality::Many,
+            (0, Some(1)) => LabelCardinality::Optional,
+            _ => LabelCardinality::One,
+        }
+    } else {
+        LabelCardinality::One
+    };
+
+    // The effective cardinality is the max of the context and this node's own.
+    let effective = max_label_cardinality(context, own_cardinality);
+
+    if let Some(ann) = &expr.annotation
+        && ann.name == "label"
+    {
+        if let Some(label_name) = ann.args.first() {
+            let body = expr.body.as_deref();
+            let element = infer_label_element(body);
+            out.push((label_name.clone(), expr.id.clone(), effective, element));
+        }
+    }
+
+    // Recurse into children. For `repeat` bodies, the node's own cardinality
+    // becomes the new context floor (combined with the existing context).
+    let child_context = if expr.kind == "repeat" {
+        effective
+    } else {
+        context
+    };
+
+    for item in &expr.items {
+        collect_labels_from_expr(item, out, context);
+    }
+    for arm in &expr.arms {
+        collect_labels_from_expr(arm, out, context);
+    }
+    if let Some(body) = &expr.body {
+        collect_labels_from_expr(body, out, child_context);
+    }
+}
+
+/// Combine two cardinalities, taking the broader one.
+/// Many > Optional > One.
+fn max_label_cardinality(a: LabelCardinality, b: LabelCardinality) -> LabelCardinality {
+    match (a, b) {
+        (LabelCardinality::Many, _) | (_, LabelCardinality::Many) => LabelCardinality::Many,
+        (LabelCardinality::Optional, _) | (_, LabelCardinality::Optional) => {
+            LabelCardinality::Optional
+        }
+        _ => LabelCardinality::One,
+    }
+}
+
+/// Infer the element type from the labeled expression's body.
+/// Returns the symbol name for rule/terminal refs, or the expression kind.
+fn infer_label_element(body: Option<&Expr>) -> String {
+    let Some(body) = body else {
+        return "unknown".to_string();
+    };
+
+    // Unwrap annotation wrapper to get to the actual expression.
+    let inner = if body.kind == "annotation" {
+        body.body.as_deref().unwrap_or(body)
+    } else {
+        body
+    };
+
+    // Unwrap repeat to get the repeated element.
+    let inner = if inner.kind == "repeat" {
+        inner.body.as_deref().unwrap_or(inner)
+    } else {
+        inner
+    };
+
+    match inner.kind.as_str() {
+        "rule" => inner
+            .ref_id
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()),
+        "terminal" => inner
+            .ref_id
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()),
+        "sequence" => "sequence".to_string(),
+        "alternative" => "alternative".to_string(),
+        _ => inner.kind.clone(),
     }
 }
 
@@ -1157,5 +1396,116 @@ expr = (("a" "b") "c") | "d"
                 .kind,
             "rule"
         );
+    }
+
+    #[test]
+    fn label_produces_ast_field_with_one_cardinality() {
+        let source = r#"
+%grammar Label
+%start expr
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+expr = left:term (op:("+" | "-") right:term)*
+term = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+
+        // Labels should enable AST annotations.
+        assert!(doc.ast.annotations_enabled);
+
+        // Should have one AstNode for expr.
+        assert_eq!(doc.ast.nodes.len(), 1);
+        let expr_node = &doc.ast.nodes[0];
+        assert_eq!(expr_node.name, "exprNode");
+
+        // Should have fields: left (one), op (many), right (many).
+        let fields: BTreeMap<&str, &AstField> = expr_node
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+
+        let left = fields.get("left").expect("left field missing");
+        assert_eq!(left.kind, "one");
+        assert!(!left.from.is_empty(), "left should have from expr IDs");
+
+        let op = fields.get("op").expect("op field missing");
+        assert_eq!(op.kind, "many");
+        assert!(!op.from.is_empty(), "op should have from expr IDs");
+
+        let right = fields.get("right").expect("right field missing");
+        assert_eq!(right.kind, "many");
+        assert!(!right.from.is_empty(), "right should have from expr IDs");
+    }
+
+    #[test]
+    fn label_optional_cardinality_from_question_mark() {
+        let source = r#"
+%grammar Opt
+%start stmt
+
+@import std.IDENT
+@import std.WHITESPACE
+
+stmt = "if" cond:expr ("else" else_branch:stmt)?
+expr = IDENT
+"#;
+        let doc = canonicalize(source).unwrap();
+
+        assert!(doc.ast.annotations_enabled);
+        let stmt_node = doc
+            .ast
+            .nodes
+            .iter()
+            .find(|n| n.source_rule.contains("stmt"))
+            .expect("stmt node missing");
+
+        let fields: BTreeMap<&str, &AstField> = stmt_node
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+
+        let cond = fields.get("cond").expect("cond field missing");
+        assert_eq!(cond.kind, "one");
+
+        let else_branch = fields
+            .get("else_branch")
+            .expect("else_branch field missing");
+        assert_eq!(else_branch.kind, "optional");
+    }
+
+    #[test]
+    fn label_repeated_name_merges_into_many() {
+        let source = r#"
+%grammar ManyLabels
+%start params
+
+@import std.IDENT
+@import std.WHITESPACE
+
+params = item:param ("," item:param)*
+param = IDENT
+"#;
+        let doc = canonicalize(source).unwrap();
+
+        assert!(doc.ast.annotations_enabled);
+        let params_node = doc
+            .ast
+            .nodes
+            .iter()
+            .find(|n| n.source_rule.contains("params"))
+            .expect("params node missing");
+
+        let item = params_node
+            .fields
+            .iter()
+            .find(|f| f.name == "item")
+            .expect("item field missing");
+        assert_eq!(item.kind, "many");
+        // Two occurrences should produce two from IDs.
+        assert_eq!(item.from.len(), 2);
     }
 }

@@ -12,12 +12,12 @@ pub struct GenerationManifest {
 }
 
 impl GenerationManifest {
-    pub fn new(ir: &IrDocument, generated_files: Vec<GeneratedFile>) -> Self {
+    pub fn new(ir: &IrDocument, target: &str, generated_files: Vec<GeneratedFile>) -> Self {
         let ir_json = serde_json::to_string(ir).unwrap_or_default();
 
         Self {
             ir_hash: fingerprint_str(ir_json),
-            target: "rust".to_string(),
+            target: target.to_string(),
             backend_version: env!("CARGO_PKG_VERSION").to_string(),
             generated_files,
         }
