@@ -13,6 +13,12 @@ pub enum DfaCompileError {
         source: Box<regex_automata::dfa::dense::BuildError>,
     },
 
+    #[error("failed to build combined DFA: {source}")]
+    CombinedBuildError {
+        #[source]
+        source: Box<regex_automata::dfa::dense::BuildError>,
+    },
+
     #[error("regex feature not supported in terminal regex '{pattern}': {message}")]
     UnsupportedFeature { pattern: String, message: String },
 
@@ -78,6 +84,64 @@ fn build_syntax_config(pattern: &str, flags: &[String]) -> Result<syntax::Config
         }
     }
     Ok(config)
+}
+
+/// Embed per-pattern flags as inline regex syntax so multi-pattern DFAs can
+/// be built with a single global syntax config.
+///
+/// Each flag maps to a group modifier: `i` → `(?i:...)`, `s` → `(?s:...)`, etc.
+fn embed_flags(pattern: &str, flags: &[String]) -> String {
+    if flags.is_empty() {
+        return pattern.to_string();
+    }
+    let prefix: String = flags.iter().map(|f| format!("?{f}")).collect();
+    format!("({prefix}:{pattern})")
+}
+
+/// Compile multiple regex patterns into a single combined dense DFA.
+///
+/// Each pattern may have its own set of flags (e.g. `i` for case-insensitive).
+/// Per-pattern flags are embedded as inline modifiers so the multi-pattern
+/// builder can use one global syntax config. Word boundary features are
+/// rejected for the same reasons as `compile_dfa`.
+pub fn compile_combined_dfa(
+    patterns: &[(String, Vec<String>)],
+) -> Result<dense::DFA<Vec<u32>>, DfaCompileError> {
+    for (pattern, flags) in patterns {
+        // Validate: same restrictions as per-terminal DFAs.
+        if pattern.contains("\\b") || pattern.contains("\\B") {
+            return Err(DfaCompileError::UnsupportedFeature {
+                pattern: pattern.clone(),
+                message: "Unicode word boundaries (\\b, \\B) are not supported in terminal regexes"
+                    .to_string(),
+            });
+        }
+        // Validate flags are all supported.
+        for flag in flags {
+            if !["i", "s", "m", "x", "u"].contains(&flag.as_str()) {
+                return Err(DfaCompileError::UnsupportedFlag {
+                    pattern: pattern.clone(),
+                    flag: flag.clone(),
+                });
+            }
+        }
+    }
+
+    let embedded: Vec<String> = patterns
+        .iter()
+        .map(|(pat, flags)| embed_flags(pat, flags))
+        .collect();
+
+    let dense_config = dense::Config::new()
+        .start_kind(StartKind::Anchored)
+        .match_kind(regex_automata::MatchKind::All);
+
+    dense::Builder::new()
+        .configure(dense_config)
+        .build_many(&embedded)
+        .map_err(|source| DfaCompileError::CombinedBuildError {
+            source: Box::new(source),
+        })
 }
 
 #[cfg(test)]
