@@ -544,7 +544,6 @@ fn lookahead_condition(
 mod tests {
     use super::*;
     use crate::analyze::analyzer::Analyzer;
-    use crate::backend::kotlin::token::build_terminal_map;
     use crate::canonical::canonicalizer::Canonicalizer;
     use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
     use crate::lower::lower::Lowerer;
@@ -776,7 +775,7 @@ mod tests {
     #[test]
     fn emit_ops_handles_call_with_known_rule() {
         let ops = vec![ParserOp::call("rule:Test.expr")];
-        let mut map = std::collections::BTreeMap::new();
+        let map = std::collections::BTreeMap::new();
         let mut rule_map = std::collections::BTreeMap::new();
         rule_map.insert("rule:Test.expr".to_string(), "parseExpr".to_string());
         let result = emit_ops(&ops, &map, &rule_map, 1);
