@@ -181,6 +181,8 @@ pub fn extract_combined_dfa(dfa: &dense::DFA<Vec<u32>>, pattern_count: u32) -> C
     let mut sid_to_logical: BTreeMap<StateID, u32> = BTreeMap::new();
     let mut logical_to_sid: Vec<StateID> = Vec::new();
     let mut queue: VecDeque<StateID> = VecDeque::new();
+    // parent[logical] = (parent_logical, incoming_byte) for the BFS tree.
+    let mut parent: BTreeMap<u32, (u32, u8)> = BTreeMap::new();
 
     let dead_logical = 0u32;
     sid_to_logical.insert(StateID::ZERO, dead_logical);
@@ -224,6 +226,7 @@ pub fn extract_combined_dfa(dfa: &dense::DFA<Vec<u32>>, pattern_count: u32) -> C
                 let next = logical_to_sid.len() as u32;
                 sid_to_logical.insert(next_sid, next);
                 logical_to_sid.push(next_sid);
+                parent.insert(next, (logical, byte));
                 queue.push_back(next_sid);
                 next
             };
@@ -246,19 +249,33 @@ pub fn extract_combined_dfa(dfa: &dense::DFA<Vec<u32>>, pattern_count: u32) -> C
         flattened.extend(state_transitions);
     }
 
-    // Build accept_patterns and state_accept_offsets from the DFA's
-    // multi-pattern accept information.
+    // Build accept_patterns and state_accept_offsets.
+    //
+    // We use try_search_fwd on each state's representative string rather than
+    // is_match_state because some patterns (e.g. string literals) only report
+    // a match via an EOI transition. is_match_state on the EOI successor
+    // state returns true even when that state is reachable via regular byte
+    // transitions, causing false positives. try_search_fwd correctly handles
+    // the EOI semantics.
     let mut accept_patterns: Vec<u32> = Vec::new();
     let mut state_accept_offsets: Vec<u32> = Vec::with_capacity(num_states + 1);
 
     for logical in 0..num_states as u32 {
         state_accept_offsets.push(accept_patterns.len() as u32);
-        let sid = logical_to_sid[logical as usize];
-        if dfa.is_match_state(sid) {
-            let match_count = dfa.match_len(sid);
-            for i in 0..match_count {
-                let pattern_id = dfa.match_pattern(sid, i);
-                accept_patterns.push(pattern_id.as_u32());
+
+        // Reconstruct the shortest string that reaches this state.
+        let representative = reconstruct_representative(logical, &parent);
+        if representative.is_empty() && logical != sid_to_logical[&start_sid] {
+            continue;
+        }
+
+        // Use anchored search to determine which patterns match.
+        // Only mark the state as accepting if the match consumes the
+        // entire representative string.
+        let input = Input::new(&representative).anchored(Anchored::Yes);
+        if let Ok(Some(half_match)) = dfa.try_search_fwd(&input) {
+            if half_match.offset() == representative.len() {
+                accept_patterns.push(half_match.pattern().as_u32());
             }
         }
     }
