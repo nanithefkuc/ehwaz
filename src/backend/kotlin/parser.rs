@@ -82,8 +82,11 @@ pub fn generate_parser_section(
          \x20   private val pending = mutableListOf<UInt>()\n\
          \x20   private val open = mutableListOf<Pair<String, UInt>>()\n\
          \x20   private val fieldStack = mutableListOf<Pair<String, UInt>>()\n\
-         \x20   private val fields = mutableMapOf<String, MutableList<UInt>>()\n\
-         \x20   private val nodeFields = mutableMapOf<UInt, MutableMap<String, List<UInt>>>()\n\
+         \x20   // Per-node field frames. Each `startNode` pushes a fresh frame; each\n\
+         \x20   // `finishField` appends (name, children) into the top frame; `finishNode`\n\
+         \x20   // pops the frame and writes it directly to `nodeFields` without filtering.\n\
+         \x20   private val fieldFrames = mutableListOf<MutableList<Pair<String, List<UInt>>>>()\n\
+         \x20   private val nodeFields = mutableMapOf<UInt, MutableMap<String, MutableList<UInt>>>()\n
          \x20   private val ops = mutableListOf<Pair<String, Token>>()\n\n\
          \x20   companion object {{\n\
          \x20       const val KEEP_TRIVIA: Boolean = {keep_lit}\n\
@@ -99,7 +102,7 @@ pub fn generate_parser_section(
          \x20       pending.clear()\n\
          \x20       open.clear()\n\
          \x20       fieldStack.clear()\n\
-         \x20       fields.clear()\n\
+         \x20       fieldFrames.clear()\n\
          \x20       nodeFields.clear()\n\
          \x20       ops.clear()\n\
          \x20   }}\n\n\
@@ -123,30 +126,28 @@ pub fn generate_parser_section(
          \x20   }}\n\n\
          \x20   private fun startNode(kind: String) {{\n\
          \x20       open.add(Pair(kind, pending.size.toUInt()))\n\
+         \x20       fieldFrames.add(mutableListOf())\n\
          \x20   }}\n\n\
          \x20   private fun finishNode(): ParseResult<Unit> {{\n\
          \x20       val (kind, mark) = open.removeAt(open.size - 1)\n\
          \x20       val markInt = mark.toInt()\n\n\
          \x20       val childrenStart = childIndices.size.toUInt()\n\
          \x20       childIndices.addAll(pending.subList(markInt, pending.size))\n\
-         \x20       val childrenLen = (pending.size - markInt).toUInt()
-         \x20       val children = pending.subList(markInt, pending.size).toList()
-         \x20       while (pending.size > markInt) pending.removeAt(pending.size - 1)
-
-         \x20       val node = CstNode(kind, null)
-         \x20       node.setChildrenRange(childrenStart, childrenLen)
-         \x20       val id = pushNode(node)
-         \x20       if (fields.isNotEmpty()) {{
-         \x20           val nf = mutableMapOf<String, List<UInt>>()
-         \x20           for ((fname, cids) in fields) {{
-         \x20               val filtered = cids.filter {{ cid -> children.contains(cid) }}
-         \x20               if (filtered.isNotEmpty()) {{
-         \x20                   nf[fname] = filtered
-         \x20               }}
-         \x20           }}
-         \x20           if (nf.isNotEmpty()) {{
-         \x20               nodeFields[id] = nf
-         \x20           }}
+         \x20       val childrenLen = (pending.size - markInt).toUInt()\n\
+         \x20       while (pending.size > markInt) pending.removeAt(pending.size - 1)\n\
+         \x20       // Pop the field frame for this node. Every entry in the frame was produced\n\
+         \x20       // by a `finishField` lexically nested inside this node, so no filtering\n\
+         \x20       // against `children` is needed.\n\
+         \x20       val frame = fieldFrames.removeAt(fieldFrames.size - 1)\n\
+         \x20       val node = CstNode(kind, null)\n\
+         \x20       node.setChildrenRange(childrenStart, childrenLen)\n\
+         \x20       val id = pushNode(node)\n\
+         \x20       if (frame.isNotEmpty()) {{\n\
+         \x20           val nf = mutableMapOf<String, MutableList<UInt>>()\n\
+         \x20           for ((fname, cids) in frame) {{\n\
+         \x20               nf.getOrPut(fname) {{ mutableListOf() }}.addAll(cids)\n\
+         \x20           }}\n\
+         \x20           nodeFields[id] = nf\n\
          \x20       }}\n\
          \x20       pending.add(id)\n\
          \x20       return ParseResult.Ok(Unit)\n\
@@ -162,7 +163,8 @@ pub fn generate_parser_section(
          \x20       val (fieldName, mark) = fieldStack.removeAt(fieldStack.size - 1)\n\
          \x20       val markInt = mark.toInt()\n\
          \x20       val children = pending.subList(markInt, pending.size).toList()\n\
-         \x20       fields.getOrPut(fieldName) {{ mutableListOf() }}.addAll(children)\n\
+         \x20       val frame = fieldFrames.lastOrNull() ?: return ParseResult.Err(parseError(\"field frame missing; finishField without startNode\"))\n\
+         \x20       frame.add(Pair(fieldName, children))\n\
          \x20       return ParseResult.Ok(Unit)\n\
          \x20   }}\n\n\
          \x20   private fun emitOp(group: String) {{\n\
@@ -196,7 +198,7 @@ pub fn generate_parser_section(
          \x20           val node = CstNode(fallbackKind, null)\n\
          \x20           NodeId(pushNode(node))\n\
          \x20       }}\n\
-         \x20       val cst = Cst(nodes.toList(), childIndices.toList(), root, nodeFields.toMap(), ops.toList())\n\
+         \x20       val cst = Cst(nodes.toList(), childIndices.toList(), root, nodeFields.mapValues {{ (_, v) -> v.mapValues {{ (_, list) -> list.toList() }} }}, ops.toList())\n
          \x20       return ParseResult.Ok(cst)\n\
          \x20   }}\n\n\
          {entry_fn}
