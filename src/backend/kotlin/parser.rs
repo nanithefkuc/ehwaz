@@ -1,4 +1,4 @@
-use crate::backend::kotlin::token::to_pascal_case;
+use crate::backend::kotlin::token::{to_pascal_case, to_snake_case};
 use crate::canonical::ir::{IrDocument, ParserOp};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,8 +13,33 @@ pub fn generate_parser_section(
     entry_override: &Option<String>,
     lib_mode: bool,
     rule_method_map: &BTreeMap<String, String>,
+    keep_trivia: bool,
 ) -> String {
     let lookahead_k = ir.parser.strategy.lookahead_k as usize;
+
+    let trivia_kinds: Vec<String> = ir
+        .lexicon
+        .terminals
+        .iter()
+        .filter(|t| t.trivia)
+        .filter_map(|t| terminal_map.get(&t.id).cloned())
+        .collect();
+
+    let trivia_code = if trivia_kinds.is_empty() {
+        "    private fun isTrivia(kind: TokenKind): Boolean = false\n    private fun skipTrivia() {}\n".to_string()
+    } else {
+        let joined = trivia_kinds
+            .iter()
+            .map(|k| format!("TokenKind.{}", k))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!(
+            "    private fun isTrivia(kind: TokenKind): Boolean = when (kind) {{\n        {} -> true\n        else -> false\n    }}\n    private fun skipTrivia() {{\n        while (position.toInt() < tokens.size && isTrivia(tokens[position.toInt()].kind)) {{\n            val t = bump()\n            if (open.isNotEmpty()) {{\n                val id = pushNode(CstNode(t.kind.asStr(), t))\n                pending.add(id)\n            }}\n        }}\n    }}\n",
+            joined
+        )
+    };
+
+    let keep_lit = if keep_trivia { "true" } else { "false" };
 
     // Generate wrapper methods (public parseFoo) and impl methods (private parseFooImpl)
     let mut wrapper_methods = String::new();
@@ -55,8 +80,13 @@ pub fn generate_parser_section(
          \x20   private val nodes = mutableListOf<CstNode>()\n\
          \x20   private val childIndices = mutableListOf<UInt>()\n\
          \x20   private val pending = mutableListOf<UInt>()\n\
-         \x20   private val open = mutableListOf<Pair<String, UInt>>()\n\n\
+         \x20   private val open = mutableListOf<Pair<String, UInt>>()\n\
+         \x20   private val fieldStack = mutableListOf<Pair<String, UInt>>()\n\
+         \x20   private val fields = mutableMapOf<String, MutableList<UInt>>()\n\
+         \x20   private val nodeFields = mutableMapOf<UInt, MutableMap<String, List<UInt>>>()\n\
+         \x20   private val ops = mutableListOf<Pair<String, Token>>()\n\n\
          \x20   companion object {{\n\
+         \x20       const val KEEP_TRIVIA: Boolean = {keep_lit}\n\
          \x20       fun fromSource(input: String): ParseResult<Parser> {{\n\
          \x20           val lexer = Lexer(input)\n\
          \x20           val tokens = lexer.tokenize().getOrElse {{ return ParseResult.Err(it) }}\n\
@@ -68,8 +98,13 @@ pub fn generate_parser_section(
          \x20       childIndices.clear()\n\
          \x20       pending.clear()\n\
          \x20       open.clear()\n\
+         \x20       fieldStack.clear()\n\
+         \x20       fields.clear()\n\
+         \x20       nodeFields.clear()\n\
+         \x20       ops.clear()\n\
          \x20   }}\n\n\
-         \x20   private fun peek(): Token = tokens[position.toInt()]\n\n\
+         {trivia_code}\n\n\
+         \x20   private fun peek(): Token {{ skipTrivia(); return tokens[position.toInt()] }}\n\n\
          \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
          \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
          \x20       val index = position.toInt() + offset\n\
@@ -94,15 +129,46 @@ pub fn generate_parser_section(
          \x20       val markInt = mark.toInt()\n\n\
          \x20       val childrenStart = childIndices.size.toUInt()\n\
          \x20       childIndices.addAll(pending.subList(markInt, pending.size))\n\
-         \x20       val childrenLen = (pending.size - markInt).toUInt()\n\
-         \x20       while (pending.size > markInt) pending.removeAt(pending.size - 1)\n\n\
-         \x20       val node = CstNode(kind, null)\n\
-         \x20       node.setChildrenRange(childrenStart, childrenLen)\n\
-         \x20       val id = pushNode(node)\n\
+         \x20       val childrenLen = (pending.size - markInt).toUInt()
+         \x20       val children = pending.subList(markInt, pending.size).toList()
+         \x20       while (pending.size > markInt) pending.removeAt(pending.size - 1)
+
+         \x20       val node = CstNode(kind, null)
+         \x20       node.setChildrenRange(childrenStart, childrenLen)
+         \x20       val id = pushNode(node)
+         \x20       if (fields.isNotEmpty()) {{
+         \x20           val nf = mutableMapOf<String, List<UInt>>()
+         \x20           for ((fname, cids) in fields) {{
+         \x20               val filtered = cids.filter {{ cid -> children.contains(cid) }}
+         \x20               if (filtered.isNotEmpty()) {{
+         \x20                   nf[fname] = filtered
+         \x20               }}
+         \x20           }}
+         \x20           if (nf.isNotEmpty()) {{
+         \x20               nodeFields[id] = nf
+         \x20           }}
+         \x20       }}\n\
          \x20       pending.add(id)\n\
          \x20       return ParseResult.Ok(Unit)\n\
          \x20   }}\n\n\
          \x20   private fun emitToken(tokenId: String) {{}}\n\n\
+         \x20   private fun startField(field: String) {{\n\
+         \x20       fieldStack.add(Pair(field, pending.size.toUInt()))\n\
+         \x20   }}\n\n\
+         \x20   private fun finishField(): ParseResult<Unit> {{\n\
+         \x20       if (fieldStack.isEmpty()) {{\n\
+         \x20           return ParseResult.Err(parseError(\"internal parser error: finish_field with empty stack\"))\n\
+         \x20       }}\n\
+         \x20       val (fieldName, mark) = fieldStack.removeAt(fieldStack.size - 1)\n\
+         \x20       val markInt = mark.toInt()\n\
+         \x20       val children = pending.subList(markInt, pending.size).toList()\n\
+         \x20       fields.getOrPut(fieldName) {{ mutableListOf() }}.addAll(children)\n\
+         \x20       return ParseResult.Ok(Unit)\n\
+         \x20   }}\n\n\
+         \x20   private fun emitOp(group: String) {{\n\
+         \x20       val token = peek()\n\
+         \x20       ops.add(Pair(group, token))\n\
+         \x20   }}\n\n\
          \x20   private fun expect(expected: TokenKind): ParseResult<Token> {{\n\
          \x20       val current = peek()\n\
          \x20       return if (current.kind == expected) {{\n\
@@ -130,7 +196,7 @@ pub fn generate_parser_section(
          \x20           val node = CstNode(fallbackKind, null)\n\
          \x20           NodeId(pushNode(node))\n\
          \x20       }}\n\
-         \x20       val cst = Cst(nodes.toList(), childIndices.toList(), root)\n\
+         \x20       val cst = Cst(nodes.toList(), childIndices.toList(), root, nodeFields.toMap(), ops.toList())\n\
          \x20       return ParseResult.Ok(cst)\n\
          \x20   }}\n\n\
          {entry_fn}
@@ -203,34 +269,6 @@ pub fn snake_case_rule_name(rule_id: &str) -> String {
     to_snake_case(raw)
 }
 
-/// Convert an arbitrary string to snake_case.
-pub fn to_snake_case(input: &str) -> String {
-    let mut out = String::new();
-    let mut prev_is_sep = true;
-
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && !prev_is_sep && !out.ends_with('_') {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_is_sep = false;
-        } else {
-            if !out.ends_with('_') && !out.is_empty() {
-                out.push('_');
-            }
-            prev_is_sep = true;
-        }
-    }
-
-    let trimmed = out.trim_matches('_').to_string();
-    if trimmed.is_empty() {
-        "rule".to_string()
-    } else {
-        trimmed
-    }
-}
-
 /// Emit Kotlin statements for a sequence of parser ops.
 fn emit_ops(
     ops: &[ParserOp],
@@ -285,7 +323,9 @@ fn emit_single_op(
             let node = op.node.as_deref().unwrap_or("node");
             format!("        startNode(\"{node}\")\n")
         }
-        "finish_node" => "        finishNode().getOrElse { return ParseResult.Err(it) }\n".to_string(),
+        "finish_node" => {
+            "        finishNode().getOrElse { return ParseResult.Err(it) }\n".to_string()
+        }
         "emit_token" => {
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             format!("        emitToken(\"{terminal_id}\")\n")
@@ -293,9 +333,12 @@ fn emit_single_op(
         "expect" | "match_token" => {
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             if let Some(kind) = terminal_map.get(terminal_id) {
-                format!("        expect(TokenKind.{kind}).getOrElse {{ return ParseResult.Err(it) }}\n")
+                format!(
+                    "        expect(TokenKind.{kind}).getOrElse {{ return ParseResult.Err(it) }}\n"
+                )
             } else {
-                "        return ParseResult.Err(parseError(\"unknown terminal in expect\"))\n".to_string()
+                "        return ParseResult.Err(parseError(\"unknown terminal in expect\"))\n"
+                    .to_string()
             }
         }
         "call" => {
@@ -308,6 +351,17 @@ fn emit_single_op(
         }
         "optional" => emit_optional_op(op, terminal_map, rule_method_map, lookahead_k),
         "repeat" => emit_repeat_op(op, terminal_map, rule_method_map, lookahead_k),
+        "start_field" => {
+            let field = op.field.as_deref().unwrap_or("_unnamed");
+            format!("        startField(\"{field}\")\n")
+        }
+        "finish_field" => {
+            "        finishField().getOrElse { return ParseResult.Err(it) }\n".to_string()
+        }
+        "emit_op" => {
+            let group = op.field.as_deref().unwrap_or("");
+            format!("        emitOp(\"{group}\")\n")
+        }
         "error" => {
             let message = op.message.as_deref().unwrap_or("parse error");
             format!("        return ParseResult.Err(parseError(\"{message}\"))\n")
@@ -484,4 +538,526 @@ fn lookahead_condition(
     }
 
     clauses.join(" || ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::analyzer::Analyzer;
+    use crate::backend::kotlin::token::build_terminal_map;
+    use crate::canonical::canonicalizer::Canonicalizer;
+    use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
+    use crate::lower::lower::Lowerer;
+    use crate::parser::parser::Parser as SurfaceParser;
+
+    fn lower(source: &str) -> IrDocument {
+        let surface = SurfaceParser::new().parse(source).unwrap();
+        let ir = Canonicalizer::new("test.ehwaz", source)
+            .canonicalize(surface)
+            .unwrap();
+        let ir = Analyzer::new().analyze(ir);
+        Lowerer::new().lower(ir)
+    }
+
+    fn make_terminal_map(ir: &IrDocument) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for terminal in &ir.lexicon.terminals {
+            let name = terminal.name.clone().unwrap_or_else(|| {
+                terminal
+                    .id
+                    .split('.')
+                    .next_back()
+                    .unwrap_or("anon")
+                    .to_string()
+            });
+            map.insert(terminal.id.clone(), name);
+        }
+        map
+    }
+
+    #[test]
+    fn snake_case_rule_name_extracts_tail() {
+        assert_eq!(snake_case_rule_name("rule:Test.expr"), "expr");
+        assert_eq!(snake_case_rule_name("rule:Test.my_rule"), "my_rule");
+    }
+
+    #[test]
+    fn snake_case_rule_name_handles_no_dot() {
+        assert_eq!(snake_case_rule_name("expr"), "expr");
+    }
+
+    #[test]
+    fn build_rule_method_map_maps_rules_to_methods() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+
+        assert!(map.contains_key("rule:Test.expr"));
+        assert_eq!(map.get("rule:Test.expr"), Some(&"parseExpr".to_string()));
+    }
+
+    #[test]
+    fn build_rule_method_map_handles_empty_units() {
+        let ir = IrDocument::new("Test");
+        let map = build_rule_method_map(&ir);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn generate_parser_section_includes_core_types() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, &rule_map, false);
+
+        assert!(section.contains("class Parser"));
+        assert!(section.contains("fun fromSource"));
+        assert!(section.contains("private fun resetCst"));
+        assert!(section.contains("private fun peek"));
+        assert!(section.contains("private fun peekKind"));
+        assert!(section.contains("private fun peekKindAt"));
+        assert!(section.contains("private fun isEof"));
+        assert!(section.contains("private fun bump"));
+        assert!(section.contains("private fun pushNode"));
+        assert!(section.contains("private fun startNode"));
+        assert!(section.contains("private fun finishNode"));
+        assert!(section.contains("private fun expect"));
+        assert!(section.contains("private fun parseError"));
+        assert!(section.contains("private fun takeRoot"));
+    }
+
+    #[test]
+    fn generate_parser_section_includes_parse_entry() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, &rule_map, false);
+
+        assert!(section.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn generate_parser_section_omits_parse_entry_in_lib_mode() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, true, &rule_map, false);
+
+        assert!(!section.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn generate_parser_section_omits_parse_entry_when_no_start() {
+        let ir = lower("%grammar Test; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, &rule_map, false);
+
+        assert!(!section.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn generate_parser_section_uses_entry_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(
+            &ir,
+            &map,
+            &Some("rule:Test.expr".to_string()),
+            false,
+            &rule_map,
+            false,
+        );
+
+        assert!(section.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn generate_parser_section_includes_trivia_handling() {
+        let mut ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        if let Some(terminal) = ir.lexicon.terminals.first_mut() {
+            terminal.trivia = true;
+        }
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, &rule_map, false);
+
+        assert!(section.contains("private fun isTrivia"));
+        assert!(section.contains("private fun skipTrivia"));
+    }
+
+    #[test]
+    fn generate_parser_section_includes_keep_trivia_constant() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, &rule_map, true);
+
+        assert!(section.contains("const val KEEP_TRIVIA: Boolean = true"));
+    }
+
+    #[test]
+    fn emit_ops_handles_start_node() {
+        let ops = vec![ParserOp::start_node("test_node")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("startNode"));
+        assert!(result.contains("test_node"));
+    }
+
+    #[test]
+    fn emit_ops_handles_finish_node() {
+        let ops = vec![ParserOp::finish_node()];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("finishNode"));
+    }
+
+    #[test]
+    fn emit_ops_handles_emit_token() {
+        let ops = vec![ParserOp::emit_token("term:Test.NUMBER")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("emitToken"));
+    }
+
+    #[test]
+    fn emit_ops_handles_start_field() {
+        let ops = vec![ParserOp::start_field("my_field")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("startField"));
+        assert!(result.contains("my_field"));
+    }
+
+    #[test]
+    fn emit_ops_handles_finish_field() {
+        let ops = vec![ParserOp::finish_field()];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("finishField"));
+    }
+
+    #[test]
+    fn emit_ops_handles_emit_op() {
+        let ops = vec![ParserOp::emit_op(Some("infix".to_string()))];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("emitOp"));
+        assert!(result.contains("infix"));
+    }
+
+    #[test]
+    fn emit_ops_handles_expect_with_known_terminal() {
+        let ops = vec![ParserOp::expect("term:Test.NUMBER")];
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.NUMBER".to_string(), "Number".to_string());
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("expect"));
+        assert!(result.contains("Number"));
+    }
+
+    #[test]
+    fn emit_ops_handles_expect_with_unknown_terminal() {
+        let ops = vec![ParserOp::expect("term:Test.UNKNOWN")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("unknown terminal in expect"));
+    }
+
+    #[test]
+    fn emit_ops_handles_call_with_known_rule() {
+        let ops = vec![ParserOp::call("rule:Test.expr")];
+        let mut map = std::collections::BTreeMap::new();
+        let mut rule_map = std::collections::BTreeMap::new();
+        rule_map.insert("rule:Test.expr".to_string(), "parseExpr".to_string());
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("parseExprImpl"));
+    }
+
+    #[test]
+    fn emit_ops_handles_call_with_unknown_rule() {
+        let ops = vec![ParserOp::call("rule:Test.UNKNOWN")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("unknown rule in call"));
+    }
+
+    #[test]
+    fn emit_ops_handles_error() {
+        let ops = vec![ParserOp::error(vec![], "custom error")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("custom error"));
+    }
+
+    #[test]
+    fn emit_ops_handles_choice_with_error_fallback() {
+        let op = ParserOp::choice("decision:Test.x", vec![], vec![], "expected something");
+        let ops = vec![op, ParserOp::error(vec![], "fallback")];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("else"));
+        assert!(result.contains("fallback"));
+    }
+
+    #[test]
+    fn emit_ops_handles_choice_without_error_fallback() {
+        let op = ParserOp::choice("decision:Test.x", vec![], vec![], "no viable alternative");
+        let ops = vec![op];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("no viable alternative"));
+    }
+
+    #[test]
+    fn emit_ops_handles_optional() {
+        let op = ParserOp::optional("decision:Test.x", vec![], vec![]);
+        let ops = vec![op];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("if"));
+    }
+
+    #[test]
+    fn emit_ops_handles_repeat() {
+        let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
+        let ops = vec![op];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("while"));
+    }
+
+    #[test]
+    fn emit_ops_handles_repeat_with_min() {
+        let op = ParserOp::repeat("decision:Test.x", 2, None, vec![], vec![]);
+        let ops = vec![op];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("at least 2 repetitions"));
+    }
+
+    #[test]
+    fn emit_ops_handles_repeat_with_max() {
+        let op = ParserOp::repeat("decision:Test.x", 0, Some(3), vec![], vec![]);
+        let ops = vec![op];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("repeatCount < 3u"));
+    }
+
+    #[test]
+    fn emit_ops_handles_unsupported_op() {
+        let mut op = ParserOp::default();
+        op.op = "unknown_op".to_string();
+        let ops = vec![op];
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        assert!(result.contains("unsupported op"));
+    }
+
+    #[test]
+    fn lookahead_condition_returns_false_for_empty() {
+        let map = std::collections::BTreeMap::new();
+        let result = lookahead_condition(&[], &map, 1);
+        assert_eq!(result, "false");
+    }
+
+    #[test]
+    fn lookahead_condition_returns_false_for_zero_k() {
+        let map = std::collections::BTreeMap::new();
+        let lookahead = vec![vec!["term:Test.NUMBER".to_string()]];
+        let result = lookahead_condition(&lookahead, &map, 0);
+        assert_eq!(result, "false");
+    }
+
+    #[test]
+    fn lookahead_condition_handles_single_token() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.NUMBER".to_string(), "Number".to_string());
+        let lookahead = vec![vec!["term:Test.NUMBER".to_string()]];
+        let result = lookahead_condition(&lookahead, &map, 1);
+        assert!(result.contains("Number"));
+        assert!(result.contains("setOf"));
+    }
+
+    #[test]
+    fn lookahead_condition_handles_multiple_variants() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        let lookahead = vec![
+            vec!["term:Test.A".to_string()],
+            vec!["term:Test.B".to_string()],
+        ];
+        let result = lookahead_condition(&lookahead, &map, 1);
+        assert!(result.contains("TokenKind.A"));
+        assert!(result.contains("TokenKind.B"));
+    }
+
+    #[test]
+    fn lookahead_condition_handles_multi_token() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        let lookahead = vec![vec!["term:Test.A".to_string(), "term:Test.B".to_string()]];
+        let result = lookahead_condition(&lookahead, &map, 2);
+        assert!(result.contains("peekKindAt"));
+    }
+
+    #[test]
+    fn lookahead_condition_returns_false_when_no_variants() {
+        let map = std::collections::BTreeMap::new();
+        let lookahead = vec![vec!["term:Test.UNKNOWN".to_string()]];
+        let result = lookahead_condition(&lookahead, &map, 1);
+        assert_eq!(result, "false");
+    }
+
+    #[test]
+    fn lookahead_condition_caps_k_at_max() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        map.insert("term:Test.C".to_string(), "C".to_string());
+        let lookahead = vec![vec![
+            "term:Test.A".to_string(),
+            "term:Test.B".to_string(),
+            "term:Test.C".to_string(),
+        ]];
+        let result = lookahead_condition(&lookahead, &map, 2);
+        assert!(result.contains("peekKindAt"));
+    }
+
+    #[test]
+    fn generate_entry_fn_returns_empty_in_lib_mode() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn(&ir, &None, true, &map);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn generate_entry_fn_returns_empty_when_no_entry() {
+        let ir = lower("%grammar Test; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn(&ir, &None, false, &map);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn generate_entry_fn_returns_empty_when_entry_not_in_map() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = std::collections::BTreeMap::new();
+        let result = generate_entry_fn(&ir, &None, false, &map);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn generate_entry_fn_generates_parse_with_entry_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn(&ir, &Some("rule:Test.expr".to_string()), false, &map);
+        assert!(result.contains("fun parse(): ParseResult<Cst>"));
+        assert!(result.contains("trailing tokens"));
+    }
+
+    #[test]
+    fn generate_entry_fn_uses_short_name_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn(&ir, &Some("expr".to_string()), false, &map);
+        assert!(result.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn generate_entry_fn_uses_start_rule_when_no_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn(&ir, &None, false, &map);
+        assert!(result.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn emit_choice_op_includes_all_arms() {
+        let op = ParserOp::choice(
+            "decision:Test.x",
+            vec![
+                ParserOpArm {
+                    when: vec![vec!["term:Test.A".to_string()]],
+                    do_ops: vec![ParserOp::start_node("a")],
+                },
+                ParserOpArm {
+                    when: vec![vec!["term:Test.B".to_string()]],
+                    do_ops: vec![ParserOp::start_node("b")],
+                },
+            ],
+            vec![],
+            "no match",
+        );
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_choice_op(&op, None, &map, &rule_map, 1);
+        assert!(result.contains("if"));
+        assert!(result.contains("else if"));
+        assert!(result.contains("else"));
+        assert!(result.contains("no match"));
+    }
+
+    #[test]
+    fn emit_choice_op_uses_fallback_error_message() {
+        let op = ParserOp::choice("decision:Test.x", vec![], vec![], "op message");
+        let fallback = ParserOp::error(vec![], "fallback message");
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_choice_op(&op, Some(&fallback), &map, &rule_map, 1);
+        assert!(result.contains("fallback message"));
+    }
+
+    #[test]
+    fn emit_optional_op_handles_empty_body() {
+        let op = ParserOp::optional("decision:Test.x", vec![], vec![]);
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_optional_op(&op, &map, &rule_map, 1);
+        assert!(result.contains("if"));
+    }
+
+    #[test]
+    fn emit_repeat_op_handles_no_max() {
+        let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_repeat_op(&op, &map, &rule_map, 1);
+        assert!(result.contains("while"));
+        assert!(!result.contains("repeatCount <"));
+    }
+
+    #[test]
+    fn emit_repeat_op_handles_min_zero() {
+        let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
+        let map = std::collections::BTreeMap::new();
+        let rule_map = std::collections::BTreeMap::new();
+        let result = emit_repeat_op(&op, &map, &rule_map, 1);
+        assert!(!result.contains("at least 0 repetitions"));
+    }
 }

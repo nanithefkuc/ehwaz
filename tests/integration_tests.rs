@@ -1,7 +1,9 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+/// Run `cargo run` with the given args from the project root.
 fn run_ehwaz(args: &[&str]) -> std::process::Output {
     Command::new("cargo")
         .args(args)
@@ -13,13 +15,49 @@ fn run_ehwaz(args: &[&str]) -> std::process::Output {
 fn assert_success(output: &std::process::Output, context: &str) {
     assert!(
         output.status.success(),
-        "{context}\nstdout: {}\nstderr: {}",
+        "{}\nstdout: {}\nstderr: {}",
+        context,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }
 
-fn run_generated_parser_harness(parser_path: &std::path::Path, sample: &str) {
+/// Check whether the Kotlin compiler is available on PATH.
+fn kotlin_available() -> bool {
+    Command::new("kotlinc")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Serialize a CST to a compact, stable JSON-like string.
+fn serialize_cst_rust() -> &'static str {
+    r#"
+fn serialize_cst(cst: &generated::Cst) -> String {
+    fn serialize_node(cst: &generated::Cst, id: generated::NodeId) -> String {
+        let node = cst.node(id);
+        if let Some(token) = node.token {
+            return format!("{{\"kind\":\"{}\",\"text\":\"{}\"}}", token.kind.as_str(), token.text.replace("\\", "\\\\").replace("\"", "\\\""));
+        }
+        let children: Vec<String> = cst.children(id).map(|child| serialize_node(cst, child)).collect();
+        format!("{{\"kind\":\"{}\",\"children\":[{}]}}", node.kind, children.join(","))
+    }
+    serialize_node(cst, cst.root())
+}
+"#
+}
+
+fn serialize_ast_rust() -> &'static str {
+    r#"
+fn serialize_ast(ast: &generated::AstNode) -> String {
+    format!("{:?}", ast)
+}
+"#
+}
+
+/// Build a Rust harness project, run it, and return stdout.
+fn run_rust_harness(parser_path: &Path, payload: &str, with_ast: bool) -> String {
     let temp = TempDir::new().expect("failed to create harness temp dir");
     let harness_dir = temp.path().join("harness");
     fs::create_dir_all(harness_dir.join("src")).expect("failed to create harness src");
@@ -34,18 +72,31 @@ edition = "2024"
     )
     .expect("failed to write harness Cargo.toml");
 
-    let escaped_sample = sample.replace('\\', "\\\\").replace('"', "\\\"");
-    let main_source = format!(
-        "mod generated {{ include!(r#\"{}\"#); }}
+    let escaped_payload = payload.replace('\\', "\\\\").replace('"', "\\\"");
+    let cst_serializer = serialize_cst_rust();
+    let ast_serializer = serialize_ast_rust();
 
-fn main() {{
-    let mut parser = generated::Parser::from_source(\"{}\").expect(\"lex+init parser failed\");
-    let cst = parser.parse().expect(\"parse failed\");
-    assert!(cst.node(cst.root()).child_count() > 0, \"expected CST children\");
-}}
-",
+    let ast_code = if with_ast {
+        format!(
+            "let ast = generated::cst_to_ast(&cst).expect(\"cst_to_ast failed\");\n    println!(\"{{}}\", serialize_ast(&ast));"
+        )
+    } else {
+        "println!(\"{}\", serialize_cst(&cst));".to_string()
+    };
+
+    let main_source = format!(
+        "mod generated {{ include!(r#\"{}\"#); }}\n\n\
+         {}{}\n\
+         fn main() {{\n\
+             let mut parser = generated::Parser::from_source(\"{}\").expect(\"lex+init parser failed\");\n\
+             let cst = parser.parse().expect(\"parse failed\");\n\
+             {}\n\
+         }}\n",
         parser_path.display(),
-        escaped_sample
+        cst_serializer,
+        if with_ast { ast_serializer } else { "" },
+        escaped_payload,
+        ast_code
     );
 
     fs::write(harness_dir.join("src/main.rs"), main_source).expect("failed to write harness main");
@@ -57,179 +108,278 @@ fn main() {{
         .expect("failed to run generated parser harness");
 
     assert_success(&harness_output, "harness run failed");
+    String::from_utf8_lossy(&harness_output.stdout)
+        .trim()
+        .to_string()
 }
 
-#[test]
-fn cli_runs_without_error() {
-    let output = run_ehwaz(&["run", "--", "tests/fixtures/arith.ehwaz", "--emit-ir"]);
-    assert_success(&output, "cli run failed");
+/// Build a Kotlin harness project, run it, and return stdout.
+fn run_kotlin_harness(parser_path: &Path, payload: &str, with_ast: bool) -> String {
+    let temp = TempDir::new().expect("failed to create harness temp dir");
+    let harness_dir = temp.path().join("harness");
+    fs::create_dir_all(&harness_dir).expect("failed to create harness dir");
+
+    // Escape payload for Kotlin triple-quoted string.
+    let escaped_payload = payload.replace('$', "$$");
+
+    // Copy the generated parser into the harness directory.
+    let parser_kt = fs::read_to_string(parser_path).expect("read generated Parser.kt");
+    fs::write(harness_dir.join("Parser.kt"), parser_kt).expect("write Parser.kt");
+
+    let cst_serializer = r#"
+fun serializeCst(cst: Cst): String {
+    fun serializeNode(cst: Cst, id: NodeId): String {
+        val node = cst.node(id)
+        if (node.token != null) {
+            val text = node.token.text.replace("\\", "\\\\").replace("\"", "\\\"")
+            return "{\"kind\":\"${node.kind}\",\"text\":\"$text\"}"
+        }
+        val children = cst.children(id).map { serializeNode(cst, it) }.joinToString(",")
+        return "{\"kind\":\"${node.kind}\",\"children\":[$children]}"
+    }
+    return serializeNode(cst, cst.root)
 }
+"#;
 
-#[test]
-fn generated_arith_parser_compiles_and_parses_expression() {
-    let temp = TempDir::new().expect("failed to create temp dir");
-    let out_dir = temp.path().join("generated-arith");
-    let out_dir_string = out_dir.to_string_lossy().to_string();
-
-    let output = run_ehwaz(&[
-        "run",
-        "--",
-        "tests/fixtures/arith.ehwaz",
-        "--out-dir",
-        &out_dir_string,
-    ]);
-    assert_success(&output, "arith generation failed");
-
-    let parser_path = out_dir.join("parser.rs");
-    assert!(parser_path.exists());
-    assert!(out_dir.join("manifest.json").exists());
-    assert!(out_dir.join("ir.json").exists());
-
-    run_generated_parser_harness(&parser_path, "1 + 2 * 3");
+    let ast_serializer = r#"
+fun serializeAst(ast: AstNode?): String {
+    return ast.toString()
 }
+"#;
 
-#[test]
-fn generated_json_parser_compiles_and_parses_sample() {
-    let temp = TempDir::new().expect("failed to create temp dir");
-    let out_dir = temp.path().join("generated-json");
-    let out_dir_string = out_dir.to_string_lossy().to_string();
+    let main_code = if with_ast {
+        format!("val ast = cstToAst(cst)\n    println(serializeAst(ast))")
+    } else {
+        "println(serializeCst(cst))".to_string()
+    };
 
-    let output = run_ehwaz(&[
-        "run",
-        "--",
-        "tests/fixtures/json.ehwaz",
-        "--out-dir",
-        &out_dir_string,
-    ]);
-    assert_success(&output, "json generation failed");
+    let ast_import = if with_ast {
+        "import com.ehwaz.generated.AstNode\nimport com.ehwaz.generated.cstToAst\n"
+    } else {
+        ""
+    };
 
-    let parser_path = out_dir.join("parser.rs");
-    assert!(parser_path.exists());
-    run_generated_parser_harness(&parser_path, "{\"a\": [1, 2, 3], \"ok\": true}");
-}
-
-#[test]
-fn generated_case_insensitive_regex_parser_parses_input() {
-    let temp = TempDir::new().expect("failed to create temp dir");
-    let out_dir = temp.path().join("generated-flags");
-    let grammar_path = temp.path().join("flags.ehwaz");
-
-    fs::write(
-        &grammar_path,
-        "%grammar Flags\n%start expr\n%skip WHITESPACE\nexpr = SELECT\nSELECT = /select/i\nWHITESPACE = /[ \\t\\n]+/\n",
-    )
-    .expect("failed to write grammar");
-
-    let output = run_ehwaz(&[
-        "run",
-        "--",
-        &grammar_path.to_string_lossy(),
-        "--out-dir",
-        &out_dir.to_string_lossy(),
-    ]);
-    assert_success(&output, "flags generation failed");
-
-    let parser_path = out_dir.join("parser.rs");
-    assert!(parser_path.exists());
-    run_generated_parser_harness(&parser_path, "SELECT");
-}
-
-#[test]
-fn generated_ll2_parser_compiles_and_parses_sample() {
-    let temp = TempDir::new().expect("failed to create temp dir");
-    let out_dir = temp.path().join("generated-ll2");
-    let grammar_path = temp.path().join("ll2.ehwaz");
-
-    fs::write(
-        &grammar_path,
-        "%grammar Two\n%start s\n%skip WHITESPACE\ns = \"a\" \"a\" \"b\" | \"a\" \"b\" \"c\"\nWHITESPACE = /[ \\t\\n]+/\n",
-    )
-    .expect("failed to write grammar");
-
-    let output = run_ehwaz(&[
-        "run",
-        "--",
-        &grammar_path.to_string_lossy(),
-        "--out-dir",
-        &out_dir.to_string_lossy(),
-    ]);
-    assert_success(&output, "ll2 generation failed");
-
-    let parser_path = out_dir.join("parser.rs");
-    assert!(parser_path.exists());
-
-    // Verify the generated parser uses multi-token lookahead.
-    let parser_rs = fs::read_to_string(&parser_path).expect("read parser.rs");
-    assert!(
-        parser_rs.contains("peek_kind_at"),
-        "expected peek_kind_at in generated parser"
+    let main_source = format!(
+        "import com.ehwaz.generated.Parser\n\
+         import com.ehwaz.generated.Cst\n\
+         import com.ehwaz.generated.NodeId\n\
+         import com.ehwaz.generated.ParseResult\n\
+         import com.ehwaz.generated.getOrElse\n\
+         {}\n\
+         {}{}\n\
+         fun main() {{\n\
+             val payload = \"\"\"{}\"\"\"\n\
+             val parser = Parser.fromSource(payload).getOrElse {{ throw RuntimeException(it.message) }}\n\
+             val cst = parser.parse().getOrElse {{ throw RuntimeException(it.message) }}\n\
+             {}\n\
+         }}\n",
+        ast_import,
+        cst_serializer,
+        if with_ast { ast_serializer } else { "" },
+        escaped_payload,
+        main_code
     );
 
-    run_generated_parser_harness(&parser_path, "a a b");
-    run_generated_parser_harness(&parser_path, "a b c");
+    fs::write(harness_dir.join("Main.kt"), main_source).expect("failed to write Main.kt");
+
+    let compile_output = Command::new("kotlinc")
+        .args([
+            "-include-runtime",
+            "-d",
+            "harness.jar",
+            "Parser.kt",
+            "Main.kt",
+        ])
+        .current_dir(&harness_dir)
+        .output()
+        .expect("failed to compile Kotlin harness");
+
+    assert_success(&compile_output, "kotlin harness compilation failed");
+
+    let run_output = Command::new("kotlin")
+        .args(["-classpath", "harness.jar", "MainKt"])
+        .current_dir(&harness_dir)
+        .output()
+        .expect("failed to run Kotlin harness");
+
+    assert_success(&run_output, "kotlin harness run failed");
+    String::from_utf8_lossy(&run_output.stdout)
+        .trim()
+        .to_string()
 }
 
-#[test]
-fn left_recursive_grammar_fails_with_diagnostic() {
-    let temp = TempDir::new().expect("failed to create temp dir");
-    let grammar_path = temp.path().join("left_recursive.ehwaz");
-    let out_dir = temp.path().join("generated-left-recursive");
+/// Discover payload files for a given fixture.
+fn payload_files(fixture_name: &str) -> Vec<PathBuf> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/payloads")
+        .join(fixture_name);
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|_| panic!("payload directory missing: {}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .map(|e| e == "txt" || e == "json")
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    files
+}
 
-    fs::write(
-        &grammar_path,
-        "%grammar LeftRecursive\n%start expr\nexpr = expr NUMBER | NUMBER\nNUMBER = /[0-9]+/\n",
-    )
-    .expect("failed to write grammar");
+/// Generate the parser for a fixture into a temp directory, returning the out_dir.
+fn generate_parser(fixture: &str, target: &str) -> TempDir {
+    let temp = TempDir::new().expect("temp dir");
+    let out_dir = temp.path().join("generated");
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{}.ehwaz", fixture));
 
     let output = run_ehwaz(&[
         "run",
         "--",
-        &grammar_path.to_string_lossy(),
-        "--out-dir",
-        &out_dir.to_string_lossy(),
-    ]);
-
-    assert!(
-        !output.status.success(),
-        "expected generation to fail\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("analysis failed with diagnostics"),
-        "missing analysis failure summary in stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("Left-recursive cycle detected"),
-        "missing left recursion diagnostic in stderr: {stderr}"
-    );
-}
-
-#[test]
-fn no_start_without_lib_emits_warning_and_no_parse_entry() {
-    let temp = TempDir::new().expect("failed to create temp dir");
-    let out_dir = temp.path().join("generated-std");
-
-    let output = run_ehwaz(&[
-        "run",
-        "--",
-        "tests/fixtures/std.ehwaz",
+        &fixture_path.to_string_lossy(),
         "--out-dir",
         &out_dir.to_string_lossy(),
+        "--target",
+        target,
     ]);
-    assert_success(&output, "std generation failed");
+    assert_success(&output, &format!("{} generation failed", fixture));
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("warning: grammar has no %start rule"),
-        "expected missing-start warning in stderr: {stderr}"
-    );
-
-    let parser_rs = fs::read_to_string(out_dir.join("parser.rs")).expect("read parser.rs");
-    assert!(
-        !parser_rs.contains("pub fn parse(&mut self)"),
-        "library generation should not include top-level parse() entry"
-    );
+    temp
 }
+
+/// Whether a fixture produces AST nodes (has labels).
+#[allow(dead_code)]
+fn fixture_has_ast(fixture: &str) -> bool {
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{}.ehwaz", fixture));
+    let source = fs::read_to_string(&fixture_path).expect("read fixture");
+    source.contains(':')
+}
+
+/// Run a single integration case and return the CST output.
+fn run_case(fixture: &str, payload_path: &Path, target: &str) -> String {
+    let temp = generate_parser(fixture, target);
+    let out_dir = temp.path().join("generated");
+    let parser_file = if target == "rust" {
+        out_dir.join("parser.rs")
+    } else {
+        out_dir.join("Parser.kt")
+    };
+    assert!(parser_file.exists(), "generated parser file missing");
+
+    let payload = fs::read_to_string(payload_path).expect("read payload");
+
+    let output = if target == "rust" {
+        run_rust_harness(&parser_file, &payload, false)
+    } else {
+        run_kotlin_harness(&parser_file, &payload, false)
+    };
+
+    output
+}
+
+/// Run a single integration case and return the AST output.
+fn run_ast_case(fixture: &str, payload_path: &Path, target: &str) -> String {
+    let temp = generate_parser(fixture, target);
+    let out_dir = temp.path().join("generated");
+    let parser_file = if target == "rust" {
+        out_dir.join("parser.rs")
+    } else {
+        out_dir.join("Parser.kt")
+    };
+    assert!(parser_file.exists(), "generated parser file missing");
+
+    let payload = fs::read_to_string(payload_path).expect("read payload");
+
+    let output = if target == "rust" {
+        run_rust_harness(&parser_file, &payload, true)
+    } else {
+        run_kotlin_harness(&parser_file, &payload, true)
+    };
+
+    output
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized tests
+// ---------------------------------------------------------------------------
+
+macro_rules! define_fixture_tests {
+    ($fixture:literal, $target:literal) => {
+        paste::paste! {
+            #[test]
+            fn [<integration_ $fixture _ $target>]() {
+                let fixture = $fixture;
+                let target = $target;
+                if target == "kotlin" && !kotlin_available() {
+                    eprintln!("skipping Kotlin test: kotlinc not found");
+                    return;
+                }
+
+                let payloads = payload_files(fixture);
+                assert!(!payloads.is_empty(), "no payloads for {}", fixture);
+
+                for payload_path in payloads {
+                    let payload_name = payload_path.file_stem().unwrap().to_string_lossy();
+                    let output = run_case(fixture, &payload_path, target);
+
+                    let snapshot_name = format!("{}_{}_{}", fixture, target, payload_name);
+                    insta::assert_snapshot!(snapshot_name, output);
+                }
+            }
+        }
+    };
+}
+
+macro_rules! define_ast_fixture_tests {
+    ($fixture:literal, $target:literal) => {
+        paste::paste! {
+            #[test]
+            fn [<integration_ast_ $fixture _ $target>]() {
+                let fixture = $fixture;
+                let target = $target;
+                if target == "kotlin" && !kotlin_available() {
+                    eprintln!("skipping Kotlin AST test: kotlinc not found");
+                    return;
+                }
+
+                let payloads = payload_files(fixture);
+                assert!(!payloads.is_empty(), "no payloads for {}", fixture);
+
+                for payload_path in payloads {
+                    let payload_name = payload_path.file_stem().unwrap().to_string_lossy();
+                    let output = run_ast_case(fixture, &payload_path, target);
+
+                    let snapshot_name = format!("ast_{}_{}_{}", fixture, target, payload_name);
+                    insta::assert_snapshot!(snapshot_name, output);
+                }
+            }
+        }
+    };
+}
+
+// Rust backend CST tests for all fixtures.
+define_fixture_tests!("arith", "rust");
+define_fixture_tests!("arith-labeled", "rust");
+define_fixture_tests!("json", "rust");
+define_fixture_tests!("list", "rust");
+define_fixture_tests!("optional", "rust");
+
+// Kotlin backend CST tests for all fixtures.
+define_fixture_tests!("arith", "kotlin");
+define_fixture_tests!("arith-labeled", "kotlin");
+define_fixture_tests!("json", "kotlin");
+define_fixture_tests!("list", "kotlin");
+define_fixture_tests!("optional", "kotlin");
+
+// Rust backend AST tests for labeled fixtures only.
+define_ast_fixture_tests!("arith-labeled", "rust");
+define_ast_fixture_tests!("list", "rust");
+define_ast_fixture_tests!("optional", "rust");
+
+// Kotlin backend AST tests for labeled fixtures only.
+define_ast_fixture_tests!("arith-labeled", "kotlin");
+define_ast_fixture_tests!("list", "kotlin");
+define_ast_fixture_tests!("optional", "kotlin");

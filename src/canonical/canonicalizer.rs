@@ -1,18 +1,20 @@
 use super::finalize::finalize;
 use super::ir::{
-    AstField, AstNode, Expr, Import, ImportProvider, IrDocument, RuleDef, SourceInfo, Span, Symbol,
-    SymbolOrigin, TerminalDef,
+    AstField, AstList, AstNode, Expr, Import, ImportProvider, IrDocument, OpGroup as IrOpGroup,
+    RuleDef, SourceInfo, Span, Symbol, SymbolOrigin, TerminalDef,
 };
 use super::passes::run_to_fixpoint;
 use super::stdlib::find_std_terminal;
 use crate::dfa_compiler::compiler::{DfaCompileError, compile_dfa};
 use crate::dfa_compiler::dense::extract_dfa;
 use crate::parser::surface::{
-    Annotation, Directive, DirectiveValue, Expr as SurfaceExpr, ExprKind as SurfaceExprKind,
-    GrammarFile, ImportArg, Rule as SurfaceRule, Terminal as SurfaceTerminal,
+    Annotation, AnnotationArg, Directive, DirectiveValue, Expr as SurfaceExpr,
+    ExprKind as SurfaceExprKind, GrammarFile, OpGroup as SurfaceOpGroup, Rule as SurfaceRule,
+    Terminal as SurfaceTerminal,
 };
 use crate::util::fingerprint::fingerprint_str;
 use crate::util::id::{expr_id, rule_id, terminal_id};
+use crate::util::uid::{self, generate_uid};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -93,6 +95,15 @@ impl Canonicalizer {
             source_hash: fingerprint_str(&self.source_text),
         };
 
+        // Assign persistent UID to the grammar.
+        doc.grammar.uid = Some(generate_uid(
+            uid::UID_PREFIX_GRAMMAR,
+            &format!(
+                "v{}:{}",
+                doc.versions.grammar_version, doc.grammar.source.root_file
+            ),
+        ));
+
         let mut ctx = Context::new(&mut doc, &self.root_file);
 
         // Process directives first so that %skip and %start are known.
@@ -110,11 +121,20 @@ impl Canonicalizer {
         // Collect string literals and promote them to anonymous terminals.
         ctx.collect_anonymous_literals(&surface.rules)?;
 
+        // Mark @trivia terminals.
+        ctx.apply_trivia_annotations();
+
         // Process local rule definitions.
         ctx.process_rules(&surface.rules)?;
 
         // Collect labels from rule expressions and populate AstField entries.
         ctx.collect_labels()?;
+
+        // Apply @field annotations (overrides/adds fields declared via @field).
+        ctx.apply_field_annotations()?;
+
+        // Apply @list annotations.
+        ctx.apply_list_annotations();
 
         // Run canonicalizer optimization passes (C1, C3, C2) to fixpoint.
         if run_passes {
@@ -168,6 +188,20 @@ struct Context<'a> {
     imported_terminals: BTreeSet<String>,
     // Expression counter for generating unique expression IDs.
     expr_counter: HashMap<String, usize>,
+    // Pending @since/@deprecated annotations to apply to the next rule/terminal.
+    pending_annotations: Vec<String>,
+    // @inline targets collected before rules are registered.
+    pending_inlines: BTreeSet<String>,
+    // @expect target -> message, collected before rules registered.
+    pending_expects: BTreeMap<String, String>,
+    // @node rule -> PascalName
+    pending_nodes: BTreeMap<String, String>,
+    // @field rule -> list of field-specs (each is vec of (key,value) from one @field block)
+    pending_fields: BTreeMap<String, Vec<Vec<(String, String)>>>,
+    // terminals marked @trivia
+    pending_trivia: BTreeSet<String>,
+    // @list rule -> (separator, allow_trailing)
+    pending_lists: BTreeMap<String, (String, bool)>,
 }
 
 impl<'a> Context<'a> {
@@ -182,6 +216,13 @@ impl<'a> Context<'a> {
             local_terminals: BTreeSet::new(),
             imported_terminals: BTreeSet::new(),
             expr_counter: HashMap::new(),
+            pending_annotations: Vec::new(),
+            pending_inlines: BTreeSet::new(),
+            pending_expects: BTreeMap::new(),
+            pending_nodes: BTreeMap::new(),
+            pending_fields: BTreeMap::new(),
+            pending_trivia: BTreeSet::new(),
+            pending_lists: BTreeMap::new(),
         }
     }
 
@@ -207,16 +248,43 @@ impl<'a> Context<'a> {
                     DirectiveValue::Regex(pattern) => {
                         self.inline_skips.push(pattern.clone());
                     }
+                    _ => {}
                 },
                 "type" => {
-                    // MVP: %type is accepted but ignored except for validation.
-                    if let DirectiveValue::Ident(value) = &directive.value
-                        && value != "LL"
-                    {
-                        return Err(CanonicalizeError::InvalidDirectiveValue {
-                            name: "type".to_string(),
-                            message: format!("only 'LL' is supported in MVP, got '{value}'"),
-                        });
+                    if let DirectiveValue::TypeSpec { family, k } = &directive.value {
+                        if family != "LL" {
+                            return Err(CanonicalizeError::InvalidDirectiveValue {
+                                name: "type".to_string(),
+                                message: format!("only 'LL' is supported in MVP, got '{family}'"),
+                            });
+                        }
+                        self.doc.grammar.parser_type.family = family.clone();
+                        if let Some(requested_k) = k {
+                            self.doc.grammar.parser_type.requested_k = Some(*requested_k);
+                            self.doc.grammar.parser_type.auto_k = false;
+                        }
+                    }
+                }
+                "op" => {
+                    if let DirectiveValue::OpBlock(groups) = &directive.value {
+                        self.process_op_directive(groups)?;
+                    }
+                }
+                "version" => {
+                    if let DirectiveValue::Integer(version) = directive.value {
+                        if version == 0 {
+                            return Err(CanonicalizeError::InvalidDirectiveValue {
+                                name: "version".to_string(),
+                                message: "version must be a positive integer".to_string(),
+                            });
+                        }
+                        self.doc.grammar.version = version;
+                        self.doc.versions.grammar_version = version;
+                    }
+                }
+                "package" => {
+                    if let DirectiveValue::Ident(package) = &directive.value {
+                        self.doc.grammar.package_name = Some(package.clone());
                     }
                 }
                 _ => return Err(CanonicalizeError::UnknownDirective(directive.name.clone())),
@@ -225,20 +293,148 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    fn process_annotations(&mut self, annotations: &[Annotation]) -> Result<(), CanonicalizeError> {
-        for annotation in annotations {
-            if annotation.name != "import" {
-                return Err(CanonicalizeError::UnsupportedAnnotation(
-                    annotation.name.clone(),
-                ));
+    /// Validate and store operator groups from `%op { ... }`.
+    fn process_op_directive(&mut self, groups: &[SurfaceOpGroup]) -> Result<(), CanonicalizeError> {
+        let mut seen_names = BTreeSet::new();
+        let mut ir_groups = Vec::new();
+
+        for group in groups {
+            // Group names must be unique.
+            if !seen_names.insert(&group.name) {
+                return Err(CanonicalizeError::InvalidDirectiveValue {
+                    name: "op".to_string(),
+                    message: format!("duplicate operator group name '{}'", group.name),
+                });
             }
 
-            match &annotation.arg {
-                ImportArg::Symbol(parts) => {
-                    self.process_std_import(parts)?;
+            // Token spellings must be unique within a group.
+            let mut seen_spellings = BTreeSet::new();
+            let mut mappings = BTreeMap::new();
+            for (spelling, op_name) in &group.mappings {
+                if !seen_spellings.insert(spelling) {
+                    return Err(CanonicalizeError::InvalidDirectiveValue {
+                        name: "op".to_string(),
+                        message: format!(
+                            "duplicate token spelling '{}' in operator group '{}'",
+                            spelling, group.name
+                        ),
+                    });
                 }
-                ImportArg::File(path) => {
-                    self.process_file_include(path)?;
+                mappings.insert(spelling.clone(), op_name.clone());
+            }
+
+            ir_groups.push(IrOpGroup {
+                name: group.name.clone(),
+                mappings,
+            });
+        }
+
+        self.doc.ast.op_groups = ir_groups;
+        Ok(())
+    }
+
+    fn process_annotations(&mut self, annotations: &[Annotation]) -> Result<(), CanonicalizeError> {
+        for annotation in annotations {
+            match annotation.name.as_str() {
+                "import" => match &annotation.arg {
+                    AnnotationArg::Symbol(parts) => {
+                        self.process_std_import(parts)?;
+                    }
+                    AnnotationArg::File(path) => {
+                        self.process_file_include(path)?;
+                    }
+                    _ => {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                },
+                "since" | "deprecated" => {
+                    if let AnnotationArg::Integer(version) = annotation.arg {
+                        // Validate: version should not exceed grammar version.
+                        // Grammar version may not be set yet if %version appears after
+                        // annotations, so we defer the check to process_rules().
+                        let tag = format!("{}:{}", annotation.name, version);
+                        self.pending_annotations.push(tag);
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "inline" => {
+                    if let AnnotationArg::Inline(target) = &annotation.arg {
+                        self.pending_inlines.insert(target.clone());
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "expect" => {
+                    if let AnnotationArg::Expect { target, message } = &annotation.arg {
+                        self.pending_expects.insert(target.clone(), message.clone());
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "node" => {
+                    if let AnnotationArg::Node { target, name } = &annotation.arg {
+                        self.pending_nodes.insert(target.clone(), name.clone());
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "field" => {
+                    if let AnnotationArg::Field { target, spec } = &annotation.arg {
+                        self.pending_fields
+                            .entry(target.clone())
+                            .or_default()
+                            .push(spec.clone());
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "trivia" => {
+                    if let AnnotationArg::Trivia(target) = &annotation.arg {
+                        self.pending_trivia.insert(target.clone());
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "list" => {
+                    if let AnnotationArg::List { target, spec } = &annotation.arg {
+                        let mut separator = String::new();
+                        let mut allow_trailing = false;
+                        for (k, v) in spec {
+                            match k.as_str() {
+                                "separator" => separator = v.clone(),
+                                "allowTrailing" => allow_trailing = v == "true",
+                                _ => {}
+                            }
+                        }
+                        if !separator.is_empty() {
+                            self.pending_lists
+                                .insert(target.clone(), (separator, allow_trailing));
+                        }
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(CanonicalizeError::UnsupportedAnnotation(
+                        annotation.name.clone(),
+                    ));
                 }
             }
         }
@@ -286,8 +482,11 @@ impl<'a> Context<'a> {
 
         let dfa = compile_terminal_dfa(symbol_name, std_term.pattern, &[])?;
 
+        let terminal_uid = terminal_uid_seed("regex", None, Some(std_term.pattern), &[]);
+
         self.doc.lexicon.terminals.push(TerminalDef {
             id: entity_id.clone(),
+            uid: Some(generate_uid(uid::UID_PREFIX_TERM, &terminal_uid)),
             name: Some(symbol_name.clone()),
             kind: "regex".to_string(),
             value: None,
@@ -297,6 +496,7 @@ impl<'a> Context<'a> {
             priority: self.doc.lexicon.match_policy.regex_default_priority,
             skip: false,
             anonymous: false,
+            trivia: false,
             dfa: Some(dfa),
             fingerprint: String::new(),
         });
@@ -432,6 +632,10 @@ impl<'a> Context<'a> {
 
             self.doc.lexicon.terminals.push(TerminalDef {
                 id: entity_id,
+                uid: Some(generate_uid(
+                    uid::UID_PREFIX_TERM,
+                    &terminal_uid_seed(&kind, value.as_deref(), pattern.as_deref(), &flags),
+                )),
                 name: Some(name.clone()),
                 kind,
                 value,
@@ -441,6 +645,7 @@ impl<'a> Context<'a> {
                 priority,
                 skip: false,
                 anonymous: false,
+                trivia: false,
                 dfa,
                 fingerprint: String::new(),
             });
@@ -459,6 +664,10 @@ impl<'a> Context<'a> {
 
             self.doc.lexicon.terminals.push(TerminalDef {
                 id: entity_id.clone(),
+                uid: Some(generate_uid(
+                    uid::UID_PREFIX_TERM,
+                    &terminal_uid_seed("regex", None, Some(&pattern), &[]),
+                )),
                 name: Some(name.clone()),
                 kind: "regex".to_string(),
                 value: None,
@@ -468,6 +677,7 @@ impl<'a> Context<'a> {
                 priority: self.doc.lexicon.match_policy.regex_default_priority,
                 skip: true,
                 anonymous: true,
+                trivia: false,
                 dfa: Some(dfa),
                 fingerprint: String::new(),
             });
@@ -513,6 +723,10 @@ impl<'a> Context<'a> {
 
             self.doc.lexicon.terminals.push(TerminalDef {
                 id: entity_id.clone(),
+                uid: Some(generate_uid(
+                    uid::UID_PREFIX_TERM,
+                    &terminal_uid_seed("literal", Some(&value), None, &[]),
+                )),
                 name: None,
                 kind: "literal".to_string(),
                 value: Some(value.clone()),
@@ -522,6 +736,7 @@ impl<'a> Context<'a> {
                 priority: self.doc.lexicon.match_policy.literal_default_priority,
                 skip: false,
                 anonymous: true,
+                trivia: false,
                 dfa: None,
                 fingerprint: String::new(),
             });
@@ -562,6 +777,55 @@ impl<'a> Context<'a> {
             self.local_rules.insert(name.clone());
         }
 
+        // Validate @inline and @expect targets now that we know the local rules.
+        for target in &self.pending_inlines {
+            if !self.local_rules.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+        for target in self.pending_expects.keys() {
+            if !self.local_rules.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+        self.doc.ast.inlined_rules = std::mem::take(&mut self.pending_inlines);
+
+        // Validate @node and @field targets.
+        for target in self.pending_nodes.keys() {
+            if !self.local_rules.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+        for target in self.pending_fields.keys() {
+            if !self.local_rules.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+
+        // Validate @trivia (terminals) and @list (rules)
+        for target in &self.pending_trivia {
+            if !self.local_terminals.contains(target) && !self.imported_terminals.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+        for target in self.pending_lists.keys() {
+            if !self.local_rules.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+
         // Second pass: normalize expressions.
         for rule in rules {
             let name = &rule.name;
@@ -586,12 +850,36 @@ impl<'a> Context<'a> {
             );
 
             self.doc.syntax.rules.push(RuleDef {
-                id: entity_id,
+                id: entity_id.clone(),
+                uid: Some(generate_uid(
+                    uid::UID_PREFIX_RULE,
+                    &format!(
+                        "rule:{}:pos{}",
+                        self.doc.grammar.name,
+                        self.doc.syntax.rules.len()
+                    ),
+                )),
                 name: name.clone(),
                 expr,
-                annotations: Vec::new(),
+                annotations: std::mem::take(&mut self.pending_annotations),
                 fingerprint: String::new(),
+                expect_message: self.pending_expects.remove(name),
             });
+        }
+
+        // Pre-populate AST nodes from @node annotations (before labels collect; labels will merge).
+        for (rule_name, node_name) in std::mem::take(&mut self.pending_nodes) {
+            let rule_id = rule_id(&grammar_name, &rule_name);
+            let ast_node_id = format!("ast:{}:{}", grammar_name, node_name);
+            if !self.doc.ast.nodes.iter().any(|n| n.source_rule == rule_id) {
+                self.doc.ast.nodes.push(AstNode {
+                    id: ast_node_id,
+                    name: node_name,
+                    source_rule: rule_id,
+                    fields: vec![],
+                });
+            }
+            self.doc.ast.annotations_enabled = true;
         }
 
         Ok(())
@@ -605,7 +893,7 @@ impl<'a> Context<'a> {
     ) -> Result<Expr, CanonicalizeError> {
         let id = self.next_expr_id(rule_name, suffix);
 
-        match &expr.kind {
+        let mut result = match &expr.kind {
             SurfaceExprKind::Empty => Ok(Expr::empty(id)),
             SurfaceExprKind::Terminal(text) => {
                 if self.local_terminals.contains(text) || self.imported_terminals.contains(text) {
@@ -680,7 +968,35 @@ impl<'a> Context<'a> {
                     normalized_body,
                 ))
             }
-        }
+            SurfaceExprKind::OpAnnotation(group, body) => {
+                let normalized_body =
+                    self.normalize_expr(body, rule_name, &format!("{suffix}.op_body"))?;
+                // Validate that the group name (if provided) references a declared group.
+                if let Some(group_name) = group {
+                    let known = self.doc.ast.op_groups.iter().any(|g| &g.name == group_name);
+                    if !known {
+                        return Err(CanonicalizeError::InvalidDirectiveValue {
+                            name: "op".to_string(),
+                            message: format!(
+                                "operator group '{}' referenced by @op({}) is not declared in %op",
+                                group_name, group_name
+                            ),
+                        });
+                    }
+                }
+                // Encode @op as an annotation expr node with name "op".
+                // args[0] = group name (empty string for bare @op).
+                let args = match group {
+                    Some(g) => vec![g.clone()],
+                    None => vec![],
+                };
+                Ok(Expr::annotation(id, "op", args, normalized_body))
+            }
+        }?;
+
+        // Assign a persistent UID derived from the structural expression ID.
+        result.uid = Some(generate_uid(uid::UID_PREFIX_EXPR, &result.id));
+        Ok(result)
     }
 
     fn next_expr_id(&mut self, rule_name: &str, suffix: &str) -> String {
@@ -816,6 +1132,106 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    fn apply_field_annotations(&mut self) -> Result<(), CanonicalizeError> {
+        let grammar_name = self.doc.grammar.name.clone();
+
+        for (rule_name, field_decls) in std::mem::take(&mut self.pending_fields) {
+            let rule_id = rule_id(&grammar_name, &rule_name);
+
+            let node_idx = match self
+                .doc
+                .ast
+                .nodes
+                .iter()
+                .position(|n| n.source_rule == rule_id)
+            {
+                Some(i) => i,
+                None => {
+                    // create default if @field declares fields without prior @node/labels
+                    let node_name = format!("{}Node", rule_name);
+                    let id = format!("ast:{}:{}", grammar_name, node_name);
+                    self.doc.ast.nodes.push(AstNode {
+                        id,
+                        name: node_name,
+                        source_rule: rule_id.clone(),
+                        fields: vec![],
+                    });
+                    self.doc.ast.nodes.len() - 1
+                }
+            };
+
+            let node = &mut self.doc.ast.nodes[node_idx];
+            self.doc.ast.annotations_enabled = true;
+
+            for decl in field_decls {
+                let mut fname = String::new();
+                let mut ffrom: Vec<String> = vec![];
+                let mut fkind = None;
+                let mut fcard = None;
+                for (k, v) in decl {
+                    match k.as_str() {
+                        "name" => fname = v,
+                        "from" => ffrom = vec![v],
+                        "kind" => fkind = Some(v),
+                        "cardinality" => fcard = Some(v),
+                        "flatten" => { /* not yet in AstField; ignored for now */ }
+                        _ => {}
+                    }
+                }
+                if fname.is_empty() {
+                    continue;
+                }
+                let kind = fcard.unwrap_or_else(|| "one".to_string());
+                let element = fkind.unwrap_or_else(|| "node".to_string());
+                let new_field = AstField {
+                    name: fname.clone(),
+                    kind,
+                    element,
+                    from: ffrom,
+                };
+                // @field wins over labels for same name
+                node.fields.retain(|f| f.name != fname);
+                node.fields.push(new_field);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_trivia_annotations(&mut self) {
+        for term in &mut self.doc.lexicon.terminals {
+            if self
+                .pending_trivia
+                .contains(&term.name.clone().unwrap_or_default())
+                || self
+                    .pending_trivia
+                    .contains(&term.id.split('.').last().unwrap_or("").to_string())
+            {
+                term.trivia = true;
+            }
+        }
+        // also check by id suffix
+        let trivia_ids: BTreeSet<_> = self.pending_trivia.iter().cloned().collect();
+        for term in &mut self.doc.lexicon.terminals {
+            if trivia_ids.contains(&term.id)
+                || trivia_ids.contains(term.name.as_deref().unwrap_or(""))
+            {
+                term.trivia = true;
+            }
+        }
+    }
+
+    fn apply_list_annotations(&mut self) {
+        for (target, (sep, allow)) in std::mem::take(&mut self.pending_lists) {
+            let rule_id = rule_id(&self.doc.grammar.name, &target);
+            self.doc.ast.lists.push(AstList {
+                target_rule: rule_id,
+                separator: sep,
+                allow_trailing: allow,
+            });
+            self.doc.ast.annotations_enabled = true;
+        }
+    }
+
     fn run_optimization_passes(&mut self) {
         run_to_fixpoint(&mut self.doc.syntax.rules, &self.doc.grammar.name);
     }
@@ -846,6 +1262,26 @@ fn split_regex_literal(text: &str) -> (String, Vec<String>) {
         }
     }
     (text.to_string(), Vec::new())
+}
+
+/// Build a stable seed string for terminal UID generation.
+///
+/// The seed is based on the terminal's semantic identity (kind, value, pattern, flags)
+/// rather than its name, so UIDs survive renames.
+fn terminal_uid_seed(
+    kind: &str,
+    value: Option<&str>,
+    pattern: Option<&str>,
+    flags: &[String],
+) -> String {
+    let flags_str = flags.join(",");
+    format!(
+        "{}:{}:{}:{}",
+        kind,
+        value.unwrap_or(""),
+        pattern.unwrap_or(""),
+        flags_str,
+    )
 }
 
 /// Compile a regex terminal pattern and flags into a portable dense DFA.
@@ -879,6 +1315,9 @@ fn collect_literals(expr: &SurfaceExpr, literals: &mut BTreeSet<String>) {
             collect_literals(body, literals);
         }
         SurfaceExprKind::Label(_, body) => {
+            collect_literals(body, literals);
+        }
+        SurfaceExprKind::OpAnnotation(_, body) => {
             collect_literals(body, literals);
         }
         _ => {}
@@ -1087,6 +1526,14 @@ mod tests {
     fn canonicalize(source: &str) -> Result<IrDocument, CanonicalizeError> {
         let surface = Parser::new().parse(source).unwrap();
         Canonicalizer::new("test.ehwaz", source).canonicalize(surface)
+    }
+
+    fn canonicalize_with_filename(
+        filename: &str,
+        source: &str,
+    ) -> Result<IrDocument, CanonicalizeError> {
+        let surface = Parser::new().parse(source).unwrap();
+        Canonicalizer::new(filename, source).canonicalize(surface)
     }
 
     #[test]
@@ -1507,5 +1954,977 @@ param = IDENT
         assert_eq!(item.kind, "many");
         // Two occurrences should produce two from IDs.
         assert_eq!(item.from.len(), 2);
+    }
+    #[test]
+    fn op_directive_stores_groups_in_ast() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op {
+  infix {
+    "+": Add,
+    "-": Sub,
+  }
+  prefix {
+    "!": Not,
+  }
+}
+expr = term (("+" | "-") term)*
+term = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(doc.ast.op_groups.len(), 2);
+
+        let infix = &doc.ast.op_groups[0];
+        assert_eq!(infix.name, "infix");
+        assert_eq!(infix.mappings.len(), 2);
+        assert_eq!(infix.mappings.get("+").map(|s| s.as_str()), Some("Add"));
+        assert_eq!(infix.mappings.get("-").map(|s| s.as_str()), Some("Sub"));
+
+        let prefix = &doc.ast.op_groups[1];
+        assert_eq!(prefix.name, "prefix");
+        assert_eq!(prefix.mappings.len(), 1);
+        assert_eq!(prefix.mappings.get("!").map(|s| s.as_str()), Some("Not"));
+    }
+
+    #[test]
+    fn op_directive_duplicate_group_name_is_error() {
+        let source = r#"
+%grammar Ops
+%start expr
+%op {
+  infix { "+": Add }
+  infix { "-": Sub }
+}
+expr = term (("+" | "-") term)*
+term = NUMBER
+"#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("duplicate operator group name"));
+        assert!(msg.contains("infix"));
+    }
+
+    #[test]
+    fn op_directive_duplicate_spelling_in_group_is_error() {
+        let source = r#"
+%grammar Ops
+%start expr
+%op {
+  infix {
+    "+": Add,
+    "+": Plus,
+  }
+}
+expr = term (("+" | "-") term)*
+term = NUMBER
+"#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("duplicate token spelling"));
+        assert!(msg.contains("+"));
+    }
+
+    #[test]
+    fn op_annotation_with_unknown_group_is_error() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix { "+": Add } }
+expr = term ("+"@op(nonexistent) term)*
+term = NUMBER
+"#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("operator group"));
+        assert!(msg.contains("nonexistent"));
+    }
+
+    #[test]
+    fn op_annotation_bare_encodes_as_annotation_expr() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix { "+": Add } }
+expr = term ("+"@op term)*
+term = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+        // The @op annotation should be preserved as an annotation expr node.
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "expr")
+            .expect("expr rule missing");
+
+        // Walk the expression tree to find the annotation node.
+        fn find_op_annotation(expr: &Expr) -> bool {
+            if let Some(ann) = &expr.annotation {
+                if ann.name == "op" {
+                    return true;
+                }
+            }
+            for item in &expr.items {
+                if find_op_annotation(item) {
+                    return true;
+                }
+            }
+            for arm in &expr.arms {
+                if find_op_annotation(arm) {
+                    return true;
+                }
+            }
+            if let Some(body) = &expr.body {
+                if find_op_annotation(body) {
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(find_op_annotation(&expr_rule.expr));
+    }
+
+    #[test]
+    fn op_annotation_with_group_encodes_group_name_in_args() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix { "+": Add } }
+expr = term ("+"@op(infix) term)*
+term = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "expr")
+            .expect("expr rule missing");
+
+        // Find the annotation node and check its args.
+        fn find_op_args(expr: &Expr) -> Option<Vec<String>> {
+            if let Some(ann) = &expr.annotation {
+                if ann.name == "op" {
+                    return Some(ann.args.clone());
+                }
+            }
+            for item in &expr.items {
+                if let Some(args) = find_op_args(item) {
+                    return Some(args);
+                }
+            }
+            for arm in &expr.arms {
+                if let Some(args) = find_op_args(arm) {
+                    return Some(args);
+                }
+            }
+            if let Some(body) = &expr.body {
+                if let Some(args) = find_op_args(body) {
+                    return Some(args);
+                }
+            }
+            None
+        }
+        let args = find_op_args(&expr_rule.expr).expect("op annotation not found");
+        assert_eq!(args, vec!["infix"]);
+    }
+
+    #[test]
+    fn type_directive_with_k_sets_requested_k_and_disables_auto_k() {
+        let source = r#"
+%grammar Test
+%type LL(3)
+%start expr
+expr = NUMBER
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        let pt = &doc.grammar.parser_type;
+        assert_eq!(pt.family, "LL");
+        assert_eq!(pt.requested_k, Some(3));
+        assert!(!pt.auto_k);
+    }
+
+    #[test]
+    fn type_directive_without_k_keeps_auto_k() {
+        let source = r#"
+%grammar Test
+%type LL
+%start expr
+expr = NUMBER
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        let pt = &doc.grammar.parser_type;
+        assert_eq!(pt.family, "LL");
+        assert_eq!(pt.requested_k, None);
+        assert!(pt.auto_k);
+    }
+
+    #[test]
+    fn version_directive_sets_grammar_and_versions() {
+        let source = r#"
+%grammar Test
+%version 5
+%start expr
+expr = NUMBER
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(doc.grammar.version, 5);
+        assert_eq!(doc.versions.grammar_version, 5);
+    }
+
+    #[test]
+    fn version_directive_defaults_to_1_when_omitted() {
+        let source = r#"
+%grammar Test
+%start expr
+expr = NUMBER
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(doc.grammar.version, 1);
+        assert_eq!(doc.versions.grammar_version, 1);
+    }
+
+    #[test]
+    fn version_directive_zero_is_error() {
+        let source = r#"
+%grammar Test
+%version 0
+%start expr
+expr = NUMBER
+NUMBER = /[0-9]+/
+"#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("version must be a positive integer"));
+    }
+
+    #[test]
+    fn since_annotation_stored_on_rule() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@since(2)
+expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "expr")
+            .expect("expr rule missing");
+        assert_eq!(expr_rule.annotations, vec!["since:2"]);
+    }
+
+    #[test]
+    fn deprecated_annotation_stored_on_rule() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@deprecated(3)
+old_rule = NUMBER
+
+expr = old_rule
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        let old_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "old_rule")
+            .expect("old_rule missing");
+        assert_eq!(old_rule.annotations, vec!["deprecated:3"]);
+    }
+
+    #[test]
+    fn since_and_deprecated_on_same_rule() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@since(1)
+@deprecated(5)
+expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "expr")
+            .expect("expr rule missing");
+        assert_eq!(expr_rule.annotations, vec!["since:1", "deprecated:5"]);
+    }
+
+    #[test]
+    fn annotations_do_not_leak_to_next_rule() {
+        let source = r#"
+%grammar Test
+%start a
+
+@since(2)
+a = "x"
+b = "y"
+"#;
+        let doc = canonicalize(source).unwrap();
+        let a_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "a")
+            .expect("a rule missing");
+        let b_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "b")
+            .expect("b rule missing");
+        assert_eq!(a_rule.annotations, vec!["since:2"]);
+        assert!(b_rule.annotations.is_empty());
+    }
+
+    #[test]
+    fn inline_annotation_stored_in_ast() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@inline helper
+expr = helper "+" NUMBER
+helper = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert!(doc.ast.inlined_rules.contains("helper"));
+        assert!(!doc.ast.inlined_rules.contains("expr"));
+
+        let helper_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "helper")
+            .expect("helper rule missing");
+        // @inline does not go into rule annotations vec (it's structural)
+        assert!(helper_rule.annotations.is_empty());
+    }
+
+    #[test]
+    fn expect_annotation_stored_on_rule() {
+        let source = r#"
+%grammar Test
+%start stmt
+
+@expect stmt "a statement was expected here"
+stmt = expr
+
+expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        let stmt_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "stmt")
+            .expect("stmt rule missing");
+        assert_eq!(
+            stmt_rule.expect_message.as_deref(),
+            Some("a statement was expected here")
+        );
+
+        let expr_rule = doc
+            .syntax
+            .rules
+            .iter()
+            .find(|r| r.name == "expr")
+            .expect("expr rule missing");
+        assert!(expr_rule.expect_message.is_none());
+    }
+
+    #[test]
+    fn expect_on_undefined_rule_is_error() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@expect missing "foo"
+expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "missing"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn node_annotation_sets_ast_node_name() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@node expr MyExpr
+expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert!(doc.ast.annotations_enabled);
+        assert_eq!(doc.ast.nodes.len(), 1);
+        let n = &doc.ast.nodes[0];
+        assert_eq!(n.name, "MyExpr");
+        assert_eq!(n.source_rule, "rule:Test.expr");
+    }
+
+    #[test]
+    fn field_annotation_populates_and_overrides_fields() {
+        let source = r#"
+    %grammar Test
+    %start s
+
+    s = x y
+    x = NUMBER
+    y = NUMBER
+
+    @field s { name: first, from: x[0] }
+    @field s { name: second, from: y[0], cardinality: one }
+
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        assert!(doc.ast.annotations_enabled);
+        let node = doc
+            .ast
+            .nodes
+            .iter()
+            .find(|n| n.source_rule == "rule:Test.s")
+            .expect("s node");
+        assert_eq!(node.fields.len(), 2);
+        let first = node.fields.iter().find(|f| f.name == "first").unwrap();
+        assert_eq!(first.from, vec!["x[0]".to_string()]);
+        let second = node.fields.iter().find(|f| f.name == "second").unwrap();
+        assert_eq!(second.kind, "one");
+    }
+
+    #[test]
+    fn package_directive_sets_package_name() {
+        let source = r#"
+    %grammar Test
+    %package com.example.test
+    %start expr
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(
+            doc.grammar.package_name.as_deref(),
+            Some("com.example.test")
+        );
+    }
+
+    #[test]
+    fn trivia_annotation_marks_terminal_as_trivia() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @trivia COMMENT
+    COMMENT = /\/\/.*/
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        let comment = doc
+            .lexicon
+            .terminals
+            .iter()
+            .find(|t| t.name == Some("COMMENT".to_string()))
+            .expect("COMMENT terminal");
+        assert!(comment.trivia);
+    }
+
+    #[test]
+    fn list_annotation_stored_in_ast() {
+        let source = r#"
+    %grammar Test
+    %start items
+
+    @list items { separator: ",", allowTrailing: true }
+    items = item ("," item)*
+    item = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        assert!(doc.ast.annotations_enabled);
+        assert_eq!(doc.ast.lists.len(), 1);
+        let list = &doc.ast.lists[0];
+        assert_eq!(list.target_rule, "rule:Test.items");
+        assert_eq!(list.separator, ",");
+        assert!(list.allow_trailing);
+    }
+
+    #[test]
+    fn field_annotation_creates_node_when_none_exists() {
+        let source = r#"
+    %grammar Test
+    %start s
+
+    s = NUMBER
+
+    @field s { name: value, from: NUMBER }
+
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        let node = doc
+            .ast
+            .nodes
+            .iter()
+            .find(|n| n.source_rule == "rule:Test.s")
+            .expect("s node");
+        assert_eq!(node.fields.len(), 1);
+        assert_eq!(node.fields[0].name, "value");
+    }
+
+    #[test]
+    fn label_with_inconsistent_element_types_is_error() {
+        let source = r#"
+        %grammar Test
+        %start expr
+
+        @import std.IDENT
+        @import std.NUMBER
+        @import std.WHITESPACE
+
+        expr = x:NUMBER x:IDENT
+        "#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("inconsistent element types"));
+    }
+
+    #[test]
+    fn inline_on_undefined_rule_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @inline missing
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "missing"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn node_on_undefined_rule_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @node missing MyNode
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "missing"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn field_on_undefined_rule_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @field missing { name: foo }
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "missing"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn list_on_undefined_rule_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @list missing { separator: "," }
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "missing"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn trivia_on_undefined_terminal_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @trivia MISSING
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "MISSING"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn undefined_start_rule_is_error() {
+        let source = r#"
+    %grammar Test
+    %start nonexistent
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedStartRule(name) => {
+                assert!(name.contains("nonexistent"));
+            }
+            _ => panic!("expected UndefinedStartRule, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn undefined_terminal_in_rule_body_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    expr = UNDEFINED
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "UNDEFINED"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn undefined_rule_in_rule_body_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    expr = missing
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UndefinedSymbol { name } => assert_eq!(name, "missing"),
+            _ => panic!("expected UndefinedSymbol, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn regex_literal_in_rule_body_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    expr = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("regex literals are not allowed in rule bodies"));
+    }
+
+    #[test]
+    fn duplicate_terminal_definition_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    NUMBER = /[0-9]+/
+    NUMBER = /[a-z]+/
+    expr = NUMBER
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::DuplicateDefinition { kind, name } => {
+                assert_eq!(kind, "terminal");
+                assert_eq!(name, "NUMBER");
+            }
+            _ => panic!("expected DuplicateDefinition, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_with_rule_body_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    NUMBER = expr
+    expr = NUMBER
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("terminal definition must be a regex or string literal"));
+    }
+
+    #[test]
+    fn unknown_std_import_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    @import std.UNKNOWN
+    expr = NUMBER
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UnknownStdImport(name) => assert_eq!(name, "UNKNOWN"),
+            _ => panic!("expected UnknownStdImport, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn std_import_with_wrong_parts_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    @import foo.bar.baz
+    expr = NUMBER
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("imported symbol"));
+    }
+
+    #[test]
+    fn duplicate_std_import_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    @import std.NUMBER
+    @import std.NUMBER
+    expr = NUMBER
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::DuplicateDefinition { kind, name } => {
+                assert_eq!(kind, "terminal");
+                assert_eq!(name, "NUMBER");
+            }
+            _ => panic!("expected DuplicateDefinition, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_type_family_is_error() {
+        let source = r#"
+    %grammar Test
+    %type LR
+    %start expr
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("only 'LL' is supported"));
+    }
+
+    #[test]
+    fn unknown_directive_is_error() {
+        // The parser rejects unknown directives at parse time, so we need to
+        // construct a surface AST directly to test the canonicalizer's handling.
+        let mut surface = GrammarFile::default();
+        surface.directives.push(crate::parser::surface::Directive {
+            name: "unknown_directive".to_string(),
+            value: crate::parser::surface::DirectiveValue::Ident("value".to_string()),
+            span: Span::new(0, 30),
+        });
+        surface.rules.push(Rule {
+            name: "expr".to_string(),
+            expr: SurfaceExpr::terminal("NUMBER", Span::new(30, 36)),
+            span: Span::new(30, 50),
+        });
+        surface.terminals.push(crate::parser::surface::Terminal {
+            name: "NUMBER".to_string(),
+            expr: SurfaceExpr::regex_literal("[0-9]+", Span::new(50, 60)),
+            span: Span::new(50, 60),
+        });
+
+        let doc = Canonicalizer::new("test.ehwaz", "")
+            .canonicalize(surface)
+            .unwrap_err();
+        match doc {
+            CanonicalizeError::UnknownDirective(name) => {
+                assert_eq!(name, "unknown_directive");
+            }
+            _ => panic!("expected UnknownDirective, got {doc:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_annotation_is_error() {
+        let source = r#"
+    %grammar Test
+    %start expr
+
+    @unknown_annotation foo
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        match err {
+            CanonicalizeError::UnsupportedAnnotation(name) => {
+                assert_eq!(name, "unknown_annotation");
+            }
+            _ => panic!("expected UnsupportedAnnotation, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_skip_directive_creates_anonymous_terminal() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    %skip /[ \t\n]+/
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        let skip_terminals: Vec<_> = doc.lexicon.terminals.iter().filter(|t| t.skip).collect();
+        assert!(!skip_terminals.is_empty());
+        assert!(skip_terminals.iter().any(|t| t.anonymous));
+    }
+
+    #[test]
+    fn string_literal_terminal_is_created() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    SEMI = ";"
+    expr = NUMBER SEMI
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        let semi = doc
+            .lexicon
+            .terminals
+            .iter()
+            .find(|t| t.name == Some("SEMI".to_string()))
+            .expect("SEMI terminal");
+        assert_eq!(semi.kind, "literal");
+        assert_eq!(semi.value.as_deref(), Some(";"));
+    }
+
+    #[test]
+    fn grammar_name_derived_from_camelcase_filename() {
+        let source = "expr = NUMBER; NUMBER = /[0-9]+/;";
+        let doc = canonicalize_with_filename("my_complex_grammar.ehwaz", source).unwrap();
+        assert_eq!(doc.grammar.name, "MyComplexGrammar");
+    }
+
+    #[test]
+    fn grammar_name_defaults_when_no_filename() {
+        let source = "expr = NUMBER; NUMBER = /[0-9]+/;";
+        let doc = canonicalize_with_filename("", source).unwrap();
+        // Empty filename falls back to "Grammar".
+        assert_eq!(doc.grammar.name, "Grammar");
+    }
+
+    #[test]
+    fn canonicalize_without_passes_skips_optimization() {
+        let source = r#"
+    %grammar Test
+    %start expr
+    expr = (NUMBER)
+    NUMBER = /[0-9]+/
+    "#;
+        let surface = Parser::new().parse(source).unwrap();
+        let doc = Canonicalizer::new("test.ehwaz", source)
+            .canonicalize_without_passes(surface)
+            .unwrap();
+        // Without passes, the singleton alternative/sequence wrapping may remain.
+        assert_eq!(doc.grammar.name, "Test");
+    }
+
+    #[test]
+    fn include_file_error_when_file_missing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let grammar_path = temp.path().join("main.ehwaz");
+        std::fs::write(
+                &grammar_path,
+                "%grammar Test\n%start expr\n@import \"./missing.ehwaz\"\nexpr = NUMBER\nNUMBER = /[0-9]+/\n",
+            )
+            .expect("write grammar");
+
+        let source = std::fs::read_to_string(&grammar_path).expect("read grammar");
+        let surface = Parser::new().parse(&source).expect("parse");
+        let result = Canonicalizer::new(&grammar_path, &source).canonicalize(surface);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn include_file_success() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let included_path = temp.path().join("included.ehwaz");
+        std::fs::write(&included_path, "EXTRA = /x/\n").expect("write included");
+
+        let grammar_path = temp.path().join("main.ehwaz");
+        std::fs::write(
+                &grammar_path,
+                "%grammar Test\n%start expr\n@import \"./included.ehwaz\"\nexpr = NUMBER\nNUMBER = /[0-9]+/\n",
+            )
+            .expect("write grammar");
+
+        let source = std::fs::read_to_string(&grammar_path).expect("read grammar");
+        let surface = Parser::new().parse(&source).expect("parse");
+        let doc = Canonicalizer::new(&grammar_path, &source)
+            .canonicalize(surface)
+            .expect("canonicalize");
+        assert!(doc.imports.iter().any(|i| i.kind == "file"));
     }
 }

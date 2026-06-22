@@ -1,0 +1,535 @@
+use crate::backend::kotlin::token::to_pascal_case;
+use crate::canonical::ir::{AstField, IrDocument};
+
+/// Region markers for the Kotlin AST section.
+pub const AST_REGION_START: &str = "// <ehwaz:region ast:start>";
+pub const AST_REGION_END: &str = "// <ehwaz:region ast:end>";
+
+/// Generate Kotlin AST type definitions from `ast.nodes` and operator enums from `ast.op_groups`.
+pub fn generate_ast_section(ir: &IrDocument) -> String {
+    let mut out = String::new();
+
+    // Generate operator enums from %op groups.
+    for group in &ir.ast.op_groups {
+        let enum_name = to_pascal_case(&group.name) + "Op";
+        out.push_str(&format!("enum class {enum_name} {{\n"));
+        for (_spelling, op_name) in &group.mappings {
+            out.push_str(&format!("    {op_name},\n"));
+        }
+
+        out.push_str(&format!(
+            "    companion object {{\n\
+             \x20       fun fromTokenText(text: String): {enum_name}? = when (text) {{\n"
+        ));
+        for (spelling, op_name) in &group.mappings {
+            out.push_str(&format!(
+                "            \"{spelling}\" -> {enum_name}.{op_name}\n"
+            ));
+        }
+        out.push_str("            else -> null\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
+    }
+
+    // Generate resolve_op and ResolvedOp if any op groups.
+    if !ir.ast.op_groups.is_empty() {
+        out.push_str(
+            "fun resolveOp(group: String, text: String): ResolvedOp? {{\n\
+             \x20   return when (group) {{\n",
+        );
+        for group in &ir.ast.op_groups {
+            let enum_name = to_pascal_case(&group.name) + "Op";
+            out.push_str(&format!(
+                "        \"{group_name}\" -> {enum_name}.fromTokenText(text)?.let {{ ResolvedOp.{enum_name}(it) }}\n",
+                group_name = group.name,
+                enum_name = enum_name
+            ));
+        }
+        out.push_str("        else -> null\n    }\n}\n\n");
+
+        out.push_str("sealed class ResolvedOp {\n");
+        for group in &ir.ast.op_groups {
+            let enum_name = to_pascal_case(&group.name) + "Op";
+            out.push_str(&format!(
+                "    data class {enum_name}(val value: {enum_name}) : ResolvedOp()\n"
+            ));
+        }
+        out.push_str("}\n\n");
+    }
+
+    // Generate AST data classes.
+    for node in &ir.ast.nodes {
+        let class_name = &node.name;
+        out.push_str(&format!("data class {class_name}(\n"));
+
+        for (i, field) in node.fields.iter().enumerate() {
+            let field_type = ast_field_type(field, ir);
+            let comma = if i + 1 < node.fields.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    val {}: {}{}\n",
+                field.name, field_type, comma
+            ));
+        }
+
+        out.push_str(")\n\n");
+    }
+
+    if out.is_empty() {
+        return "// No AST annotations defined.\n".to_string();
+    }
+
+    // Generate cstToAst conversion.
+    generate_cst_to_ast(ir, &mut out);
+
+    out
+}
+
+fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
+    out.push_str("sealed class AstNode {\n");
+    for node in &ir.ast.nodes {
+        let struct_name = &node.name;
+        let wrapper_name = format!("{struct_name}Wrapper");
+        out.push_str(&format!(
+            "    data class {wrapper_name}(val node: {struct_name}) : AstNode()\n"
+        ));
+    }
+    out.push_str("}\n\n");
+
+    out.push_str(
+        "fun cstToAst(cst: Cst): AstNode? {\n\
+         \x20   val rootId = cst.root\n\
+         \x20   val rootKind = cst.kind(rootId)\n\
+         \x20   return convertNode(cst, rootId, rootKind)\n\
+         }\n\n",
+    );
+
+    out.push_str(
+        "private fun convertNode(cst: Cst, nodeId: NodeId, ruleKind: String): AstNode? {\n\
+         \x20   return when (ruleKind) {\n",
+    );
+    for node in &ir.ast.nodes {
+        let struct_name = &node.name;
+        let rule_kind_name = node
+            .source_rule
+            .split(':')
+            .nth(2)
+            .unwrap_or(&node.source_rule);
+        out.push_str(&format!("        \"{rule_kind_name}\" -> {{\n"));
+        out.push_str("            val fields = cst.nodeFields(nodeId)\n");
+
+        for field in &node.fields {
+            let field_name = &field.name;
+            let field_type = ast_field_type(field, ir);
+            match field.kind.as_str() {
+                "one" => {
+                    out.push_str(&format!(
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }} ?: {default}\n",
+                        field_name = field_name,
+                        cap_field = to_pascal_case(field_name),
+                        element_pascal = to_pascal_case(&field.element),
+                        default = if field_type.ends_with('?') { "null" } else { "error(\"missing\")" }
+                    ));
+                }
+                "optional" => {
+                    out.push_str(&format!(
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }}\n",
+                        field_name = field_name,
+                        cap_field = to_pascal_case(field_name),
+                        element_pascal = to_pascal_case(&field.element)
+                    ));
+                }
+                "many" => {
+                    out.push_str(&format!(
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.mapNotNull {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }} ?: emptyList()\n",
+                        field_name = field_name,
+                        cap_field = to_pascal_case(field_name),
+                        element_pascal = to_pascal_case(&field.element)
+                    ));
+                }
+                _ => {
+                    out.push_str(&format!(
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }} ?: {default}\n",
+                        field_name = field_name,
+                        cap_field = to_pascal_case(field_name),
+                        element_pascal = to_pascal_case(&field.element),
+                        default = if field_type.ends_with('?') { "null" } else { "error(\"missing\")" }
+                    ));
+                }
+            }
+        }
+
+        out.push_str(&format!(
+            "            AstNode.{wrapper_name}({struct_name}(\n",
+            wrapper_name = format!("{struct_name}Wrapper"),
+            struct_name = struct_name
+        ));
+        for field in &node.fields {
+            out.push_str(&format!(
+                "                {field_name} = {field_name},\n",
+                field_name = field.name
+            ));
+        }
+        out.push_str("            ))\n");
+        out.push_str("        }\n");
+    }
+    out.push_str("        else -> null\n    }\n}\n\n");
+
+    // child converters — keyed by (field name, element) so same-named fields with
+    // different element types each get their own converter.
+    let mut seen = std::collections::BTreeSet::new();
+    for node in &ir.ast.nodes {
+        for field in &node.fields {
+            let element_pascal = to_pascal_case(&field.element);
+            let fn_name = format!(
+                "convertChild{}{}",
+                to_pascal_case(&field.name),
+                element_pascal
+            );
+            if !seen.insert(fn_name.clone()) {
+                continue;
+            }
+            let element = &field.element;
+            let ret = ast_element_type(element, ir);
+            out.push_str(&format!(
+                "private fun {fn_name}(cst: Cst, nodeId: NodeId): {ret}? {{\n",
+                fn_name = fn_name,
+                ret = ret
+            ));
+            if element.starts_with("rule:") {
+                let rule_kind = element.split(':').nth(2).unwrap_or(element);
+                out.push_str(&format!(
+                    "    val n = convertNode(cst, nodeId, \"{rule_kind}\") ?: return null\n    return when (n) {{\n",
+                    rule_kind = rule_kind
+                ));
+                if let Some(target) = ir.ast.nodes.iter().find(|n| n.source_rule == *element) {
+                    let target_wrapper = format!("{}Wrapper", target.name);
+                    out.push_str(&format!(
+                        "        is AstNode.{} -> n.node\n",
+                        target_wrapper
+                    ));
+                    out.push_str("        else -> null\n    }\n");
+                } else {
+                    out.push_str("        else -> null\n    }\n");
+                }
+            } else if element.starts_with("term:") {
+                out.push_str("    return cst.node(nodeId).token?.text\n");
+            } else {
+                out.push_str("    return null\n");
+            }
+            out.push_str("}\n\n");
+        }
+    }
+}
+
+/// Map an AstField to its Kotlin type.
+fn ast_field_type(field: &AstField, ir: &IrDocument) -> String {
+    let element_type = ast_element_type(&field.element, ir);
+    match field.kind.as_str() {
+        "one" => element_type,
+        "optional" => format!("{element_type}?"),
+        "many" => format!("List<{element_type}>"),
+        _ => element_type,
+    }
+}
+
+/// Map an element reference to a Kotlin type name.
+fn ast_element_type(element: &str, ir: &IrDocument) -> String {
+    if element.starts_with("rule:") {
+        let rule_id = element;
+        if let Some(node) = ir.ast.nodes.iter().find(|n| n.source_rule == rule_id) {
+            return node.name.clone();
+        }
+        let rule_name = rule_id.split(':').nth(2).unwrap_or(rule_id);
+        return format!("{}Node", to_pascal_case(rule_name));
+    }
+
+    if element.starts_with("term:") {
+        return "String".to_string();
+    }
+
+    match element {
+        "sequence" | "alternative" => "CstNode".to_string(),
+        _ => "CstNode".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::ir::{AstField, AstNode, IrDocument, OpGroup};
+    use std::collections::BTreeMap;
+
+    fn make_ir_with_ast_nodes(nodes: Vec<AstNode>) -> IrDocument {
+        let mut ir = IrDocument::new("Test");
+        ir.ast.nodes = nodes;
+        ir
+    }
+
+    fn make_node(name: &str, source_rule: &str, fields: Vec<AstField>) -> AstNode {
+        AstNode {
+            id: format!("ast:Test.{name}"),
+            name: name.to_string(),
+            source_rule: source_rule.to_string(),
+            fields,
+        }
+    }
+
+    fn make_field(name: &str, kind: &str, element: &str) -> AstField {
+        AstField {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            element: element.to_string(),
+            from: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ast_element_type_returns_node_name_for_known_rule() {
+        let node = make_node("Expr", "rule:Test.expr", vec![]);
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let result = ast_element_type("rule:Test.expr", &ir);
+        assert_eq!(result, "Expr");
+    }
+
+    #[test]
+    fn ast_element_type_returns_pascal_node_for_unknown_rule() {
+        let ir = IrDocument::new("Test");
+        let result = ast_element_type("rule:Test.expr", &ir);
+        // The to_pascal_case function converts the entire string, so the result
+        // includes the "rule:Test." prefix converted to PascalCase.
+        assert!(result.ends_with("ExprNode"));
+    }
+
+    #[test]
+    fn ast_element_type_returns_string_for_terminal() {
+        let ir = IrDocument::new("Test");
+        let result = ast_element_type("term:Test.NUMBER", &ir);
+        assert_eq!(result, "String");
+    }
+
+    #[test]
+    fn ast_element_type_returns_cst_node_for_sequence() {
+        let ir = IrDocument::new("Test");
+        let result = ast_element_type("sequence", &ir);
+        assert_eq!(result, "CstNode");
+    }
+
+    #[test]
+    fn ast_element_type_returns_cst_node_for_alternative() {
+        let ir = IrDocument::new("Test");
+        let result = ast_element_type("alternative", &ir);
+        assert_eq!(result, "CstNode");
+    }
+
+    #[test]
+    fn ast_element_type_returns_cst_node_for_unknown() {
+        let ir = IrDocument::new("Test");
+        let result = ast_element_type("unknown", &ir);
+        assert_eq!(result, "CstNode");
+    }
+
+    #[test]
+    fn ast_field_type_returns_element_type_for_one() {
+        let field = make_field("x", "one", "term:Test.NUMBER");
+        let ir = IrDocument::new("Test");
+        let result = ast_field_type(&field, &ir);
+        assert_eq!(result, "String");
+    }
+
+    #[test]
+    fn ast_field_type_returns_nullable_for_optional() {
+        let field = make_field("x", "optional", "term:Test.NUMBER");
+        let ir = IrDocument::new("Test");
+        let result = ast_field_type(&field, &ir);
+        assert_eq!(result, "String?");
+    }
+
+    #[test]
+    fn ast_field_type_returns_list_for_many() {
+        let field = make_field("x", "many", "term:Test.NUMBER");
+        let ir = IrDocument::new("Test");
+        let result = ast_field_type(&field, &ir);
+        assert_eq!(result, "List<String>");
+    }
+
+    #[test]
+    fn ast_field_type_returns_element_type_for_unknown_kind() {
+        let field = make_field("x", "unknown", "term:Test.NUMBER");
+        let ir = IrDocument::new("Test");
+        let result = ast_field_type(&field, &ir);
+        assert_eq!(result, "String");
+    }
+
+    #[test]
+    fn generate_ast_section_returns_placeholder_when_empty() {
+        let ir = IrDocument::new("Test");
+        let section = generate_ast_section(&ir);
+        assert!(section.contains("No AST annotations defined"));
+    }
+
+    #[test]
+    fn generate_ast_section_includes_op_group_enum() {
+        let mut ir = IrDocument::new("Test");
+        let mut mappings = BTreeMap::new();
+        mappings.insert("+".to_string(), "Add".to_string());
+        mappings.insert("-".to_string(), "Sub".to_string());
+        ir.ast.op_groups.push(OpGroup {
+            name: "infix".to_string(),
+            mappings,
+        });
+
+        let section = generate_ast_section(&ir);
+        assert!(section.contains("enum class InfixOp"));
+        assert!(section.contains("Add"));
+        assert!(section.contains("Sub"));
+        assert!(section.contains("fromTokenText"));
+    }
+
+    #[test]
+    fn generate_ast_section_includes_resolve_op_function() {
+        let mut ir = IrDocument::new("Test");
+        let mut mappings = BTreeMap::new();
+        mappings.insert("+".to_string(), "Add".to_string());
+        ir.ast.op_groups.push(OpGroup {
+            name: "infix".to_string(),
+            mappings,
+        });
+
+        let section = generate_ast_section(&ir);
+        assert!(section.contains("fun resolveOp"));
+        assert!(section.contains("sealed class ResolvedOp"));
+        assert!(section.contains("InfixOp"));
+    }
+
+    #[test]
+    fn generate_ast_section_includes_node_data_class() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("value", "one", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("data class Expr"));
+        assert!(section.contains("val value: String"));
+    }
+
+    #[test]
+    fn generate_ast_section_includes_cst_to_ast_conversion() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("value", "one", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("sealed class AstNode"));
+        assert!(section.contains("data class ExprWrapper"));
+        assert!(section.contains("fun cstToAst"));
+        assert!(section.contains("private fun convertNode"));
+    }
+
+    #[test]
+    fn generate_ast_section_handles_one_field_kind() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("value", "one", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("firstOrNull"));
+    }
+
+    #[test]
+    fn generate_ast_section_handles_optional_field_kind() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("value", "optional", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("String?"));
+    }
+
+    #[test]
+    fn generate_ast_section_handles_many_field_kind() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("items", "many", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("List<String>"));
+        assert!(section.contains("mapNotNull"));
+    }
+
+    #[test]
+    fn generate_ast_section_handles_unknown_field_kind() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("value", "unknown_kind", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("data class Expr"));
+    }
+
+    #[test]
+    fn generate_ast_section_generates_convert_child_for_rule_element() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("child", "one", "rule:Test.term")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("private fun convertChildChildRuleTestTerm"));
+    }
+
+    #[test]
+    fn generate_ast_section_generates_convert_child_for_terminal_element() {
+        let node = make_node(
+            "Expr",
+            "rule:Test.expr",
+            vec![make_field("value", "one", "term:Test.NUMBER")],
+        );
+        let ir = make_ir_with_ast_nodes(vec![node]);
+        let section = generate_ast_section(&ir);
+
+        assert!(section.contains("private fun convertChildValueTermTestNumber"));
+        assert!(section.contains("cst.node(nodeId).token?.text"));
+    }
+
+    #[test]
+    fn generate_ast_section_handles_multiple_op_groups() {
+        let mut ir = IrDocument::new("Test");
+        let mut mappings1 = BTreeMap::new();
+        mappings1.insert("+".to_string(), "Add".to_string());
+        ir.ast.op_groups.push(OpGroup {
+            name: "infix".to_string(),
+            mappings: mappings1,
+        });
+        let mut mappings2 = BTreeMap::new();
+        mappings2.insert("!".to_string(), "Not".to_string());
+        ir.ast.op_groups.push(OpGroup {
+            name: "prefix".to_string(),
+            mappings: mappings2,
+        });
+
+        let section = generate_ast_section(&ir);
+        assert!(section.contains("InfixOp"));
+        assert!(section.contains("PrefixOp"));
+    }
+}

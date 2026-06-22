@@ -1,0 +1,49 @@
+%grammar CLite
+%start decl
+%skip WHITESPACE
+%skip COMMENT_SL
+
+@import std.NUMBER
+@import std.IDENT
+@import std.WHITESPACE
+@import std.COMMENT_SL
+
+decl = func_decl
+     | var_decl
+
+func_decl = type:ty name:IDENT "(" params:params? ")" body:block
+var_decl  = type:ty name:IDENT ("=" init:expr)? ";"
+
+ty = value:("int" | "float" | "void" | IDENT)
+
+params = items:param ("," items:param)*
+param  = type:ty name:IDENT
+
+block = "{" stmts:stmt* "}"
+
+stmt = var_decl
+     | if_stmt
+     | while_stmt
+     | return_stmt
+     | expr_stmt
+
+if_stmt     = "if" "(" cond:expr ")" then_branch:stmt ("else" else_branch:stmt)?
+while_stmt  = "while" "(" cond:expr ")" body:stmt
+return_stmt = "return" value:expr? ";"
+expr_stmt   = value:expr ";"
+
+expr = assign_expr
+
+assign_expr = target:IDENT "=" value:logic_or_expr | logic_or_expr
+
+logic_or_expr  = left:logic_and_expr (op:("||") right:logic_and_expr)*
+logic_and_expr = left:equality_expr (op:("&&") right:equality_expr)*
+equality_expr  = left:comp_expr (op:("==" | "!=") right:comp_expr)*
+comp_expr      = left:add_expr (op:("<" | ">" | "<=" | ">=") right:add_expr)*
+add_expr       = left:mul_expr (op:("+" | "-") right:mul_expr)*
+mul_expr       = left:unary_expr (op:("*" | "/" | "%") right:unary_expr)*
+unary_expr     = ("!" | "-") unary_expr | call_expr
+call_expr      = callee:IDENT "(" args:(expr ("," expr)*)? ")" | primary_expr
+primary_expr   = value:(NUMBER | IDENT | STRING_DQ | "(" expr ")")
+
+STRING_DQ = /"(?:[^"\\]|\\.)*"/

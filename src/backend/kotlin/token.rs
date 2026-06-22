@@ -11,11 +11,7 @@ pub fn generate_tokens_section(ir: &IrDocument, terminal_map: &BTreeMap<String, 
 
     for terminal in &ir.lexicon.terminals {
         if let Some(kind) = terminal_map.get(&terminal.id) {
-            let label = terminal
-                .name
-                .as_deref()
-                .unwrap_or_else(|| terminal.id.split('.').next_back().unwrap_or("anon"));
-            token_kinds.push_str(&format!("    {kind}(\"{label}\"),\n"));
+            token_kinds.push_str(&format!("    {kind}(\"{}\"),\n", terminal.id));
         }
     }
 
@@ -27,6 +23,7 @@ pub fn generate_tokens_section(ir: &IrDocument, terminal_map: &BTreeMap<String, 
          data class Span(val start: UInt, val end: UInt)\n\n\
          data class Token(\n\
              val kind: TokenKind,\n\
+             val text: String,\n\
              val start: UInt,\n\
              val end: UInt,\n\
          )"
@@ -102,5 +99,281 @@ pub fn to_pascal_case(input: &str) -> String {
         format!("T{out}")
     } else {
         out
+    }
+}
+
+/// Convert to snake_case. (pub for sharing with parser)
+pub fn to_snake_case(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_is_sep = true;
+
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && !prev_is_sep && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_is_sep = false;
+        } else {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_sep = true;
+        }
+    }
+
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "rule".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::ir::{IrDocument, TerminalDef};
+
+    fn make_terminal(id: &str, name: Option<&str>, kind: &str) -> TerminalDef {
+        TerminalDef {
+            id: id.to_string(),
+            uid: None,
+            name: name.map(|s| s.to_string()),
+            kind: kind.to_string(),
+            value: None,
+            pattern: None,
+            regex_dialect: None,
+            flags: Vec::new(),
+            priority: 0,
+            skip: false,
+            anonymous: false,
+            trivia: false,
+            dfa: None,
+            fingerprint: String::new(),
+        }
+    }
+
+    fn make_ir_with_terminals(terminals: Vec<TerminalDef>) -> IrDocument {
+        let mut ir = IrDocument::new("Test");
+        ir.lexicon.terminals = terminals;
+        ir
+    }
+
+    #[test]
+    fn to_pascal_case_handles_simple_lowercase() {
+        assert_eq!(to_pascal_case("hello"), "Hello");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_snake_case() {
+        assert_eq!(to_pascal_case("hello_world"), "HelloWorld");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_kebab_case() {
+        assert_eq!(to_pascal_case("hello-world"), "HelloWorld");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_mixed_case() {
+        assert_eq!(to_pascal_case("helloWorld"), "Helloworld");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_uppercase() {
+        assert_eq!(to_pascal_case("HELLO"), "Hello");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_empty_string() {
+        assert_eq!(to_pascal_case(""), "Token");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_only_separators() {
+        assert_eq!(to_pascal_case("___"), "Token");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_leading_digit() {
+        assert_eq!(to_pascal_case("123abc"), "T123abc");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_multiple_separators() {
+        assert_eq!(to_pascal_case("foo__bar"), "FooBar");
+    }
+
+    #[test]
+    fn to_pascal_case_handles_consecutive_capitals() {
+        assert_eq!(to_pascal_case("FOOBar"), "Foobar");
+    }
+
+    #[test]
+    fn to_snake_case_handles_simple_lowercase() {
+        assert_eq!(to_snake_case("hello"), "hello");
+    }
+
+    #[test]
+    fn to_snake_case_handles_pascal_case() {
+        assert_eq!(to_snake_case("HelloWorld"), "hello_world");
+    }
+
+    #[test]
+    fn to_snake_case_handles_kebab_case() {
+        assert_eq!(to_snake_case("hello-world"), "hello_world");
+    }
+
+    #[test]
+    fn to_snake_case_handles_uppercase() {
+        assert_eq!(to_snake_case("HELLO"), "h_e_l_l_o");
+    }
+
+    #[test]
+    fn to_snake_case_handles_empty_string() {
+        assert_eq!(to_snake_case(""), "rule");
+    }
+
+    #[test]
+    fn to_snake_case_handles_only_separators() {
+        assert_eq!(to_snake_case("___"), "rule");
+    }
+
+    #[test]
+    fn to_snake_case_handles_consecutive_separators() {
+        assert_eq!(to_snake_case("foo__bar"), "foo_bar");
+    }
+
+    #[test]
+    fn to_snake_case_handles_leading_separator() {
+        assert_eq!(to_snake_case("_hello"), "hello");
+    }
+
+    #[test]
+    fn to_snake_case_handles_trailing_separator() {
+        assert_eq!(to_snake_case("hello_"), "hello");
+    }
+
+    #[test]
+    fn to_snake_case_handles_already_snake_case() {
+        assert_eq!(to_snake_case("hello_world"), "hello_world");
+    }
+
+    #[test]
+    fn terminal_variant_name_uses_name_when_present() {
+        let terminal = make_terminal("term:Test.NUMBER", Some("NUMBER"), "regex");
+        assert_eq!(terminal_variant_name(&terminal), "Number");
+    }
+
+    #[test]
+    fn terminal_variant_name_falls_back_to_id_tail() {
+        let terminal = make_terminal("term:Test.MY_TOKEN", None, "regex");
+        assert_eq!(terminal_variant_name(&terminal), "MyToken");
+    }
+
+    #[test]
+    fn terminal_variant_name_handles_id_without_dot() {
+        let terminal = make_terminal("ANON", None, "literal");
+        assert_eq!(terminal_variant_name(&terminal), "Anon");
+    }
+
+    #[test]
+    fn make_unique_variant_returns_base_when_unused() {
+        let mut used = BTreeSet::new();
+        let result = make_unique_variant("Foo", &mut used);
+        assert_eq!(result, "Foo");
+        assert!(used.contains("Foo"));
+    }
+
+    #[test]
+    fn make_unique_variant_appends_suffix_on_collision() {
+        let mut used = BTreeSet::new();
+        used.insert("Foo".to_string());
+        let result = make_unique_variant("Foo", &mut used);
+        assert_eq!(result, "Foo2");
+        assert!(used.contains("Foo2"));
+    }
+
+    #[test]
+    fn make_unique_variant_increments_suffix_on_multiple_collisions() {
+        let mut used = BTreeSet::new();
+        used.insert("Foo".to_string());
+        used.insert("Foo2".to_string());
+        let result = make_unique_variant("Foo", &mut used);
+        assert_eq!(result, "Foo3");
+    }
+
+    #[test]
+    fn build_terminal_map_creates_unique_names() {
+        let terminals = vec![
+            make_terminal("term:Test.A", Some("A"), "literal"),
+            make_terminal("term:Test.B", Some("A"), "literal"),
+        ];
+        let ir = make_ir_with_terminals(terminals);
+        let map = build_terminal_map(&ir);
+
+        assert_eq!(map.get("term:Test.A"), Some(&"A".to_string()));
+        assert_eq!(map.get("term:Test.B"), Some(&"A2".to_string()));
+    }
+
+    #[test]
+    fn build_terminal_map_handles_empty_terminals() {
+        let ir = IrDocument::new("Test");
+        let map = build_terminal_map(&ir);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn build_terminal_map_uses_id_tail_when_name_missing() {
+        let terminals = vec![make_terminal("term:Test.MY_TOKEN", None, "regex")];
+        let ir = make_ir_with_terminals(terminals);
+        let map = build_terminal_map(&ir);
+        assert_eq!(map.get("term:Test.MY_TOKEN"), Some(&"MyToken".to_string()));
+    }
+
+    #[test]
+    fn generate_tokens_section_includes_token_kind_enum() {
+        let terminals = vec![make_terminal("term:Test.NUMBER", Some("NUMBER"), "regex")];
+        let ir = make_ir_with_terminals(terminals);
+        let map = build_terminal_map(&ir);
+        let section = generate_tokens_section(&ir, &map);
+
+        assert!(section.contains("enum class TokenKind"));
+        assert!(section.contains("Number"));
+        assert!(section.contains("Eof"));
+        assert!(section.contains("data class Span"));
+        assert!(section.contains("data class Token"));
+    }
+
+    #[test]
+    fn generate_tokens_section_includes_as_str_method() {
+        let terminals = vec![make_terminal("term:Test.NUMBER", Some("NUMBER"), "regex")];
+        let ir = make_ir_with_terminals(terminals);
+        let map = build_terminal_map(&ir);
+        let section = generate_tokens_section(&ir, &map);
+
+        assert!(section.contains("fun asStr()"));
+        assert!(section.contains("NUMBER"));
+    }
+
+    #[test]
+    fn generate_tokens_section_handles_empty_terminals() {
+        let ir = IrDocument::new("Test");
+        let map = build_terminal_map(&ir);
+        let section = generate_tokens_section(&ir, &map);
+
+        assert!(section.contains("enum class TokenKind"));
+        assert!(section.contains("Eof"));
+    }
+
+    #[test]
+    fn generate_tokens_section_includes_terminal_id_as_label() {
+        let terminals = vec![make_terminal("term:Test.NUMBER", Some("NUMBER"), "regex")];
+        let ir = make_ir_with_terminals(terminals);
+        let map = build_terminal_map(&ir);
+        let section = generate_tokens_section(&ir, &map);
+
+        assert!(section.contains("\"term:Test.NUMBER\""));
     }
 }

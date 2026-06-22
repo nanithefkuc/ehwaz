@@ -3,6 +3,7 @@ use crate::canonical::ir::{
     RuleDef,
 };
 use crate::util::fingerprint::fingerprint_str;
+use crate::util::uid::{self, generate_uid};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Lowering: transforms Analyzed IR into Executable Parser IR.
@@ -36,6 +37,10 @@ impl Lowerer {
 
             units.push(ParserUnit {
                 id: format!("parsefn:{}", rule.id.trim_start_matches("rule:")),
+                uid: Some(generate_uid(
+                    uid::UID_PREFIX_PARSEFN,
+                    &format!("parsefn:{}", rule.id),
+                )),
                 rule: rule.id.clone(),
                 body,
                 fingerprint: String::new(),
@@ -57,6 +62,10 @@ impl Lowerer {
         }
 
         ir.parser = ParserSection {
+            uid: Some(generate_uid(
+                uid::UID_PREFIX_LEXER,
+                &format!("lexer:{}", ir.grammar.name),
+            )),
             strategy: ParserStrategy {
                 family: "recursive_descent".to_string(),
                 lookahead_k: ir.analysis.grammar_class.effective_k.max(1),
@@ -89,16 +98,42 @@ fn lower_rule(
     decision_map: &BTreeMap<String, &Decision>,
     ir: &IrDocument,
 ) -> Vec<ParserOp> {
-    let body_ops = lower_expr(&rule.expr, decision_map, ir);
+    let mut body_ops = lower_expr(&rule.expr, decision_map, ir);
     if body_ops.is_empty() {
         return Vec::new();
     }
 
+    let is_inlined = ir.ast.inlined_rules.contains(&rule.name);
+
+    if let Some(custom_msg) = &rule.expect_message {
+        body_ops = override_error_messages(body_ops, custom_msg);
+    }
+
     let mut body = Vec::new();
-    body.push(ParserOp::start_node(rule.name.clone()));
+    if !is_inlined {
+        body.push(ParserOp::start_node(rule.name.clone()));
+    }
     body.extend(body_ops);
-    body.push(ParserOp::finish_node());
+    if !is_inlined {
+        body.push(ParserOp::finish_node());
+    }
     body
+}
+
+/// Recursively override any "error" or choice messages with the custom @expect message.
+/// This ensures custom diagnostics apply to parse failures within (or at the top of) the annotated rule.
+fn override_error_messages(mut ops: Vec<ParserOp>, msg: &str) -> Vec<ParserOp> {
+    for op in &mut ops {
+        if op.op == "error" || op.op == "choice" {
+            if op.message.is_some() {
+                op.message = Some(msg.to_string());
+            }
+        }
+        for arm in &mut op.arms {
+            arm.do_ops = override_error_messages(std::mem::take(&mut arm.do_ops), msg);
+        }
+    }
+    ops
 }
 
 fn prune_empty_rule_calls(ops: &[ParserOp], empty_rules: &BTreeSet<String>) -> Vec<ParserOp> {
@@ -156,11 +191,36 @@ fn lower_expr(
         }
         "alternative" => lower_alternative(expr, decision_map, ir),
         "repeat" => lower_repeat(expr, decision_map, ir),
-        "annotation" => expr
-            .body
-            .as_ref()
-            .map(|body| lower_expr(body, decision_map, ir))
-            .unwrap_or_default(),
+        "annotation" => {
+            let ann = expr.annotation.as_ref();
+            match ann.map(|a| a.name.as_str()) {
+                Some("label") => {
+                    let field_name = ann
+                        .and_then(|a| a.args.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut ops = vec![ParserOp::start_field(field_name)];
+                    if let Some(body) = &expr.body {
+                        ops.extend(lower_expr(body, decision_map, ir));
+                    }
+                    ops.push(ParserOp::finish_field());
+                    ops
+                }
+                Some("op") => {
+                    let group = ann.and_then(|a| a.args.first()).cloned();
+                    let mut ops = vec![ParserOp::emit_op(group)];
+                    if let Some(body) = &expr.body {
+                        ops.extend(lower_expr(body, decision_map, ir));
+                    }
+                    ops
+                }
+                _ => expr
+                    .body
+                    .as_ref()
+                    .map(|body| lower_expr(body, decision_map, ir))
+                    .unwrap_or_default(),
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -427,6 +487,9 @@ fn append_op_fingerprint(op: &ParserOp, data: &mut String) {
     if let Some(message) = &op.message {
         data.push_str(message);
     }
+    if let Some(field) = &op.field {
+        data.push_str(field);
+    }
     for arm in &op.arms {
         data.push('[');
         for when in &arm.when {
@@ -572,5 +635,180 @@ mod tests {
             .expect("s parser unit missing");
         assert!(!s_unit.body.iter().any(|op| op.op == "call"));
         assert!(s_unit.body.iter().any(|op| op.op == "match_token"));
+    }
+    #[test]
+    fn label_emits_start_field_and_finish_field() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+expr = left:term (op:("+" | "-") right:term)*
+term = NUMBER
+"#;
+        let ir = lower(source);
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        // Should contain start_field("left") and finish_field
+        assert!(
+            expr_unit.body.iter().any(|op| op.op == "start_field"),
+            "expr should have start_field ops"
+        );
+        assert!(
+            expr_unit.body.iter().any(|op| op.op == "finish_field"),
+            "expr should have finish_field ops"
+        );
+
+        // Check that the left field is named correctly
+        let left_start = expr_unit
+            .body
+            .iter()
+            .find(|op| op.op == "start_field" && op.field.as_deref() == Some("left"));
+        assert!(left_start.is_some(), "should have start_field for 'left'");
+    }
+
+    /// Recursively search for an op with the given name in a ParserOp tree.
+    fn find_op<'a>(ops: &'a [ParserOp], target: &str) -> Option<&'a ParserOp> {
+        for op in ops {
+            if op.op == target {
+                return Some(op);
+            }
+            for arm in &op.arms {
+                if let Some(found) = find_op(&arm.do_ops, target) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn op_annotation_emits_emit_op() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix { "+": Add } }
+expr = term ("+"@op term)*
+term = NUMBER
+"#;
+        let ir = lower(source);
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        let emit_op = find_op(&expr_unit.body, "emit_op").expect("emit_op missing in expr body");
+        // Bare @op should have no group name.
+        assert_eq!(emit_op.field.as_deref(), None);
+    }
+
+    #[test]
+    fn op_annotation_with_group_emits_emit_op_with_group() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix { "+": Add } }
+expr = term ("+"@op(infix) term)*
+term = NUMBER
+"#;
+        let ir = lower(source);
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        let emit_op = find_op(&expr_unit.body, "emit_op").expect("emit_op missing in expr body");
+        assert_eq!(emit_op.field.as_deref(), Some("infix"));
+    }
+
+    #[test]
+    fn inline_suppresses_node_wrappers() {
+        let source = r#"
+%grammar Test
+%start expr
+
+@inline inner
+expr = inner "+" NUMBER
+inner = NUMBER NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = {
+            let surface = Parser::new().parse(source).unwrap();
+            let c = Canonicalizer::new("test.ehwaz", source)
+                .canonicalize(surface)
+                .unwrap();
+            let a = Analyzer::new().analyze(c);
+            Lowerer::new().lower_without_passes(a)
+        };
+        // expr unit should have start/finish
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit");
+        assert!(expr_unit.body.iter().any(|op| op.op == "start_node"));
+        assert!(expr_unit.body.iter().any(|op| op.op == "finish_node"));
+
+        // inner unit should NOT have start/finish (inlined)
+        let inner_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.inner")
+            .expect("inner unit");
+        assert!(!inner_unit.body.iter().any(|op| op.op == "start_node"));
+        assert!(!inner_unit.body.iter().any(|op| op.op == "finish_node"));
+        assert!(inner_unit.body.iter().any(|op| op.op == "match_token"));
+    }
+
+    #[test]
+    fn expect_overrides_error_message() {
+        let source = r#"
+%grammar Test
+%start stmt
+
+@expect stmt "custom message for stmt"
+stmt = "a" | "b"
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+        let stmt_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.stmt")
+            .expect("stmt unit");
+        // Should have an error op with the custom message
+        let err_op = stmt_unit
+            .body
+            .iter()
+            .find(|op| op.op == "error")
+            .expect("error op for non-covering choice");
+        assert_eq!(err_op.message.as_deref(), Some("custom message for stmt"));
     }
 }

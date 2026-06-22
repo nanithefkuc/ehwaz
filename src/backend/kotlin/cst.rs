@@ -41,7 +41,9 @@ pub fn generate_cst_section() -> String {
      class Cst(\n\
      \x20   private val nodes: List<CstNode>,\n\
      \x20   private val childIndices: List<UInt>,\n\
-     \x20   val root: NodeId,\n\
+     \x20   val root: NodeId,
+     \x20   val fields: Map<UInt, Map<String, List<UInt>>> = emptyMap(),
+     \x20   val ops: List<Pair<String, Token>> = emptyList(),
      ) {\n\
      \x20   fun node(id: NodeId): CstNode = nodes[id.value.toInt()]\n\n\
      \x20   fun kind(id: NodeId): String = nodes[id.value.toInt()].kind\n\n\
@@ -51,6 +53,6 @@ pub fn generate_cst_section() -> String {
      \x20       val end = start + node.childrenLen.toInt()\n\
      \x20       return childIndices.subList(start, end).map { NodeId(it) }\n\
      \x20   }\n\
-     }"
+     \x20   fun nodeFields(id: NodeId): Map<String, List<UInt>>? = fields[id.value]\n     }"
         .to_string()
 }

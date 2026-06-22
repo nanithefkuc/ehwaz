@@ -7,6 +7,7 @@ use crate::canonical::finalize::finalize;
 use crate::canonical::ir::{
     Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis, RuleDef,
 };
+use crate::util::uid::{self, generate_uid};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Grammar analyzer: computes FIRST/FOLLOW, decisions, and diagnostics.
@@ -187,8 +188,26 @@ impl Analyzer {
             },
         };
         ir.analysis.rules = rule_analysis;
+
+        // Assign persistent UIDs to decisions.
+        for decision in &mut all_decisions {
+            let seed = format!("{}:{}:{}", decision.owner, decision.kind, decision.expr);
+            decision.uid = Some(generate_uid(uid::UID_PREFIX_DECISION, &seed));
+        }
         ir.analysis.decisions = all_decisions;
-        ir.analysis.diagnostics = diagnostics.into_diagnostics();
+
+        // Assign persistent UIDs to diagnostics.
+        let mut diagnostics = diagnostics.into_diagnostics();
+        for diag in &mut diagnostics {
+            let seed = format!(
+                "{}:{}:{}",
+                diag.kind,
+                diag.decision.as_deref().unwrap_or(""),
+                diag.message
+            );
+            diag.uid = Some(generate_uid(uid::UID_PREFIX_DIAG, &seed));
+        }
+        ir.analysis.diagnostics = diagnostics;
 
         ir
     }
@@ -832,6 +851,7 @@ mod tests {
 
         ir.syntax.rules.push(RuleDef {
             id: "rule:Test.s".to_string(),
+            uid: None,
             name: "s".to_string(),
             expr: Expr::alternative(
                 "expr:Test.s.root",
@@ -846,6 +866,7 @@ mod tests {
             ),
             annotations: Vec::new(),
             fingerprint: String::new(),
+            expect_message: None,
         });
 
         let analyzed = Analyzer::new().analyze(ir);
@@ -906,6 +927,7 @@ mod tests {
         ir.grammar.start_rule = Some("rule:Loop.tail".to_string());
         ir.syntax.rules.push(crate::canonical::ir::RuleDef {
             id: "rule:Loop.tail".to_string(),
+            uid: None,
             name: "tail".to_string(),
             expr: Expr::alternative(
                 "expr:Loop.tail.root",
@@ -922,6 +944,7 @@ mod tests {
             ),
             annotations: Vec::new(),
             fingerprint: String::new(),
+            expect_message: None,
         });
 
         let analyzed = Analyzer::new().analyze(ir);

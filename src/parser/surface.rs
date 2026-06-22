@@ -24,20 +24,66 @@ pub struct Directive {
 pub enum DirectiveValue {
     Ident(String),
     Regex(String),
+    OpBlock(Vec<OpGroup>),
+    /// %type directive with optional lookahead, e.g. `%type LL(2)`.
+    TypeSpec {
+        family: String,
+        k: Option<u32>,
+    },
+    /// %version directive, e.g. `%version 1`.
+    Integer(u32),
 }
 
 #[derive(Debug, Clone)]
 pub struct Annotation {
     pub name: String,
-    pub arg: ImportArg,
+    pub arg: AnnotationArg,
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
-pub enum ImportArg {
+pub enum AnnotationArg {
     Symbol(Vec<String>),
     File(String),
+    /// Integer argument, used by `@since(N)` and `@deprecated(N)`.
+    Integer(u32),
+    /// Rule target for `@inline <rule-name>`. Suppresses CST node wrapper for the target rule.
+    Inline(String),
+    /// `@expect <rule-name> "message"` supplies a custom diagnostic for parse failures related to the target rule.
+    Expect {
+        target: String,
+        message: String,
+    },
+    /// `@node <rule> PascalName` — declares an AST node type for the rule (overrides default RuleNameNode).
+    Node {
+        target: String,
+        name: String,
+    },
+    /// `@field <rule> { name: ..., from: ..., ... }` — field override/declaration.
+    /// spec holds key-value pairs (values as their source text).
+    Field {
+        target: String,
+        spec: Vec<(String, String)>,
+    },
+    /// `@trivia TERMINAL` — marks a terminal as trivia (kept in CST, optional in AST via --keep-trivia).
+    Trivia(String),
+    /// `@list <rule> { separator: "...", allowTrailing: bool }` — declares list pattern.
+    List {
+        target: String,
+        spec: Vec<(String, String)>,
+    },
 }
+
+/// An operator group declared by `%op { ... }`.
+#[derive(Debug, Clone)]
+pub struct OpGroup {
+    /// The group name, e.g. "infix", "prefix", "postfix", or a custom name.
+    pub name: String,
+    /// Token spelling → operator name mappings.
+    pub mappings: Vec<(String, String)>,
+}
+
+/// Directive value for `%op { ... }`.
 
 #[derive(Debug, Clone)]
 pub struct Rule {
@@ -76,6 +122,9 @@ pub enum ExprKind {
     /// A named label on a sub-expression, e.g. `left:term`.
     /// The label name is the first field, the labeled expression is the second.
     Label(String, Box<Expr>),
+    /// Postfix `@op` annotation on an expression, e.g. `"+"@op` or `("+"|"-")@op`.
+    /// The optional String is the group name for `@op(name)`; None for bare `@op`.
+    OpAnnotation(Option<String>, Box<Expr>),
 }
 
 impl Expr {
@@ -117,5 +166,9 @@ impl Expr {
 
     pub fn label(name: impl Into<String>, body: Expr, span: Span) -> Self {
         Self::new(ExprKind::Label(name.into(), Box::new(body)), span)
+    }
+
+    pub fn op_annotation(group: Option<String>, body: Expr, span: Span) -> Self {
+        Self::new(ExprKind::OpAnnotation(group, Box::new(body)), span)
     }
 }

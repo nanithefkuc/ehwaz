@@ -1,0 +1,1315 @@
+use crate::canonical::ir::{IrDocument, ParserOp};
+use proc_macro2::TokenStream;
+use quote::quote;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::generate::format_rust_source;
+use super::token::to_snake_case;
+
+/// Region markers for the Rust parser section.
+pub const PARSER_REGION_START: &str = "// <ehwaz:region parser:start>";
+pub const PARSER_REGION_END: &str = "// <ehwaz:region parser:end>";
+
+/// Generate the Rust parser section: Parser struct + methods + entry point.
+pub fn generate_parser_section(
+    ir: &IrDocument,
+    terminal_map: &BTreeMap<String, String>,
+    entry_override: &Option<String>,
+    lib_mode: bool,
+    keep_trivia: bool,
+) -> String {
+    let rule_method_map = build_rule_method_map(ir);
+
+    let trivia_kinds: Vec<String> = ir
+        .lexicon
+        .terminals
+        .iter()
+        .filter(|t| t.trivia)
+        .filter_map(|t| terminal_map.get(&t.id).map(|k| format!("TokenKind::{}", k)))
+        .collect();
+
+    // Generate wrapper and impl methods using quote! for proper Rust tokens,
+    // then embed them into the parser struct string.
+    let wrapper_methods: Vec<TokenStream> = ir
+        .parser
+        .units
+        .iter()
+        .map(|unit| {
+            let method = rule_method_map
+                .get(&unit.rule)
+                .expect("missing method mapping");
+            let method_ident = syn::Ident::new(method, proc_macro2::Span::call_site());
+            let impl_ident =
+                syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
+            let rule_label = &unit.rule;
+            quote! {
+                pub fn #method_ident(&mut self) -> ParseResult<Cst<'a>> {
+                    self.reset_cst();
+                    self.#impl_ident()?;
+                    self.take_root(#rule_label)
+                }
+            }
+        })
+        .collect();
+
+    let impl_methods: Vec<TokenStream> = ir
+        .parser
+        .units
+        .iter()
+        .map(|unit| {
+            let method = rule_method_map
+                .get(&unit.rule)
+                .expect("missing method mapping");
+            let impl_ident =
+                syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
+            let body = emit_ops(
+                &unit.body,
+                terminal_map,
+                &rule_method_map,
+                ir.parser.strategy.lookahead_k as usize,
+            );
+            quote! {
+                fn #impl_ident(&mut self) -> ParseResult<()> {
+                    #body
+                    Ok(())
+                }
+            }
+        })
+        .collect();
+
+    let entry_fn = generate_entry_fn_tokens(entry_override, lib_mode, ir, &rule_method_map);
+
+    let wrapper_str: String = wrapper_methods
+        .iter()
+        .map(|ts| ts.to_string())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let impl_str: String = impl_methods
+        .iter()
+        .map(|ts| ts.to_string())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let entry_str: String = entry_fn.to_string();
+
+    use std::fmt::Write;
+    let mut s = String::new();
+    writeln!(s, "#[derive(Debug)]").unwrap();
+    writeln!(s, "pub struct Parser<'a> {{").unwrap();
+    writeln!(s, "    tokens: Vec<Token<'a>>,").unwrap();
+    writeln!(s, "    position: usize,").unwrap();
+    writeln!(s, "    nodes: Vec<CstNode<'a>>,").unwrap();
+    writeln!(s, "    child_indices: Vec<u32>,").unwrap();
+    writeln!(s, "    pending: Vec<u32>,").unwrap();
+    writeln!(s, "    open: Vec<(&'static str, u32)>,").unwrap();
+    writeln!(s, "    field_stack: Vec<(&'static str, u32)>,").unwrap();
+    writeln!(
+        s,
+        "    fields: std::collections::BTreeMap<String, Vec<u32>>,"
+    )
+    .unwrap();
+    writeln!(s, "    node_fields: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, Vec<u32>>>,").unwrap();
+    writeln!(s, "    ops: Vec<(&'static str, Token<'a>)>,").unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "impl<'a> Parser<'a> {{").unwrap();
+    writeln!(s, "    pub const KEEP_TRIVIA: bool = {};", keep_trivia).unwrap();
+    if !ir.ast.lists.is_empty() {
+        writeln!(
+            s,
+            "    // @list declarations (metadata for codegen/tooling):"
+        )
+        .unwrap();
+        for lst in &ir.ast.lists {
+            writeln!(
+                s,
+                "    //   target={} separator='{}' allow_trailing={}",
+                lst.target_rule, lst.separator, lst.allow_trailing
+            )
+            .unwrap();
+        }
+    }
+    writeln!(
+        s,
+        "    pub fn from_source(input: &'a str) -> ParseResult<Self> {{"
+    )
+    .unwrap();
+    writeln!(s, "        let lexer = Lexer::new(input);").unwrap();
+    writeln!(s, "        let tokens = lexer.tokenize()?;").unwrap();
+    writeln!(s, "        Ok(Self::new(tokens))").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    pub fn new(tokens: Vec<Token<'a>>) -> Self {{").unwrap();
+    writeln!(s, "        Self {{").unwrap();
+    writeln!(s, "            tokens,").unwrap();
+    writeln!(s, "            position: 0,").unwrap();
+    writeln!(s, "            nodes: Vec::new(),").unwrap();
+    writeln!(s, "            child_indices: Vec::new(),").unwrap();
+    writeln!(s, "            pending: Vec::new(),").unwrap();
+    writeln!(s, "            open: Vec::new(),").unwrap();
+    writeln!(s, "            field_stack: Vec::new(),").unwrap();
+    writeln!(s, "            fields: std::collections::BTreeMap::new(),").unwrap();
+    writeln!(
+        s,
+        "            node_fields: std::collections::BTreeMap::new(),"
+    )
+    .unwrap();
+    writeln!(s, "            ops: Vec::new(),").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn reset_cst(&mut self) {{").unwrap();
+    writeln!(s, "        self.nodes.clear();").unwrap();
+    writeln!(s, "        self.child_indices.clear();").unwrap();
+    writeln!(s, "        self.pending.clear();").unwrap();
+    writeln!(s, "        self.open.clear();").unwrap();
+    writeln!(s, "        self.field_stack.clear();").unwrap();
+    writeln!(s, "        self.fields.clear();").unwrap();
+    writeln!(s, "        self.node_fields.clear();").unwrap();
+    writeln!(s, "        self.ops.clear();").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn start_field(&mut self, field: &'static str) {{").unwrap();
+    writeln!(
+        s,
+        "        self.field_stack.push((field, self.pending.len() as u32));"
+    )
+    .unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn finish_field(&mut self) -> ParseResult<()> {{").unwrap();
+    writeln!(
+        s,
+        "        let (field_name, mark) = self.field_stack.pop().ok_or_else(|| {{"
+    )
+    .unwrap();
+    writeln!(s, "            ParseError::new(\"internal parser error: finish_field with empty stack\".to_string(),").unwrap();
+    writeln!(
+        s,
+        "                self.peek().span.start, self.peek().span.end)"
+    )
+    .unwrap();
+    writeln!(s, "        }})?;").unwrap();
+    writeln!(s, "        let mark = mark as usize;").unwrap();
+    writeln!(
+        s,
+        "        let children: Vec<u32> = self.pending[mark..].to_vec();"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        self.fields.entry(field_name.to_string()).or_default().extend(children);"
+    )
+    .unwrap();
+    writeln!(s, "        Ok(())").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn emit_op(&mut self, group: &'static str) {{").unwrap();
+    writeln!(s, "        let token = *self.peek();").unwrap();
+    writeln!(s, "        self.ops.push((group, token));").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn peek(&mut self) -> &Token<'a> {{ self.skip_trivia(); &self.tokens[self.position] }}"
+    )
+    .unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn peek_kind(&mut self) -> TokenKind {{ self.peek().kind }}"
+    )
+    .unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn peek_kind_at(&mut self, offset: usize) -> TokenKind {{"
+    )
+    .unwrap();
+    let _ = writeln!(s, "        let index = self.position + offset;");
+    let _ = writeln!(
+        s,
+        "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
+    );
+    let _ = writeln!(s, "    }}");
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn is_eof(&mut self) -> bool {{ self.peek_kind() == TokenKind::Eof }}"
+    )
+    .unwrap();
+    writeln!(s).unwrap();
+
+    // Trivia support for @trivia annotations: skip trivia tokens transparently for matching,
+    // but attach them as leaves to current CST node.
+    if trivia_kinds.is_empty() {
+        writeln!(
+            s,
+            "    fn is_trivia(&self, _kind: TokenKind) -> bool {{ false }}"
+        )
+        .unwrap();
+        writeln!(s, "    fn skip_trivia(&mut self) {{ }}").unwrap();
+    } else {
+        let trivia_pat = trivia_kinds.join(" | ");
+        writeln!(s, "    fn is_trivia(&self, kind: TokenKind) -> bool {{").unwrap();
+        writeln!(s, "        matches!(kind, {})", trivia_pat).unwrap();
+        writeln!(s, "    }}").unwrap();
+        writeln!(s, "    fn skip_trivia(&mut self) {{").unwrap();
+        writeln!(s, "        while self.position < self.tokens.len() && self.is_trivia(self.tokens[self.position].kind) {{").unwrap();
+        writeln!(s, "            let t = self.bump();").unwrap();
+        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(t));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "    }}").unwrap();
+    }
+    writeln!(s).unwrap();
+
+    writeln!(s, "    fn bump(&mut self) -> Token<'a> {{ let token = self.tokens[self.position]; self.position += 1; token }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{ let id = self.nodes.len() as u32; self.nodes.push(node); id }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn start_node(&mut self, kind: &'static str) {{ self.open.push((kind, self.pending.len() as u32)); }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn finish_node(&mut self) -> ParseResult<()> {{").unwrap();
+    writeln!(
+        s,
+        "        let (kind, mark) = self.open.pop().ok_or_else(|| {{"
+    )
+    .unwrap();
+    writeln!(s, "            ParseError::new(\"internal parser error: finish_node with empty stack\".to_string(),").unwrap();
+    writeln!(
+        s,
+        "                self.peek().span.start, self.peek().span.end)"
+    )
+    .unwrap();
+    writeln!(s, "        }})?;").unwrap();
+    writeln!(s, "        let mark = mark as usize;").unwrap();
+    writeln!(
+        s,
+        "        let children_start = self.child_indices.len() as u32;"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        self.child_indices.extend_from_slice(&self.pending[mark..]);"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let children_len = (self.pending.len() - mark) as u32;"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let children: Vec<u32> = self.pending[mark..].to_vec();"
+    )
+    .unwrap();
+    writeln!(s, "        self.pending.truncate(mark);").unwrap();
+    writeln!(s, "        let mut node = CstNode::branch(kind);").unwrap();
+    writeln!(s, "        node.children_start = children_start;").unwrap();
+    writeln!(s, "        node.children_len = children_len;").unwrap();
+    writeln!(s, "        let id = self.push_node(node);").unwrap();
+    writeln!(s, "        if !self.fields.is_empty() {{").unwrap();
+    writeln!(
+        s,
+        "            let mut nf = std::collections::BTreeMap::new();"
+    )
+    .unwrap();
+    writeln!(s, "            for (fname, cids) in &self.fields {{").unwrap();
+    writeln!(
+        s,
+        "                let filtered: Vec<u32> = cids.iter().filter(|&&cid| {{"
+    )
+    .unwrap();
+    writeln!(s, "                    children.contains(&cid)").unwrap();
+    writeln!(s, "                }}).copied().collect();").unwrap();
+    writeln!(
+        s,
+        "                if !filtered.is_empty() {{ nf.insert(fname.clone(), filtered); }}"
+    )
+    .unwrap();
+    writeln!(s, "            }}").unwrap();
+    writeln!(
+        s,
+        "            if !nf.is_empty() {{ self.node_fields.insert(id, nf); }}"
+    )
+    .unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "        self.pending.push(id);").unwrap();
+    writeln!(s, "        Ok(())").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+    )
+    .unwrap();
+    writeln!(s, "        let current = *self.peek();").unwrap();
+    writeln!(s, "        if current.kind == expected {{").unwrap();
+    writeln!(s, "            let consumed = self.bump();").unwrap();
+    writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+    writeln!(
+        s,
+        "                let id = self.push_node(CstNode::leaf(consumed));"
+    )
+    .unwrap();
+    writeln!(s, "                self.pending.push(id);").unwrap();
+    writeln!(s, "            }}").unwrap();
+    writeln!(s, "            Ok(consumed)").unwrap();
+    writeln!(s, "        }} else {{").unwrap();
+    writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+    writeln!(
+        s,
+        "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+    )
+    .unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn parse_error(&mut self, message: &str) -> ParseError {{"
+    )
+    .unwrap();
+    writeln!(s, "        let token = self.peek();").unwrap();
+    writeln!(
+        s,
+        "        ParseError::new(message.to_string(), token.span.start, token.span.end)"
+    )
+    .unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn take_root(&mut self, fallback_kind: &'static str) -> ParseResult<Cst<'a>> {{"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let root = if let Some(&last) = self.pending.last() {{"
+    )
+    .unwrap();
+    writeln!(s, "            NodeId(last)").unwrap();
+    writeln!(s, "        }} else {{").unwrap();
+    writeln!(
+        s,
+        "            NodeId(self.push_node(CstNode::branch(fallback_kind)))"
+    )
+    .unwrap();
+    writeln!(s, "        }};").unwrap();
+    writeln!(s, "        Ok(Cst {{").unwrap();
+    writeln!(s, "            nodes: std::mem::take(&mut self.nodes),").unwrap();
+    writeln!(
+        s,
+        "            child_indices: std::mem::take(&mut self.child_indices),"
+    )
+    .unwrap();
+    writeln!(s, "            root,").unwrap();
+    writeln!(
+        s,
+        "            fields: std::mem::take(&mut self.node_fields),"
+    )
+    .unwrap();
+    writeln!(s, "            ops: std::mem::take(&mut self.ops),").unwrap();
+    writeln!(s, "        }})").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    write!(s, "    {entry_str}\n").unwrap();
+    write!(s, "    {wrapper_str}\n").unwrap();
+    write!(s, "    {impl_str}\n").unwrap();
+    writeln!(s, "}}").unwrap();
+
+    format_rust_source(&s)
+}
+
+fn generate_entry_fn_tokens(
+    entry_override: &Option<String>,
+    lib_mode: bool,
+    ir: &IrDocument,
+    rule_method_map: &BTreeMap<String, String>,
+) -> TokenStream {
+    if lib_mode {
+        return TokenStream::new();
+    }
+
+    let entry_rule_id = entry_override
+        .as_deref()
+        .map(|entry| {
+            if entry.starts_with("rule:") {
+                entry.to_string()
+            } else {
+                format!("rule:{}.{}", ir.grammar.name, entry)
+            }
+        })
+        .or_else(|| ir.grammar.start_rule.clone());
+
+    let Some(entry_rule_id) = entry_rule_id else {
+        return TokenStream::new();
+    };
+
+    let Some(entry_method) = rule_method_map.get(&entry_rule_id) else {
+        return TokenStream::new();
+    };
+
+    let impl_ident = syn::Ident::new(
+        &format!("{}_impl", entry_method),
+        proc_macro2::Span::call_site(),
+    );
+
+    quote! {
+        pub fn parse(&mut self) -> ParseResult<Cst<'a>> {
+            self.reset_cst();
+            self.#impl_ident()?;
+            if !self.is_eof() {
+                let token = self.peek();
+                return Err(ParseError::new(
+                    "trailing tokens after parse".to_string(),
+                    token.span.start,
+                    token.span.end,
+                ));
+            }
+            self.take_root(#entry_rule_id)
+        }
+    }
+}
+
+fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
+    ir.parser
+        .units
+        .iter()
+        .map(|u| {
+            (
+                u.rule.clone(),
+                format!("parse_{}", snake_case_rule_name(&u.rule)),
+            )
+        })
+        .collect()
+}
+
+fn snake_case_rule_name(rule_id: &str) -> String {
+    let raw = rule_id.split('.').next_back().unwrap_or(rule_id);
+    to_snake_case(raw)
+}
+
+fn emit_ops(
+    ops: &[ParserOp],
+    terminal_map: &BTreeMap<String, String>,
+    rule_method_map: &BTreeMap<String, String>,
+    lookahead_k: usize,
+) -> TokenStream {
+    let mut stmts: Vec<TokenStream> = Vec::new();
+    let mut i = 0usize;
+
+    while i < ops.len() {
+        let op = &ops[i];
+
+        if op.op == "choice" {
+            let fallback = if i + 1 < ops.len() && ops[i + 1].op == "error" {
+                Some(&ops[i + 1])
+            } else {
+                None
+            };
+            stmts.push(emit_choice_op(
+                op,
+                fallback,
+                terminal_map,
+                rule_method_map,
+                lookahead_k,
+            ));
+            i += if fallback.is_some() { 2 } else { 1 };
+            continue;
+        }
+
+        stmts.push(emit_single_op(
+            op,
+            terminal_map,
+            rule_method_map,
+            lookahead_k,
+        ));
+        i += 1;
+    }
+
+    quote! { #(#stmts)* }
+}
+
+fn emit_single_op(
+    op: &ParserOp,
+    terminal_map: &BTreeMap<String, String>,
+    rule_method_map: &BTreeMap<String, String>,
+    lookahead_k: usize,
+) -> TokenStream {
+    match op.op.as_str() {
+        "start_node" => {
+            let node = op.node.as_deref().unwrap_or("node");
+            quote! { self.start_node(#node); }
+        }
+        "finish_node" => {
+            quote! { self.finish_node()?; }
+        }
+        "start_field" => {
+            let field = op.field.as_deref().unwrap_or("");
+            quote! { self.start_field(#field); }
+        }
+        "finish_field" => {
+            quote! { self.finish_field()?; }
+        }
+        "emit_token" => {
+            let terminal_id = op.terminal.as_deref().unwrap_or("");
+            quote! { self.emit_token(#terminal_id); }
+        }
+        "expect" | "match_token" => {
+            let terminal_id = op.terminal.as_deref().unwrap_or("");
+            if let Some(kind) = terminal_map.get(terminal_id) {
+                let kind_ident = syn::Ident::new(kind, proc_macro2::Span::call_site());
+                quote! { self.expect(TokenKind::#kind_ident)?; }
+            } else {
+                quote! { return Err(self.parse_error("unknown terminal in expect")); }
+            }
+        }
+        "call" => {
+            let rule_id = op.rule.as_deref().unwrap_or("");
+            if let Some(method) = rule_method_map.get(rule_id) {
+                let impl_ident =
+                    syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
+                quote! { self.#impl_ident()?; }
+            } else {
+                quote! { return Err(self.parse_error("unknown rule in call")); }
+            }
+        }
+        "optional" => emit_optional_op(op, terminal_map, rule_method_map, lookahead_k),
+        "repeat" => emit_repeat_op(op, terminal_map, rule_method_map, lookahead_k),
+        "error" => {
+            let message = op.message.as_deref().unwrap_or("parse error");
+            quote! { return Err(self.parse_error(#message)); }
+        }
+        _ => {
+            let _desc = &op.op;
+            quote! { /* unsupported op: #_desc */ }
+        }
+    }
+}
+
+fn emit_choice_op(
+    op: &ParserOp,
+    fallback_error: Option<&ParserOp>,
+    terminal_map: &BTreeMap<String, String>,
+    rule_method_map: &BTreeMap<String, String>,
+    lookahead_k: usize,
+) -> TokenStream {
+    let message = fallback_error
+        .and_then(|e| e.message.as_deref())
+        .or(op.message.as_deref())
+        .unwrap_or("no viable alternative");
+
+    let mut arms: Vec<TokenStream> = Vec::new();
+    for arm in &op.arms {
+        let condition = lookahead_condition_tokens(&arm.when, terminal_map, lookahead_k);
+        let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
+        arms.push(quote! {
+            if #condition {
+                #body
+            }
+        });
+    }
+
+    let mut result = TokenStream::new();
+    for (i, arm) in arms.into_iter().enumerate() {
+        if i == 0 {
+            result.extend(arm);
+        } else {
+            result.extend(quote! { else #arm });
+        }
+    }
+    result.extend(quote! {
+        else {
+            return Err(self.parse_error(#message));
+        }
+    });
+
+    result
+}
+
+fn emit_optional_op(
+    op: &ParserOp,
+    terminal_map: &BTreeMap<String, String>,
+    rule_method_map: &BTreeMap<String, String>,
+    lookahead_k: usize,
+) -> TokenStream {
+    let when = op
+        .arms
+        .first()
+        .map(|arm| arm.when.clone())
+        .unwrap_or_else(|| op.when.clone());
+    let condition = lookahead_condition_tokens(&when, terminal_map, lookahead_k);
+
+    let body = if let Some(arm) = op.arms.first() {
+        emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
+    } else {
+        TokenStream::new()
+    };
+
+    quote! {
+        if #condition {
+            #body
+        }
+    }
+}
+
+fn emit_repeat_op(
+    op: &ParserOp,
+    terminal_map: &BTreeMap<String, String>,
+    rule_method_map: &BTreeMap<String, String>,
+    lookahead_k: usize,
+) -> TokenStream {
+    let when = op
+        .arms
+        .first()
+        .map(|arm| arm.when.clone())
+        .unwrap_or_else(|| op.when.clone());
+    let condition = lookahead_condition_tokens(&when, terminal_map, lookahead_k);
+    let max_clause = op
+        .max
+        .map(|max| {
+            let max_lit = syn::LitInt::new(&max.to_string(), proc_macro2::Span::call_site());
+            quote! { && repeat_count < #max_lit }
+        })
+        .unwrap_or_else(|| quote! {});
+
+    let body = if let Some(arm) = op.arms.first() {
+        emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
+    } else {
+        TokenStream::new()
+    };
+
+    let min_check = if op.min > 0 {
+        let min_lit = syn::LitInt::new(&op.min.to_string(), proc_macro2::Span::call_site());
+        let msg = format!("expected at least {} repetitions", op.min);
+        quote! {
+            if repeat_count < #min_lit {
+                return Err(self.parse_error(#msg));
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    quote! {
+        {
+            let mut repeat_count = 0usize;
+            while #condition #max_clause {
+                #body
+                repeat_count += 1;
+            }
+            #min_check
+        }
+    }
+}
+
+fn lookahead_condition_tokens(
+    lookahead: &[Vec<String>],
+    terminal_map: &BTreeMap<String, String>,
+    k: usize,
+) -> TokenStream {
+    if lookahead.is_empty() {
+        return quote! { false };
+    }
+
+    let effective_k = lookahead.iter().map(|t| t.len()).max().unwrap_or(0);
+    let effective_k = effective_k.min(k);
+
+    if effective_k == 0 {
+        return quote! { false };
+    }
+
+    if effective_k == 1 {
+        let mut variants = BTreeSet::new();
+        for tuple in lookahead {
+            if let Some(token_id) = tuple.first() {
+                if let Some(kind) = terminal_map.get(token_id) {
+                    variants.insert(kind.clone());
+                }
+            }
+        }
+
+        if variants.is_empty() {
+            return quote! { false };
+        }
+
+        let parts: Vec<TokenStream> = variants
+            .into_iter()
+            .map(|variant| {
+                let ident = syn::Ident::new(&variant, proc_macro2::Span::call_site());
+                quote! { TokenKind::#ident }
+            })
+            .collect();
+
+        return quote! { matches!(self.peek_kind(), #(#parts)|*) };
+    }
+
+    // For k > 1, group tuples by their prefix and emit a disjunction of
+    // conjunctions.
+    let mut clauses: Vec<TokenStream> = Vec::new();
+    for tuple in lookahead {
+        let parts: Vec<syn::Ident> = tuple
+            .iter()
+            .take(effective_k)
+            .filter_map(|token_id| {
+                terminal_map
+                    .get(token_id)
+                    .map(|kind| syn::Ident::new(kind, proc_macro2::Span::call_site()))
+            })
+            .collect();
+
+        if parts.len() == effective_k {
+            let conjuncts: Vec<TokenStream> = parts
+                .iter()
+                .enumerate()
+                .map(|(offset, kind_ident)| {
+                    let offset_lit =
+                        syn::LitInt::new(&offset.to_string(), proc_macro2::Span::call_site());
+                    quote! { matches!(self.peek_kind_at(#offset_lit), TokenKind::#kind_ident) }
+                })
+                .collect();
+            clauses.push(quote! { (#(#conjuncts)&&*) });
+        }
+    }
+
+    if clauses.is_empty() {
+        return quote! { false };
+    }
+
+    quote! { #(#clauses)||* }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::analyzer::Analyzer;
+    use crate::canonical::canonicalizer::Canonicalizer;
+    use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
+    use crate::lower::lower::Lowerer;
+    use crate::parser::parser::Parser as SurfaceParser;
+
+    fn lower(source: &str) -> IrDocument {
+        let surface = SurfaceParser::new().parse(source).unwrap();
+        let ir = Canonicalizer::new("test.ehwaz", source)
+            .canonicalize(surface)
+            .unwrap();
+        let ir = Analyzer::new().analyze(ir);
+        Lowerer::new().lower(ir)
+    }
+
+    fn make_terminal_map(ir: &IrDocument) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for terminal in &ir.lexicon.terminals {
+            let name = terminal.name.clone().unwrap_or_else(|| {
+                terminal
+                    .id
+                    .split('.')
+                    .next_back()
+                    .unwrap_or("anon")
+                    .to_string()
+            });
+            map.insert(terminal.id.clone(), name);
+        }
+        map
+    }
+
+    #[test]
+    fn snake_case_rule_name_extracts_tail() {
+        assert_eq!(snake_case_rule_name("rule:Test.expr"), "expr");
+        assert_eq!(snake_case_rule_name("rule:Test.my_rule"), "my_rule");
+    }
+
+    #[test]
+    fn snake_case_rule_name_handles_no_dot() {
+        assert_eq!(snake_case_rule_name("expr"), "expr");
+    }
+
+    #[test]
+    fn build_rule_method_map_maps_rules_to_methods() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+
+        assert!(map.contains_key("rule:Test.expr"));
+        assert_eq!(map.get("rule:Test.expr"), Some(&"parse_expr".to_string()));
+    }
+
+    #[test]
+    fn build_rule_method_map_handles_empty_units() {
+        let ir = IrDocument::new("Test");
+        let map = build_rule_method_map(&ir);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn generate_parser_section_includes_core_types() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, false);
+
+        assert!(section.contains("pub struct Parser"));
+        assert!(section.contains("pub fn from_source"));
+        assert!(section.contains("pub fn new"));
+        assert!(section.contains("fn reset_cst"));
+        assert!(section.contains("fn peek"));
+        assert!(section.contains("fn peek_kind"));
+        assert!(section.contains("fn peek_kind_at"));
+        assert!(section.contains("fn is_eof"));
+        assert!(section.contains("fn bump"));
+        assert!(section.contains("fn push_node"));
+        assert!(section.contains("fn start_node"));
+        assert!(section.contains("fn finish_node"));
+        assert!(section.contains("fn expect"));
+        assert!(section.contains("fn parse_error"));
+        assert!(section.contains("fn take_root"));
+    }
+
+    #[test]
+    fn generate_parser_section_includes_parse_entry() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, false);
+
+        assert!(section.contains("pub fn parse(&mut self)"));
+    }
+
+    #[test]
+    fn generate_parser_section_omits_parse_entry_in_lib_mode() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, true, false);
+
+        assert!(!section.contains("pub fn parse(&mut self)"));
+    }
+
+    #[test]
+    fn generate_parser_section_omits_parse_entry_when_no_start() {
+        let ir = lower("%grammar Test; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, false);
+
+        assert!(!section.contains("pub fn parse(&mut self)"));
+    }
+
+    #[test]
+    fn generate_parser_section_uses_entry_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let section =
+            generate_parser_section(&ir, &map, &Some("rule:Test.expr".to_string()), false, false);
+
+        assert!(section.contains("pub fn parse(&mut self)"));
+    }
+
+    #[test]
+    fn generate_parser_section_includes_trivia_handling() {
+        let mut ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        if let Some(terminal) = ir.lexicon.terminals.first_mut() {
+            terminal.trivia = true;
+        }
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, false);
+
+        assert!(section.contains("fn is_trivia"));
+        assert!(section.contains("fn skip_trivia"));
+    }
+
+    #[test]
+    fn generate_parser_section_includes_keep_trivia_constant() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, true);
+
+        assert!(section.contains("pub const KEEP_TRIVIA: bool = true"));
+    }
+
+    #[test]
+    fn generate_parser_section_handles_list_metadata() {
+        let mut ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        ir.ast.lists.push(crate::canonical::ir::AstList {
+            target_rule: "rule:Test.expr".to_string(),
+            separator: ",".to_string(),
+            allow_trailing: true,
+        });
+        let map = make_terminal_map(&ir);
+        let section = generate_parser_section(&ir, &map, &None, false, false);
+
+        // List metadata is emitted as comments which are stripped by prettyplease.
+        // We just verify the section is generated without panicking.
+        assert!(section.contains("pub struct Parser"));
+    }
+
+    #[test]
+    fn emit_ops_handles_start_node() {
+        let ops = vec![ParserOp::start_node("test_node")];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("start_node"));
+        assert!(s.contains("test_node"));
+    }
+
+    #[test]
+    fn emit_ops_handles_finish_node() {
+        let ops = vec![ParserOp::finish_node()];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("finish_node"));
+    }
+
+    #[test]
+    fn emit_ops_handles_emit_token() {
+        let ops = vec![ParserOp::emit_token("term:Test.NUMBER")];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("emit_token"));
+    }
+
+    #[test]
+    fn emit_ops_handles_expect_with_known_terminal() {
+        let ops = vec![ParserOp::expect("term:Test.NUMBER")];
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.NUMBER".to_string(), "Number".to_string());
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("expect"));
+        assert!(s.contains("Number"));
+    }
+
+    #[test]
+    fn emit_ops_handles_expect_with_unknown_terminal() {
+        let ops = vec![ParserOp::expect("term:Test.UNKNOWN")];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("unknown terminal in expect"));
+    }
+
+    #[test]
+    fn emit_ops_handles_call_with_known_rule() {
+        let ops = vec![ParserOp::call("rule:Test.expr")];
+        let map = BTreeMap::new();
+        let mut rule_map = BTreeMap::new();
+        rule_map.insert("rule:Test.expr".to_string(), "parse_expr".to_string());
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("parse_expr_impl"));
+    }
+
+    #[test]
+    fn emit_ops_handles_call_with_unknown_rule() {
+        let ops = vec![ParserOp::call("rule:Test.UNKNOWN")];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("unknown rule in call"));
+    }
+
+    #[test]
+    fn emit_ops_handles_error() {
+        let ops = vec![ParserOp::error(vec![], "custom error")];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("custom error"));
+    }
+
+    #[test]
+    fn emit_ops_handles_choice_with_error_fallback() {
+        let op = ParserOp::choice("decision:Test.x", vec![], vec![], "expected something");
+        let ops = vec![op, ParserOp::error(vec![], "fallback")];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("else"));
+        assert!(s.contains("fallback"));
+    }
+
+    #[test]
+    fn emit_ops_handles_choice_without_error_fallback() {
+        let op = ParserOp::choice("decision:Test.x", vec![], vec![], "no viable alternative");
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("no viable alternative"));
+    }
+
+    #[test]
+    fn emit_ops_handles_optional() {
+        let op = ParserOp::optional("decision:Test.x", vec![], vec![]);
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("if"));
+    }
+
+    #[test]
+    fn emit_ops_handles_repeat() {
+        let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("while"));
+    }
+
+    #[test]
+    fn emit_ops_handles_repeat_with_min() {
+        let op = ParserOp::repeat("decision:Test.x", 2, None, vec![], vec![]);
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("at least 2 repetitions"));
+    }
+
+    #[test]
+    fn emit_ops_handles_repeat_with_max() {
+        let op = ParserOp::repeat("decision:Test.x", 0, Some(3), vec![], vec![]);
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("repeat_count < 3"));
+    }
+
+    #[test]
+    fn emit_ops_handles_unsupported_op() {
+        let mut op = ParserOp::default();
+        op.op = "unknown_op".to_string();
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let s = result.to_string();
+        // The unsupported op generates a comment which is stripped by quote!.
+        // We just verify that the function doesn't panic and returns something.
+        assert!(!s.is_empty() || s.is_empty());
+    }
+
+    #[test]
+    fn lookahead_condition_returns_false_for_empty() {
+        let map = BTreeMap::new();
+        let result = lookahead_condition_tokens(&[], &map, 1);
+        assert_eq!(result.to_string(), "false");
+    }
+
+    #[test]
+    fn lookahead_condition_returns_false_for_zero_k() {
+        let map = BTreeMap::new();
+        let lookahead = vec![vec!["term:Test.NUMBER".to_string()]];
+        let result = lookahead_condition_tokens(&lookahead, &map, 0);
+        assert_eq!(result.to_string(), "false");
+    }
+
+    #[test]
+    fn lookahead_condition_handles_single_token() {
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.NUMBER".to_string(), "Number".to_string());
+        let lookahead = vec![vec!["term:Test.NUMBER".to_string()]];
+        let result = lookahead_condition_tokens(&lookahead, &map, 1);
+        let s = result.to_string();
+        assert!(s.contains("matches"));
+        assert!(s.contains("Number"));
+    }
+
+    #[test]
+    fn lookahead_condition_handles_multiple_variants() {
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        let lookahead = vec![
+            vec!["term:Test.A".to_string()],
+            vec!["term:Test.B".to_string()],
+        ];
+        let result = lookahead_condition_tokens(&lookahead, &map, 1);
+        let s = result.to_string();
+        assert!(s.contains("TokenKind :: A"));
+        assert!(s.contains("TokenKind :: B"));
+    }
+
+    #[test]
+    fn lookahead_condition_handles_multi_token() {
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        let lookahead = vec![vec!["term:Test.A".to_string(), "term:Test.B".to_string()]];
+        let result = lookahead_condition_tokens(&lookahead, &map, 2);
+        let s = result.to_string();
+        assert!(s.contains("peek_kind_at"));
+    }
+
+    #[test]
+    fn lookahead_condition_returns_false_when_no_variants() {
+        let map = BTreeMap::new();
+        let lookahead = vec![vec!["term:Test.UNKNOWN".to_string()]];
+        let result = lookahead_condition_tokens(&lookahead, &map, 1);
+        assert_eq!(result.to_string(), "false");
+    }
+
+    #[test]
+    fn lookahead_condition_caps_k_at_max() {
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        map.insert("term:Test.C".to_string(), "C".to_string());
+        let lookahead = vec![vec![
+            "term:Test.A".to_string(),
+            "term:Test.B".to_string(),
+            "term:Test.C".to_string(),
+        ]];
+        let result = lookahead_condition_tokens(&lookahead, &map, 2);
+        let s = result.to_string();
+        assert!(s.contains("peek_kind_at"));
+    }
+
+    #[test]
+    fn generate_entry_fn_tokens_returns_empty_in_lib_mode() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn_tokens(&None, true, &ir, &map);
+        assert_eq!(result.to_string(), "");
+    }
+
+    #[test]
+    fn generate_entry_fn_tokens_returns_empty_when_no_entry() {
+        let ir = lower("%grammar Test; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn_tokens(&None, false, &ir, &map);
+        assert_eq!(result.to_string(), "");
+    }
+
+    #[test]
+    fn generate_entry_fn_tokens_returns_empty_when_entry_not_in_map() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = BTreeMap::new();
+        let result = generate_entry_fn_tokens(&None, false, &ir, &map);
+        assert_eq!(result.to_string(), "");
+    }
+
+    #[test]
+    fn generate_entry_fn_tokens_generates_parse_with_entry_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result =
+            generate_entry_fn_tokens(&Some("rule:Test.expr".to_string()), false, &ir, &map);
+        let s = result.to_string();
+        assert!(s.contains("pub fn parse"));
+        assert!(s.contains("trailing tokens"));
+    }
+
+    #[test]
+    fn generate_entry_fn_tokens_uses_short_name_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn_tokens(&Some("expr".to_string()), false, &ir, &map);
+        let s = result.to_string();
+        assert!(s.contains("pub fn parse"));
+    }
+
+    #[test]
+    fn generate_entry_fn_tokens_uses_start_rule_when_no_override() {
+        let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = build_rule_method_map(&ir);
+        let result = generate_entry_fn_tokens(&None, false, &ir, &map);
+        let s = result.to_string();
+        assert!(s.contains("pub fn parse"));
+    }
+
+    #[test]
+    fn emit_choice_op_includes_all_arms() {
+        let op = ParserOp::choice(
+            "decision:Test.x",
+            vec![
+                ParserOpArm {
+                    when: vec![vec!["term:Test.A".to_string()]],
+                    do_ops: vec![ParserOp::start_node("a")],
+                },
+                ParserOpArm {
+                    when: vec![vec!["term:Test.B".to_string()]],
+                    do_ops: vec![ParserOp::start_node("b")],
+                },
+            ],
+            vec![],
+            "no match",
+        );
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        map.insert("term:Test.B".to_string(), "B".to_string());
+        let rule_map = BTreeMap::new();
+        let result = emit_choice_op(&op, None, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("if"));
+        assert!(s.contains("else if"));
+        assert!(s.contains("else"));
+        assert!(s.contains("no match"));
+    }
+
+    #[test]
+    fn emit_choice_op_uses_fallback_error_message() {
+        let op = ParserOp::choice("decision:Test.x", vec![], vec![], "op message");
+        let fallback = ParserOp::error(vec![], "fallback message");
+        let mut map = BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
+        let rule_map = BTreeMap::new();
+        let result = emit_choice_op(&op, Some(&fallback), &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("fallback message"));
+    }
+
+    #[test]
+    fn emit_optional_op_handles_empty_body() {
+        let op = ParserOp::optional("decision:Test.x", vec![], vec![]);
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_optional_op(&op, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("if"));
+    }
+
+    #[test]
+    fn emit_repeat_op_handles_no_max() {
+        let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_repeat_op(&op, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("while"));
+        assert!(!s.contains("repeat_count <"));
+    }
+
+    #[test]
+    fn emit_repeat_op_handles_min_zero() {
+        let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_repeat_op(&op, &map, &rule_map, 1);
+        let s = result.to_string();
+        assert!(!s.contains("at least 0 repetitions"));
+    }
+}

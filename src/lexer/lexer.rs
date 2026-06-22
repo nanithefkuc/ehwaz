@@ -34,6 +34,8 @@ pub struct Lexer<'a> {
     statement_start_col: Option<usize>,
     /// Tokens emitted so far.
     tokens: Vec<Token>,
+    /// Brace nesting depth. ASI is suppressed when depth > 0.
+    brace_depth: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -45,6 +47,7 @@ impl<'a> Lexer<'a> {
             col: 0,
             statement_start_col: None,
             tokens: Vec::new(),
+            brace_depth: 0,
         }
     }
 
@@ -104,6 +107,12 @@ impl<'a> Lexer<'a> {
                 '=' => self.emit_single(TokenKind::Equals),
                 '.' => self.emit_single(TokenKind::Dot),
                 ':' => self.emit_single(TokenKind::Colon),
+                '{' => self.emit_single(TokenKind::LBrace),
+                '}' => self.emit_single(TokenKind::RBrace),
+                ',' => self.emit_single(TokenKind::Comma),
+                '[' => self.emit_single(TokenKind::LBracket),
+                ']' => self.emit_single(TokenKind::RBracket),
+                '0'..='9' => self.scan_integer()?,
                 _ if is_ident_start(ch) => self.scan_identifier_or_keyword()?,
                 _ => return Err(LexError::UnexpectedChar(ch, self.pos)),
             }
@@ -126,6 +135,11 @@ impl<'a> Lexer<'a> {
     /// - Otherwise, a virtual semicolon is inserted.
     fn handle_newline(&mut self) -> Result<(), LexError> {
         self.advance_newline();
+
+        // Suppress ASI inside brace-delimited blocks (e.g. %op { ... }).
+        if self.brace_depth > 0 {
+            return Ok(());
+        }
 
         // Save the lexer state so we can peek ahead without consuming.
         let saved = self.save();
@@ -366,6 +380,21 @@ impl<'a> Lexer<'a> {
         Ok(name)
     }
 
+    /// Scan a decimal integer literal.
+    fn scan_integer(&mut self) -> Result<(), LexError> {
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_digit() {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let text = &self.source[start..self.pos];
+        self.emit(TokenKind::Integer, text, start);
+        Ok(())
+    }
+
     fn decode_escape(&mut self, ch: char, pos: usize) -> Result<char, LexError> {
         match ch {
             'n' => Ok('\n'),
@@ -425,6 +454,15 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let ch = self.peek().unwrap();
         self.advance();
+        match kind {
+            TokenKind::LBrace => self.brace_depth += 1,
+            TokenKind::RBrace => {
+                if self.brace_depth > 0 {
+                    self.brace_depth -= 1;
+                }
+            }
+            _ => {}
+        }
         self.emit(kind, &ch.to_string(), start);
     }
 
@@ -650,5 +688,161 @@ mod tests {
         let source = "expr = term\n| factor";
         let err = lex(source).unwrap_err();
         assert!(matches!(err, LexError::AmbiguousStatementBoundary(_)));
+    }
+
+    #[test]
+    fn lex_unterminated_string_is_error() {
+        let source = "\"hello";
+        let err = lex(source).unwrap_err();
+        assert!(matches!(err, LexError::UnterminatedString { .. }));
+    }
+
+    #[test]
+    fn lex_unterminated_regex_is_error() {
+        let source = "/[0-9]+";
+        let err = lex(source).unwrap_err();
+        assert!(matches!(err, LexError::UnterminatedRegex { .. }));
+    }
+
+    #[test]
+    fn lex_invalid_escape_in_string_is_error() {
+        let source = "\"\\x\"";
+        let err = lex(source).unwrap_err();
+        assert!(matches!(err, LexError::InvalidEscape(_, _)));
+    }
+
+    #[test]
+    fn lex_unexpected_char_is_error() {
+        let source = "expr = @";
+        let err = lex(source).unwrap_err();
+        assert!(matches!(err, LexError::UnexpectedChar(_, _)));
+    }
+
+    #[test]
+    fn lex_string_with_newline_is_error() {
+        let source = "\"hello\nworld\"";
+        let err = lex(source).unwrap_err();
+        assert!(matches!(err, LexError::UnterminatedString { .. }));
+    }
+
+    #[test]
+    fn lex_hex_escape_in_string() {
+        let tokens = lex("\"\\x41\"").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(tokens[0].text, "A");
+    }
+
+    #[test]
+    fn lex_unicode_escape_in_string() {
+        let tokens = lex("\"\\u{0041}\"").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(tokens[0].text, "A");
+    }
+
+    #[test]
+    fn lex_regex_with_flags() {
+        let tokens = lex("/[a-z]+/i").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Regex);
+        assert_eq!(tokens[0].text, "[a-z]+/i");
+    }
+
+    #[test]
+    fn lex_regex_with_multiple_flags() {
+        let tokens = lex("/[a-z]+/is").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Regex);
+        assert_eq!(tokens[0].text, "[a-z]+/is");
+    }
+
+    #[test]
+    fn lex_integer_literal() {
+        let tokens = lex("42").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Integer);
+        assert_eq!(tokens[0].text, "42");
+    }
+
+    #[test]
+    fn lex_operators() {
+        let tokens = lex("| * + ? ( ) = . : { } , [ ]").unwrap();
+        assert_eq!(
+            kinds(&tokens),
+            vec![
+                TokenKind::Pipe,
+                TokenKind::Star,
+                TokenKind::Plus,
+                TokenKind::Question,
+                TokenKind::LParen,
+                TokenKind::RParen,
+                TokenKind::Equals,
+                TokenKind::Dot,
+                TokenKind::Colon,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+                TokenKind::Comma,
+                TokenKind::LBracket,
+                TokenKind::RBracket,
+                TokenKind::Semi,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_indented_continuation() {
+        let source = "expr = term\n    | factor";
+        let tokens = lex(source).unwrap();
+        // The indented continuation should not produce a virtual semi.
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Pipe));
+    }
+
+    #[test]
+    fn lex_directive_at_brace_depth() {
+        let source = "%op { infix { \"+\": Add } }";
+        let tokens = lex(source).unwrap();
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Directive));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::LBrace));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::RBrace));
+    }
+
+    #[test]
+    fn lex_trailing_semicolon_inserts_virtual_semi() {
+        let source = "expr = NUMBER";
+        let tokens = lex(source).unwrap();
+        // Should have a virtual semi before EOF.
+        let semi_count = tokens.iter().filter(|t| t.kind == TokenKind::Semi).count();
+        assert!(semi_count >= 1);
+    }
+
+    #[test]
+    fn lex_empty_source() {
+        let tokens = lex("").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn lex_whitespace_only() {
+        let tokens = lex("   \t  ").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn lex_carriage_return_handling() {
+        let tokens = lex("expr = NUMBER\r\nfactor = STRING").unwrap();
+        assert_eq!(kinds(&tokens)[0], TokenKind::Ident);
+    }
+
+    #[test]
+    fn lex_escape_sequences_in_string() {
+        let tokens = lex("\"\\n\\t\\r\"").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(tokens[0].text, "\n\t\r");
+    }
+
+    #[test]
+    fn lex_escaped_quote_in_string() {
+        let tokens = lex("\"hello \\\"world\\\"\"").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(tokens[0].text, "hello \"world\"");
     }
 }

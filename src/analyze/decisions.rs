@@ -71,6 +71,7 @@ impl<'a> DecisionBuilder<'a> {
 
         self.decisions.push(Decision {
             id: decision_id,
+            uid: None,
             owner: owner_rule.to_string(),
             expr: expr.id.clone(),
             kind: "alternative".to_string(),
@@ -89,6 +90,7 @@ impl<'a> DecisionBuilder<'a> {
 
         self.decisions.push(Decision {
             id: decision_id,
+            uid: None,
             owner: owner_rule.to_string(),
             expr: expr.id.clone(),
             kind: "repeat".to_string(),
@@ -175,4 +177,326 @@ pub struct Conflict {
     pub lookahead_k: u32,
     pub conflicting_arm_exprs: Vec<String>,
     pub witnesses: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::ir::{Decision, DecisionArm, Expr, RuleDef};
+
+    fn rule(id: &str, expr: Expr) -> RuleDef {
+        RuleDef {
+            id: id.to_string(),
+            uid: None,
+            name: id
+                .rsplit_once('.')
+                .map(|(_, n)| n.to_string())
+                .unwrap_or(id.to_string()),
+            expr,
+            annotations: Vec::new(),
+            fingerprint: String::new(),
+            expect_message: None,
+        }
+    }
+
+    fn terminal_ref(id: &str, ref_id: &str) -> Expr {
+        Expr::terminal(format!("expr:{id}.t"), ref_id)
+    }
+
+    fn rule_ref(id: &str, ref_id: &str) -> Expr {
+        Expr::rule(format!("expr:{id}.r"), ref_id)
+    }
+
+    #[test]
+    fn decision_builder_new_starts_empty() {
+        let mut ff = FirstFollow::new();
+        let builder = DecisionBuilder::new(&mut ff, 1);
+        assert_eq!(builder.k, 1);
+        assert!(builder.decisions.is_empty());
+        assert!(builder.decision_counter.is_empty());
+    }
+
+    #[test]
+    fn build_for_rule_returns_empty_for_terminal_rule() {
+        let mut ff = FirstFollow::new();
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.x",
+            terminal_ref("rule:Test.x", "term:Test.NUMBER"),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        assert!(decisions.is_empty());
+    }
+
+    #[test]
+    fn build_for_rule_creates_alternative_decision() {
+        let mut ff = FirstFollow::new();
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.x",
+            Expr::alternative(
+                "expr:Test.x.root",
+                vec![
+                    terminal_ref("rule:Test.x", "term:Test.A"),
+                    terminal_ref("rule:Test.x", "term:Test.B"),
+                ],
+            ),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind, "alternative");
+        assert_eq!(decisions[0].lookahead_k, 1);
+        assert_eq!(decisions[0].arms.len(), 2);
+    }
+
+    #[test]
+    fn build_for_rule_creates_repeat_decision() {
+        let mut ff = FirstFollow::new();
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.x",
+            Expr::repeat(
+                "expr:Test.x.root",
+                0,
+                None,
+                terminal_ref("rule:Test.x", "term:Test.NUMBER"),
+            ),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind, "repeat");
+        assert_eq!(decisions[0].arms.len(), 1);
+    }
+
+    #[test]
+    fn build_for_rule_creates_decisions_for_nested_alternatives() {
+        let mut ff = FirstFollow::new();
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.x",
+            Expr::sequence(
+                "expr:Test.x.root",
+                vec![
+                    Expr::alternative(
+                        "expr:Test.x.inner",
+                        vec![
+                            terminal_ref("rule:Test.x", "term:Test.A"),
+                            terminal_ref("rule:Test.x", "term:Test.B"),
+                        ],
+                    ),
+                    terminal_ref("rule:Test.x", "term:Test.C"),
+                ],
+            ),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        // One decision for the inner alternative.
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind, "alternative");
+    }
+
+    #[test]
+    fn build_for_rule_creates_decisions_for_repeat_inside_sequence() {
+        let mut ff = FirstFollow::new();
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.x",
+            Expr::sequence(
+                "expr:Test.x.root",
+                vec![
+                    Expr::repeat(
+                        "expr:Test.x.loop",
+                        0,
+                        None,
+                        terminal_ref("rule:Test.x", "term:Test.NUMBER"),
+                    ),
+                    terminal_ref("rule:Test.x", "term:Test.SEMI"),
+                ],
+            ),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind, "repeat");
+    }
+
+    #[test]
+    fn build_for_rule_creates_decisions_for_annotation_body() {
+        let mut ff = FirstFollow::new();
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.x",
+            Expr::annotation(
+                "expr:Test.x.root",
+                "label",
+                vec!["value".to_string()],
+                Expr::alternative(
+                    "expr:Test.x.body",
+                    vec![
+                        terminal_ref("rule:Test.x", "term:Test.A"),
+                        terminal_ref("rule:Test.x", "term:Test.B"),
+                    ],
+                ),
+            ),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind, "alternative");
+    }
+
+    #[test]
+    fn detect_conflicts_returns_empty_for_non_alternative_decisions() {
+        let mut decisions = vec![Decision {
+            id: "decision:Test.x.repeat".to_string(),
+            uid: None,
+            owner: "rule:Test.x".to_string(),
+            expr: "expr:Test.x.root".to_string(),
+            kind: "repeat".to_string(),
+            lookahead_k: 1,
+            conflict: false,
+            arms: vec![DecisionArm {
+                expr: "expr:Test.x.body".to_string(),
+                lookahead: vec![vec!["term:Test.NUMBER".to_string()]],
+            }],
+        }];
+
+        let conflicts = detect_conflicts(&mut decisions);
+        assert!(conflicts.is_empty());
+        assert!(!decisions[0].conflict);
+    }
+
+    #[test]
+    fn detect_conflicts_returns_empty_for_disjoint_alternatives() {
+        let mut decisions = vec![Decision {
+            id: "decision:Test.x.alt".to_string(),
+            uid: None,
+            owner: "rule:Test.x".to_string(),
+            expr: "expr:Test.x.root".to_string(),
+            kind: "alternative".to_string(),
+            lookahead_k: 1,
+            conflict: false,
+            arms: vec![
+                DecisionArm {
+                    expr: "expr:Test.x.alt0".to_string(),
+                    lookahead: vec![vec!["term:Test.A".to_string()]],
+                },
+                DecisionArm {
+                    expr: "expr:Test.x.alt1".to_string(),
+                    lookahead: vec![vec!["term:Test.B".to_string()]],
+                },
+            ],
+        }];
+
+        let conflicts = detect_conflicts(&mut decisions);
+        assert!(conflicts.is_empty());
+        assert!(!decisions[0].conflict);
+    }
+
+    #[test]
+    fn detect_conflicts_finds_overlapping_alternatives() {
+        let mut decisions = vec![Decision {
+            id: "decision:Test.x.alt".to_string(),
+            uid: None,
+            owner: "rule:Test.x".to_string(),
+            expr: "expr:Test.x.root".to_string(),
+            kind: "alternative".to_string(),
+            lookahead_k: 1,
+            conflict: false,
+            arms: vec![
+                DecisionArm {
+                    expr: "expr:Test.x.alt0".to_string(),
+                    lookahead: vec![vec!["term:Test.A".to_string()]],
+                },
+                DecisionArm {
+                    expr: "expr:Test.x.alt1".to_string(),
+                    lookahead: vec![vec!["term:Test.A".to_string()]],
+                },
+            ],
+        }];
+
+        let conflicts = detect_conflicts(&mut decisions);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].decision_id, "decision:Test.x.alt");
+        assert_eq!(conflicts[0].lookahead_k, 1);
+        // Only the second arm is marked as overlapping (the first arm's
+        // tuple is inserted into the seen set without conflict).
+        assert_eq!(conflicts[0].conflicting_arm_exprs.len(), 1);
+        assert_eq!(
+            conflicts[0].conflicting_arm_exprs[0],
+            "expr:Test.x.alt1".to_string()
+        );
+        assert!(conflicts[0].witnesses.contains(&"term:Test.A".to_string()));
+        assert!(decisions[0].conflict);
+    }
+
+    #[test]
+    fn detect_conflicts_handles_multiple_witnesses() {
+        let mut decisions = vec![Decision {
+            id: "decision:Test.x.alt".to_string(),
+            uid: None,
+            owner: "rule:Test.x".to_string(),
+            expr: "expr:Test.x.root".to_string(),
+            kind: "alternative".to_string(),
+            lookahead_k: 1,
+            conflict: false,
+            arms: vec![
+                DecisionArm {
+                    expr: "expr:Test.x.alt0".to_string(),
+                    lookahead: vec![
+                        vec!["term:Test.A".to_string()],
+                        vec!["term:Test.B".to_string()],
+                    ],
+                },
+                DecisionArm {
+                    expr: "expr:Test.x.alt1".to_string(),
+                    lookahead: vec![
+                        vec!["term:Test.A".to_string()],
+                        vec!["term:Test.B".to_string()],
+                    ],
+                },
+            ],
+        }];
+
+        let conflicts = detect_conflicts(&mut decisions);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].witnesses.len(), 2);
+    }
+
+    #[test]
+    fn detect_conflicts_handles_empty_decision_list() {
+        let mut decisions: Vec<Decision> = Vec::new();
+        let conflicts = detect_conflicts(&mut decisions);
+        assert!(conflicts.is_empty());
+    }
+
+    #[test]
+    fn build_for_rule_with_rule_reference_uses_first_follow() {
+        let mut ff = FirstFollow::new();
+        ff.compute(&[rule(
+            "rule:Test.inner",
+            terminal_ref("rule:Test.inner", "term:Test.NUMBER"),
+        )]);
+
+        let mut builder = DecisionBuilder::new(&mut ff, 1);
+        let rule = rule(
+            "rule:Test.outer",
+            Expr::alternative(
+                "expr:Test.outer.root",
+                vec![
+                    rule_ref("rule:Test.outer", "rule:Test.inner"),
+                    terminal_ref("rule:Test.outer", "term:Test.OTHER"),
+                ],
+            ),
+        );
+
+        let decisions = builder.build_for_rule(&rule);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].arms.len(), 2);
+        // The first arm should have a lookahead derived from the rule reference.
+        assert!(!decisions[0].arms[0].lookahead.is_empty());
+    }
 }

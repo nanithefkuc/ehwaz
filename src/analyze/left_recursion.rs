@@ -137,3 +137,270 @@ fn dfs(
     path.pop();
     on_path.remove(&node);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::ir::{Expr, RuleDef};
+
+    fn rule(id: &str, expr: Expr) -> RuleDef {
+        RuleDef {
+            id: id.to_string(),
+            uid: None,
+            name: id
+                .rsplit_once('.')
+                .map(|(_, n)| n.to_string())
+                .unwrap_or(id.to_string()),
+            expr,
+            annotations: Vec::new(),
+            fingerprint: String::new(),
+            expect_message: None,
+        }
+    }
+
+    fn terminal_ref(id: &str, ref_id: &str) -> Expr {
+        Expr::terminal(format!("expr:{id}.t"), ref_id)
+    }
+
+    fn rule_ref(id: &str, ref_id: &str) -> Expr {
+        Expr::rule(format!("expr:{id}.r"), ref_id)
+    }
+
+    #[test]
+    fn detect_returns_empty_for_non_recursive_grammar() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![
+            rule(
+                "rule:Test.expr",
+                Expr::sequence(
+                    "expr:Test.expr.root",
+                    vec![
+                        terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                        rule_ref("rule:Test.expr", "rule:Test.term"),
+                    ],
+                ),
+            ),
+            rule(
+                "rule:Test.term",
+                Expr::sequence(
+                    "expr:Test.term.root",
+                    vec![terminal_ref("rule:Test.term", "term:Test.NUMBER")],
+                ),
+            ),
+        ];
+
+        let cycles = detector.detect(&rules);
+        assert!(cycles.is_empty());
+        assert!(!detector.has_left_recursion());
+    }
+
+    #[test]
+    fn detect_finds_direct_left_recursion() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![rule(
+            "rule:Test.expr",
+            Expr::alternative(
+                "expr:Test.expr.root",
+                vec![
+                    Expr::sequence(
+                        "expr:Test.expr.rec",
+                        vec![
+                            rule_ref("rule:Test.expr", "rule:Test.expr"),
+                            terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                        ],
+                    ),
+                    terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                ],
+            ),
+        )];
+
+        let cycles = detector.detect(&rules);
+        assert!(!cycles.is_empty());
+        assert!(detector.has_left_recursion());
+        assert!(cycles[0].contains(&"rule:Test.expr".to_string()));
+    }
+
+    #[test]
+    fn detect_finds_indirect_left_recursion() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![
+            rule(
+                "rule:Test.a",
+                Expr::sequence(
+                    "expr:Test.a.root",
+                    vec![
+                        rule_ref("rule:Test.a", "rule:Test.b"),
+                        terminal_ref("rule:Test.a", "term:Test.X"),
+                    ],
+                ),
+            ),
+            rule(
+                "rule:Test.b",
+                Expr::sequence(
+                    "expr:Test.b.root",
+                    vec![
+                        rule_ref("rule:Test.b", "rule:Test.a"),
+                        terminal_ref("rule:Test.b", "term:Test.Y"),
+                    ],
+                ),
+            ),
+        ];
+
+        let cycles = detector.detect(&rules);
+        assert!(!cycles.is_empty());
+        assert!(detector.has_left_recursion());
+    }
+
+    #[test]
+    fn detect_handles_empty_rule_list() {
+        let mut detector = LeftRecursionDetector::new();
+        let cycles = detector.detect(&[]);
+        assert!(cycles.is_empty());
+        assert!(!detector.has_left_recursion());
+    }
+
+    #[test]
+    fn detect_handles_terminal_only_rule() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![rule(
+            "rule:Test.x",
+            terminal_ref("rule:Test.x", "term:Test.NUMBER"),
+        )];
+
+        let cycles = detector.detect(&rules);
+        assert!(cycles.is_empty());
+        assert!(!detector.has_left_recursion());
+    }
+
+    #[test]
+    fn detect_finds_recursion_through_nullable_prefix() {
+        let mut detector = LeftRecursionDetector::new();
+        // expr = (term)? expr — the `term` is nullable so the detector's
+        // approximation still treats this as left-recursive because the
+        // nullable prefix doesn't consume tokens before the self-reference.
+        let rules = vec![rule(
+            "rule:Test.expr",
+            Expr::sequence(
+                "expr:Test.expr.root",
+                vec![
+                    Expr::repeat(
+                        "expr:Test.expr.opt",
+                        0,
+                        Some(1),
+                        terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                    ),
+                    rule_ref("rule:Test.expr", "rule:Test.expr"),
+                ],
+            ),
+        )];
+
+        let cycles = detector.detect(&rules);
+        // The detector collects starts through nullable prefixes, so this
+        // is detected as left-recursive.
+        assert!(!cycles.is_empty());
+    }
+
+    #[test]
+    fn has_left_recursion_returns_false_initially() {
+        let detector = LeftRecursionDetector::new();
+        assert!(!detector.has_left_recursion());
+    }
+
+    #[test]
+    fn has_left_recursion_returns_true_after_detection() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![rule(
+            "rule:Test.expr",
+            Expr::alternative(
+                "expr:Test.expr.root",
+                vec![
+                    Expr::sequence(
+                        "expr:Test.expr.rec",
+                        vec![
+                            rule_ref("rule:Test.expr", "rule:Test.expr"),
+                            terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                        ],
+                    ),
+                    terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                ],
+            ),
+        )];
+
+        detector.detect(&rules);
+        assert!(detector.has_left_recursion());
+    }
+
+    #[test]
+    fn detect_finds_recursion_through_alternative() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![rule(
+            "rule:Test.expr",
+            Expr::alternative(
+                "expr:Test.expr.root",
+                vec![
+                    Expr::sequence(
+                        "expr:Test.expr.rec",
+                        vec![
+                            rule_ref("rule:Test.expr", "rule:Test.expr"),
+                            terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                        ],
+                    ),
+                    Expr::sequence(
+                        "expr:Test.expr.base",
+                        vec![terminal_ref("rule:Test.expr", "term:Test.NUMBER")],
+                    ),
+                ],
+            ),
+        )];
+
+        let cycles = detector.detect(&rules);
+        assert!(!cycles.is_empty());
+    }
+
+    #[test]
+    fn detect_finds_recursion_through_repeat() {
+        let mut detector = LeftRecursionDetector::new();
+        // expr = (expr NUMBER)*
+        let rules = vec![rule(
+            "rule:Test.expr",
+            Expr::repeat(
+                "expr:Test.expr.root",
+                0,
+                None,
+                Expr::sequence(
+                    "expr:Test.expr.body",
+                    vec![
+                        rule_ref("rule:Test.expr", "rule:Test.expr"),
+                        terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                    ],
+                ),
+            ),
+        )];
+
+        let cycles = detector.detect(&rules);
+        assert!(!cycles.is_empty());
+    }
+
+    #[test]
+    fn detect_finds_recursion_through_annotation() {
+        let mut detector = LeftRecursionDetector::new();
+        let rules = vec![rule(
+            "rule:Test.expr",
+            Expr::annotation(
+                "expr:Test.expr.root",
+                "label",
+                vec!["value".to_string()],
+                Expr::sequence(
+                    "expr:Test.expr.body",
+                    vec![
+                        rule_ref("rule:Test.expr", "rule:Test.expr"),
+                        terminal_ref("rule:Test.expr", "term:Test.NUMBER"),
+                    ],
+                ),
+            ),
+        )];
+
+        let cycles = detector.detect(&rules);
+        assert!(!cycles.is_empty());
+    }
+}
