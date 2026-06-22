@@ -254,10 +254,12 @@ pub fn extract_combined_dfa(dfa: &dense::DFA<Vec<u32>>, pattern_count: u32) -> C
     for logical in 0..num_states as u32 {
         state_accept_offsets.push(accept_patterns.len() as u32);
         let sid = logical_to_sid[logical as usize];
-        let match_count = dfa.match_len(sid);
-        for i in 0..match_count {
-            let pattern_id = dfa.match_pattern(sid, i);
-            accept_patterns.push(pattern_id.as_u32());
+        if dfa.is_match_state(sid) {
+            let match_count = dfa.match_len(sid);
+            for i in 0..match_count {
+                let pattern_id = dfa.match_pattern(sid, i);
+                accept_patterns.push(pattern_id.as_u32());
+            }
         }
     }
     state_accept_offsets.push(accept_patterns.len() as u32);
