@@ -1,4 +1,4 @@
-use crate::canonical::ir::{IrDocument, ParserOp};
+use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,64 +379,64 @@ pub fn generate_parser_section(
     writeln!(s, "        Ok(())").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
-    	writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
-    	    writeln!(s).unwrap();
-    	    if trivia_kinds.is_empty() {
-    	        writeln!(
-    	            s,
-    	            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
-    	        )
-    	        .unwrap();
-    	        writeln!(s, "        let current = self.tokens[self.position];").unwrap();
-    	        writeln!(s, "        if current.kind == expected {{").unwrap();
-    	        writeln!(s, "            self.position += 1;").unwrap();
-    	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
-    	        writeln!(
-    	            s,
-    	            "                let id = self.push_node(CstNode::leaf(current));"
-    	        )
-    	        .unwrap();
-    	        writeln!(s, "                self.pending.push(id);").unwrap();
-    	        writeln!(s, "            }}").unwrap();
-    	        writeln!(s, "            Ok(current)").unwrap();
-    	        writeln!(s, "        }} else {{").unwrap();
-    	        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
-    	        writeln!(
-    	            s,
-    	            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
-    	        )
-    	        .unwrap();
-    	        writeln!(s, "        }}").unwrap();
-    	        writeln!(s, "    }}").unwrap();
-    	    } else {
-    	        writeln!(
-    	            s,
-    	            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
-    	        )
-    	        .unwrap();
-    	        writeln!(s, "        let current = *self.peek();").unwrap();
-    	        writeln!(s, "        if current.kind == expected {{").unwrap();
-    	        writeln!(s, "            let consumed = self.bump();").unwrap();
-    	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
-    	        writeln!(
-    	            s,
-    	            "                let id = self.push_node(CstNode::leaf(consumed));"
-    	        )
-    	        .unwrap();
-    	        writeln!(s, "                self.pending.push(id);").unwrap();
-    	        writeln!(s, "            }}").unwrap();
-    	        writeln!(s, "            Ok(consumed)").unwrap();
-    	        writeln!(s, "        }} else {{").unwrap();
-    	        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
-    	        writeln!(
-    	            s,
-    	            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
-    	        )
-    	        .unwrap();
-    	        writeln!(s, "        }}").unwrap();
-    	        writeln!(s, "    }}").unwrap();
-    	    }
-    	    writeln!(s).unwrap();
+    writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
+    writeln!(s).unwrap();
+    if trivia_kinds.is_empty() {
+        writeln!(
+            s,
+            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+        )
+        .unwrap();
+        writeln!(s, "        let current = self.tokens[self.position];").unwrap();
+        writeln!(s, "        if current.kind == expected {{").unwrap();
+        writeln!(s, "            self.position += 1;").unwrap();
+        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(current));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "            Ok(current)").unwrap();
+        writeln!(s, "        }} else {{").unwrap();
+        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+        writeln!(
+            s,
+            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+        )
+        .unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "    }}").unwrap();
+    } else {
+        writeln!(
+            s,
+            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+        )
+        .unwrap();
+        writeln!(s, "        let current = *self.peek();").unwrap();
+        writeln!(s, "        if current.kind == expected {{").unwrap();
+        writeln!(s, "            let consumed = self.bump();").unwrap();
+        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(consumed));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "            Ok(consumed)").unwrap();
+        writeln!(s, "        }} else {{").unwrap();
+        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+        writeln!(
+            s,
+            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+        )
+        .unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "    }}").unwrap();
+    }
+    writeln!(s).unwrap();
     writeln!(
         s,
         "    fn parse_error(&mut self, message: &str) -> ParseError {{"
@@ -660,6 +660,27 @@ fn emit_single_op(
     }
 }
 
+fn is_single_token_expect_arm(
+    arm: &ParserOpArm,
+    terminal_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    if arm.when.len() != 1 || arm.when[0].len() != 1 {
+        return None;
+    }
+    if arm.do_ops.len() != 1 {
+        return None;
+    }
+    let op = &arm.do_ops[0];
+    if op.op != "expect" && op.op != "match_token" {
+        return None;
+    }
+    let terminal_id = op.terminal.as_deref()?;
+    if terminal_id != arm.when[0][0] {
+        return None;
+    }
+    terminal_map.get(terminal_id).cloned()
+}
+
 fn emit_choice_op(
     op: &ParserOp,
     fallback_error: Option<&ParserOp>,
@@ -695,6 +716,90 @@ fn emit_choice_op(
         quote! { #(#lets)* }
     };
 
+    let all_single_token_expect = decision_k == 1
+        && op
+            .arms
+            .iter()
+            .all(|arm| is_single_token_expect_arm(arm, terminal_map).is_some());
+
+    let can_use_match = decision_k == 1
+        && !op.arms.is_empty()
+        && op
+            .arms
+            .iter()
+            .all(|arm| arm.when.iter().all(|t| t.len() == 1));
+
+    if all_single_token_expect {
+        let mut match_arms: Vec<TokenStream> = Vec::new();
+        for arm in &op.arms {
+            let kind = is_single_token_expect_arm(arm, terminal_map)
+                .expect("validated by all_single_token_expect");
+            let kind_ident = syn::Ident::new(&kind, proc_macro2::Span::call_site());
+            match_arms.push(quote! {
+                TokenKind::#kind_ident => {
+                    let __t = self.tokens[self.position];
+                    self.position += 1;
+                    if !self.open.is_empty() {
+                        let id = self.push_node(CstNode::leaf(__t));
+                        self.pending.push(id);
+                    }
+                }
+            });
+        }
+        let fallback = if fallback_error.is_none() {
+            quote! { _ => unreachable!() }
+        } else {
+            quote! { _ => return Err(self.parse_error(#message)) }
+        };
+        return quote! {
+            let __k = self.peek_kind();
+            match __k {
+                #(#match_arms)*
+                #fallback
+            }
+        };
+    }
+
+    if can_use_match {
+        let mut match_arms: Vec<TokenStream> = Vec::new();
+        for arm in &op.arms {
+            let mut variants = BTreeSet::new();
+            for tuple in &arm.when {
+                if let Some(token_id) = tuple.first() {
+                    if let Some(kind) = terminal_map.get(token_id) {
+                        variants.insert(kind.clone());
+                    }
+                }
+            }
+            let patterns: Vec<TokenStream> = variants
+                .into_iter()
+                .map(|v| {
+                    let ident = syn::Ident::new(&v, proc_macro2::Span::call_site());
+                    quote! { TokenKind::#ident }
+                })
+                .collect();
+            let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
+            match_arms.push(quote! {
+                #(#patterns)|* => {
+                    #body
+                }
+            });
+        }
+        let fallback = if fallback_error.is_none() {
+            quote! { _ => unreachable!() }
+        } else {
+            quote! { _ => return Err(self.parse_error(#message)) }
+        };
+        let mut result = cache;
+        result.extend(quote! {
+            match __k {
+                #(#match_arms)*
+                #fallback
+            }
+        });
+        return result;
+    }
+
     let mut arms: Vec<TokenStream> = Vec::new();
     for arm in &op.arms {
         let condition = if decision_k > 0 {
@@ -726,11 +831,19 @@ fn emit_choice_op(
             result.extend(quote! { else #arm });
         }
     }
-    result.extend(quote! {
-        else {
-            return Err(self.parse_error(#message));
-        }
-    });
+    if fallback_error.is_none() {
+        result.extend(quote! {
+            else {
+                unreachable!()
+            }
+        });
+    } else {
+        result.extend(quote! {
+            else {
+                return Err(self.parse_error(#message));
+            }
+        });
+    }
 
     result
 }
@@ -826,13 +939,30 @@ fn emit_repeat_op(
     } else {
         lookahead_condition_tokens(&when, terminal_map, lookahead_k)
     };
-    let max_clause = op
-        .max
-        .map(|max| {
-            let max_lit = syn::LitInt::new(&max.to_string(), proc_macro2::Span::call_site());
-            quote! { && repeat_count < #max_lit }
-        })
-        .unwrap_or_else(|| quote! {});
+    let needs_repeat_count = op.max.is_some() || op.min > 0;
+
+    let max_clause = if needs_repeat_count {
+        op.max
+            .map(|max| {
+                let max_lit = syn::LitInt::new(&max.to_string(), proc_macro2::Span::call_site());
+                quote! { && repeat_count < #max_lit }
+            })
+            .unwrap_or_else(|| quote! {})
+    } else {
+        quote! {}
+    };
+
+    let repeat_count_decl = if needs_repeat_count {
+        quote! { let mut repeat_count = 0usize; }
+    } else {
+        quote! {}
+    };
+
+    let repeat_count_inc = if needs_repeat_count {
+        quote! { repeat_count += 1; }
+    } else {
+        quote! {}
+    };
 
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
@@ -873,10 +1003,10 @@ fn emit_repeat_op(
 
     quote! {
         {
-            let mut repeat_count = 0usize;
+            #repeat_count_decl
             while #while_cond #max_clause {
                 #body
-                repeat_count += 1;
+                #repeat_count_inc
             }
             #min_check
         }
@@ -1241,7 +1371,7 @@ mod tests {
         let rule_map = BTreeMap::new();
         let result = emit_ops(&ops, &map, &rule_map, 1);
         let s = result.to_string();
-        assert!(s.contains("no viable alternative"));
+        assert!(s.contains("unreachable"));
     }
 
     #[test]
@@ -1454,10 +1584,10 @@ mod tests {
         let rule_map = BTreeMap::new();
         let result = emit_choice_op(&op, None, &map, &rule_map, 1);
         let s = result.to_string();
-        assert!(s.contains("if"));
-        assert!(s.contains("else if"));
-        assert!(s.contains("else"));
-        assert!(s.contains("no match"));
+        assert!(s.contains("match"));
+        assert!(s.contains("TokenKind :: A"));
+        assert!(s.contains("TokenKind :: B"));
+        assert!(s.contains("unreachable"));
     }
 
     #[test]

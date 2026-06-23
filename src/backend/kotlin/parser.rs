@@ -1,5 +1,5 @@
 use crate::backend::kotlin::token::{to_pascal_case, to_snake_case};
-use crate::canonical::ir::{IrDocument, ParserOp};
+use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Region markers for the Kotlin parser section.
@@ -409,6 +409,27 @@ fn emit_single_op(
 }
 
 /// Emit an if/else-if/else chain for a choice op.
+fn is_single_token_expect_arm(
+    arm: &ParserOpArm,
+    terminal_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    if arm.when.len() != 1 || arm.when[0].len() != 1 {
+        return None;
+    }
+    if arm.do_ops.len() != 1 {
+        return None;
+    }
+    let op = &arm.do_ops[0];
+    if op.op != "expect" && op.op != "match_token" {
+        return None;
+    }
+    let terminal_id = op.terminal.as_deref()?;
+    if terminal_id != arm.when[0][0] {
+        return None;
+    }
+    terminal_map.get(terminal_id).cloned()
+}
+
 fn emit_choice_op(
     op: &ParserOp,
     fallback_error: Option<&ParserOp>,
@@ -441,6 +462,94 @@ fn emit_choice_op(
         ds
     };
 
+    let all_single_token_expect = decision_k == 1
+        && op
+            .arms
+            .iter()
+            .all(|arm| is_single_token_expect_arm(arm, terminal_map).is_some());
+
+    let can_use_when = decision_k == 1
+        && !op.arms.is_empty()
+        && op
+            .arms
+            .iter()
+            .all(|arm| arm.when.iter().all(|t| t.len() == 1));
+
+    if all_single_token_expect {
+        let mut arms = String::new();
+        for arm in &op.arms {
+            let kind = is_single_token_expect_arm(arm, terminal_map)
+                .expect("validated by all_single_token_expect");
+            arms.push_str(&format!(
+                "            TokenKind.{kind} -> {{\n\
+                 \x20               val __t = tokens[position.toInt()]\n\
+                 \x20               position++\n\
+                 \x20               if (open.isNotEmpty()) {{\n\
+                 \x20                   val id = pushNode(CstNode(__t.kind.asStr(), __t))\n\
+                 \x20                   pending.add(id)\n\
+                 \x20               }}\n\
+                 \x20           }}\n"
+            ));
+        }
+        let fallback = if fallback_error.is_none() {
+            "            else -> error(\"unreachable\")\n".to_string()
+        } else {
+            format!(
+                "            else -> return ParseResult.Err(parseError(\"{}\"))\n",
+                message.replace('"', "\\\"")
+            )
+        };
+        return format!(
+            "        val __k = peekKind()\n\
+             \x20       when (__k) {{\n\
+             {arms}\
+             {fallback}\
+             \x20       }}\n"
+        );
+    }
+
+    if can_use_when {
+        let mut arms = String::new();
+        for arm in &op.arms {
+            let mut variants = BTreeSet::new();
+            for tuple in &arm.when {
+                if let Some(token_id) = tuple.first() {
+                    if let Some(kind) = terminal_map.get(token_id) {
+                        variants.insert(kind.clone());
+                    }
+                }
+            }
+            let patterns = variants
+                .into_iter()
+                .map(|v| format!("TokenKind.{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
+            arms.push_str(&format!(
+                "            {patterns} -> {{\n{body}            }}\n"
+            ));
+        }
+        let fallback = if fallback_error.is_none() {
+            "            else -> error(\"unreachable\")\n".to_string()
+        } else {
+            format!(
+                "            else -> return ParseResult.Err(parseError(\"{}\"))\n",
+                message.replace('"', "\\\"")
+            )
+        };
+        let mut out = String::new();
+        if !cache_decl.is_empty() {
+            out.push_str(&cache_decl);
+        }
+        out.push_str(&format!(
+            "        when (__k) {{\n\
+             {arms}\
+             {fallback}\
+             \x20       }}\n"
+        ));
+        return out;
+    }
+
     let mut out = String::new();
     if !cache_decl.is_empty() {
         out.push_str(&cache_decl);
@@ -461,9 +570,14 @@ fn emit_choice_op(
         }
     }
 
-    out.push_str(&format!(
-        " else {{\n            return ParseResult.Err(parseError(\"{message}\"))\n        }}\n"
-    ));
+    if fallback_error.is_none() {
+        out.push_str(" else {\n            error(\"unreachable\")\n        }\n");
+    } else {
+        out.push_str(&format!(
+            " else {{\n            return ParseResult.Err(parseError(\"{}\"))\n        }}\n",
+            message.replace('"', "\\\"")
+        ));
+    }
 
     out
 }
@@ -549,10 +663,27 @@ fn emit_repeat_op(
         String::new()
     };
 
-    let max_clause = op
-        .max
-        .map(|max| format!(" && repeatCount < {max}u"))
-        .unwrap_or_default();
+    let needs_repeat_count = op.max.is_some() || op.min > 0;
+
+    let max_clause = if needs_repeat_count {
+        op.max
+            .map(|max| format!(" && repeatCount < {max}u"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let repeat_count_decl = if needs_repeat_count {
+        "        var repeatCount = 0u\n"
+    } else {
+        ""
+    };
+
+    let repeat_count_inc = if needs_repeat_count {
+        "            repeatCount++\n"
+    } else {
+        ""
+    };
 
     let min_check = if op.min > 0 {
         let min = op.min;
@@ -581,12 +712,12 @@ fn emit_repeat_op(
     };
 
     format!(
-        "        var repeatCount = 0u\n\
-	         \x20       while ({while_cond}{max_clause}) {{\n\
-	         {body}\
-	         \x20           repeatCount++\n\
-	         \x20       }}\n\
-	         {min_check}"
+        "{repeat_count_decl}\
+         \x20       while ({while_cond}{max_clause}) {{\n\
+         {body}\
+         {repeat_count_inc}\
+         \x20       }}\n\
+         {min_check}"
     )
 }
 
@@ -949,7 +1080,7 @@ mod tests {
         let map = std::collections::BTreeMap::new();
         let rule_map = std::collections::BTreeMap::new();
         let result = emit_ops(&ops, &map, &rule_map, 1);
-        assert!(result.contains("no viable alternative"));
+        assert!(result.contains("unreachable"));
     }
 
     #[test]
@@ -1146,10 +1277,10 @@ mod tests {
         map.insert("term:Test.B".to_string(), "B".to_string());
         let rule_map = std::collections::BTreeMap::new();
         let result = emit_choice_op(&op, None, &map, &rule_map, 1);
-        assert!(result.contains("if"));
-        assert!(result.contains("else if"));
-        assert!(result.contains("else"));
-        assert!(result.contains("no match"));
+        assert!(result.contains("when"));
+        assert!(result.contains("TokenKind.A"));
+        assert!(result.contains("TokenKind.B"));
+        assert!(result.contains("unreachable"));
     }
 
     #[test]
