@@ -97,15 +97,15 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
     out.push_str("}\n\n");
 
     out.push_str(
-        "fun cstToAst(cst: Cst): AstNode? {\n\
+        "fun cstToAst(cst: Cst, input: String): AstNode? {\n\
          \x20   val rootId = cst.root\n\
          \x20   val rootKind = cst.kind(rootId)\n\
-         \x20   return convertNode(cst, rootId, rootKind)\n\
+         \x20   return convertNode(cst, rootId, rootKind, input)\n\
          }\n\n",
     );
 
     out.push_str(
-        "private fun convertNode(cst: Cst, nodeId: NodeId, ruleKind: String): AstNode? {\n\
+        "private fun convertNode(cst: Cst, nodeId: NodeId, ruleKind: String, input: String): AstNode? {\n\
          \x20   return when (ruleKind) {\n",
     );
     for node in &ir.ast.nodes {
@@ -124,7 +124,7 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
             match field.kind.as_str() {
                 "one" => {
                     out.push_str(&format!(
-                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }} ?: {default}\n",
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }} ?: {default}\n",
                         field_name = field_name,
                         cap_field = to_pascal_case(field_name),
                         element_pascal = to_pascal_case(&field.element),
@@ -133,7 +133,7 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
                 }
                 "optional" => {
                     out.push_str(&format!(
-                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }}\n",
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }}\n",
                         field_name = field_name,
                         cap_field = to_pascal_case(field_name),
                         element_pascal = to_pascal_case(&field.element)
@@ -141,7 +141,7 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
                 }
                 "many" => {
                     out.push_str(&format!(
-                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.mapNotNull {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }} ?: emptyList()\n",
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.mapNotNull {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }} ?: emptyList()\n",
                         field_name = field_name,
                         cap_field = to_pascal_case(field_name),
                         element_pascal = to_pascal_case(&field.element)
@@ -149,7 +149,7 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
                 }
                 _ => {
                     out.push_str(&format!(
-                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it)) }} ?: {default}\n",
+                        "            val {field_name}: {field_type} = fields?.get(\"{field_name}\")?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }} ?: {default}\n",
                         field_name = field_name,
                         cap_field = to_pascal_case(field_name),
                         element_pascal = to_pascal_case(&field.element),
@@ -192,14 +192,14 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
             let element = &field.element;
             let ret = ast_element_type(element, ir);
             out.push_str(&format!(
-                "private fun {fn_name}(cst: Cst, nodeId: NodeId): {ret}? {{\n",
+                "private fun {fn_name}(cst: Cst, nodeId: NodeId, input: String): {ret}? {{\n",
                 fn_name = fn_name,
                 ret = ret
             ));
             if element.starts_with("rule:") {
                 let rule_kind = element.split(':').nth(2).unwrap_or(element);
                 out.push_str(&format!(
-                    "    val n = convertNode(cst, nodeId, \"{rule_kind}\") ?: return null\n    return when (n) {{\n",
+                    "    val n = convertNode(cst, nodeId, \"{rule_kind}\", input) ?: return null\n    return when (n) {{\n",
                     rule_kind = rule_kind
                 ));
                 if let Some(target) = ir.ast.nodes.iter().find(|n| n.source_rule == *element) {
@@ -213,7 +213,7 @@ fn generate_cst_to_ast(ir: &IrDocument, out: &mut String) {
                     out.push_str("        else -> null\n    }\n");
                 }
             } else if element.starts_with("term:") {
-                out.push_str("    return cst.node(nodeId).token?.text\n");
+                out.push_str("    return cst.node(nodeId).token?.text(input)\n");
             } else {
                 out.push_str("    return null\n");
             }
@@ -509,7 +509,7 @@ mod tests {
         let section = generate_ast_section(&ir);
 
         assert!(section.contains("private fun convertChildValueTermTestNumber"));
-        assert!(section.contains("cst.node(nodeId).token?.text"));
+        assert!(section.contains("cst.node(nodeId).token?.text(input)"));
     }
 
     #[test]

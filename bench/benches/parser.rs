@@ -9,7 +9,7 @@
 //!     cargo bench -p ehwaz-bench -- --save-baseline <name>
 //!     cargo bench -p ehwaz-bench -- --baseline <name>
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use std::fs;
 
 // The generated parser module. `OUT_DIR` is set by Cargo for build scripts.

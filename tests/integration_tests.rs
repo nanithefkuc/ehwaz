@@ -127,11 +127,11 @@ fn run_kotlin_harness(parser_path: &Path, payload: &str, with_ast: bool) -> Stri
     fs::write(harness_dir.join("Parser.kt"), parser_kt).expect("write Parser.kt");
 
     let cst_serializer = r#"
-fun serializeCst(cst: Cst): String {
+fun serializeCst(cst: Cst, input: String): String {
     fun serializeNode(cst: Cst, id: NodeId): String {
         val node = cst.node(id)
         if (node.token != null) {
-            val text = node.token.text.replace("\\", "\\\\").replace("\"", "\\\"")
+            val text = node.token.text(input).replace("\\", "\\\\").replace("\"", "\\\"")
             return "{\"kind\":\"${node.kind}\",\"text\":\"$text\"}"
         }
         val children = cst.children(id).map { serializeNode(cst, it) }.joinToString(",")
@@ -148,9 +148,9 @@ fun serializeAst(ast: AstNode?): String {
 "#;
 
     let main_code = if with_ast {
-        format!("val ast = cstToAst(cst)\n    println(serializeAst(ast))")
+        format!("val ast = cstToAst(cst, payload)\n    println(serializeAst(ast))")
     } else {
-        "println(serializeCst(cst))".to_string()
+        "println(serializeCst(cst, payload))".to_string()
     };
 
     let ast_import = if with_ast {

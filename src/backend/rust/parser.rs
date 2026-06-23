@@ -214,40 +214,47 @@ pub fn generate_parser_section(
     writeln!(s, "        self.ops.push((group, token));").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn peek(&mut self) -> &Token<'a> {{ self.skip_trivia(); &self.tokens[self.position] }}"
-    )
-    .unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn peek_kind(&mut self) -> TokenKind {{ self.peek().kind }}"
-    )
-    .unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn peek_kind_at(&mut self, offset: usize) -> TokenKind {{"
-    )
-    .unwrap();
-    let _ = writeln!(s, "        let index = self.position + offset;");
-    let _ = writeln!(
-        s,
-        "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
-    );
-    let _ = writeln!(s, "    }}");
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn is_eof(&mut self) -> bool {{ self.peek_kind() == TokenKind::Eof }}"
-    )
-    .unwrap();
-    writeln!(s).unwrap();
 
     // Trivia support for @trivia annotations: skip trivia tokens transparently for matching,
     // but attach them as leaves to current CST node.
+    // When no trivia, we split peek/peek_kind into non-mutating accessors using current_kind
+    // so that choice/repeat/optional lookahead conditions do not require &mut self.
     if trivia_kinds.is_empty() {
+        writeln!(
+            s,
+            "    fn current_kind(&self) -> TokenKind {{ self.tokens[self.position].kind }}"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "    fn peek(&self) -> &Token<'a> {{ &self.tokens[self.position] }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek_kind(&self) -> TokenKind {{ self.current_kind() }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek_kind_at(&self, offset: usize) -> TokenKind {{"
+        )
+        .unwrap();
+        let _ = writeln!(s, "        let index = self.position + offset;");
+        let _ = writeln!(
+            s,
+            "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
+        );
+        let _ = writeln!(s, "    }}");
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn is_eof(&self) -> bool {{ self.current_kind() == TokenKind::Eof }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
         writeln!(
             s,
             "    fn is_trivia(&self, _kind: TokenKind) -> bool {{ false }}"
@@ -272,11 +279,40 @@ pub fn generate_parser_section(
         writeln!(s, "            }}").unwrap();
         writeln!(s, "        }}").unwrap();
         writeln!(s, "    }}").unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+	            s,
+	            "    fn peek(&mut self) -> &Token<'a> {{ self.skip_trivia(); &self.tokens[self.position] }}"
+	        )
+	        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek_kind(&mut self) -> TokenKind {{ self.peek().kind }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek_kind_at(&mut self, offset: usize) -> TokenKind {{"
+        )
+        .unwrap();
+        let _ = writeln!(s, "        let index = self.position + offset;");
+        let _ = writeln!(
+            s,
+            "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
+        );
+        let _ = writeln!(s, "    }}");
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn is_eof(&mut self) -> bool {{ self.peek_kind() == TokenKind::Eof }}"
+        )
+        .unwrap();
     }
     writeln!(s).unwrap();
 
     writeln!(s, "    fn bump(&mut self) -> Token<'a> {{ let token = self.tokens[self.position]; self.position += 1; token }}").unwrap();
-    writeln!(s).unwrap();
     writeln!(s, "    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{ let id = self.nodes.len() as u32; self.nodes.push(node); id }}").unwrap();
     writeln!(s).unwrap();
     writeln!(s, "    fn start_node(&mut self, kind: &'static str) {{ self.open.push((kind, self.pending.len() as u32)); self.field_frames.push(Vec::new()); }}").unwrap();
@@ -343,35 +379,64 @@ pub fn generate_parser_section(
     writeln!(s, "        Ok(())").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
-    writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
-    )
-    .unwrap();
-    writeln!(s, "        let current = *self.peek();").unwrap();
-    writeln!(s, "        if current.kind == expected {{").unwrap();
-    writeln!(s, "            let consumed = self.bump();").unwrap();
-    writeln!(s, "            if !self.open.is_empty() {{").unwrap();
-    writeln!(
-        s,
-        "                let id = self.push_node(CstNode::leaf(consumed));"
-    )
-    .unwrap();
-    writeln!(s, "                self.pending.push(id);").unwrap();
-    writeln!(s, "            }}").unwrap();
-    writeln!(s, "            Ok(consumed)").unwrap();
-    writeln!(s, "        }} else {{").unwrap();
-    writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
-    writeln!(
-        s,
-        "            Err(ParseError::new(msg, current.span.start, current.span.end))"
-    )
-    .unwrap();
-    writeln!(s, "        }}").unwrap();
-    writeln!(s, "    }}").unwrap();
-    writeln!(s).unwrap();
+    	writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
+    	    writeln!(s).unwrap();
+    	    if trivia_kinds.is_empty() {
+    	        writeln!(
+    	            s,
+    	            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        let current = self.tokens[self.position];").unwrap();
+    	        writeln!(s, "        if current.kind == expected {{").unwrap();
+    	        writeln!(s, "            self.position += 1;").unwrap();
+    	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+    	        writeln!(
+    	            s,
+    	            "                let id = self.push_node(CstNode::leaf(current));"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "                self.pending.push(id);").unwrap();
+    	        writeln!(s, "            }}").unwrap();
+    	        writeln!(s, "            Ok(current)").unwrap();
+    	        writeln!(s, "        }} else {{").unwrap();
+    	        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+    	        writeln!(
+    	            s,
+    	            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        }}").unwrap();
+    	        writeln!(s, "    }}").unwrap();
+    	    } else {
+    	        writeln!(
+    	            s,
+    	            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        let current = *self.peek();").unwrap();
+    	        writeln!(s, "        if current.kind == expected {{").unwrap();
+    	        writeln!(s, "            let consumed = self.bump();").unwrap();
+    	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+    	        writeln!(
+    	            s,
+    	            "                let id = self.push_node(CstNode::leaf(consumed));"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "                self.pending.push(id);").unwrap();
+    	        writeln!(s, "            }}").unwrap();
+    	        writeln!(s, "            Ok(consumed)").unwrap();
+    	        writeln!(s, "        }} else {{").unwrap();
+    	        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+    	        writeln!(
+    	            s,
+    	            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        }}").unwrap();
+    	        writeln!(s, "    }}").unwrap();
+    	    }
+    	    writeln!(s).unwrap();
     writeln!(
         s,
         "    fn parse_error(&mut self, message: &str) -> ParseError {{"
@@ -607,9 +672,44 @@ fn emit_choice_op(
         .or(op.message.as_deref())
         .unwrap_or("no viable alternative");
 
+    let decision_k = op
+        .arms
+        .iter()
+        .flat_map(|arm| arm.when.iter().map(|t| t.len()))
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+
+    let cache = if decision_k == 0 {
+        quote! {}
+    } else if decision_k == 1 {
+        quote! { let __k = self.peek_kind(); }
+    } else {
+        let lets: Vec<_> = (0..decision_k)
+            .map(|o| {
+                let var = syn::Ident::new(&format!("__k{}", o), proc_macro2::Span::call_site());
+                let lit = syn::LitInt::new(&o.to_string(), proc_macro2::Span::call_site());
+                quote! { let #var = self.peek_kind_at(#lit); }
+            })
+            .collect();
+        quote! { #(#lets)* }
+    };
+
     let mut arms: Vec<TokenStream> = Vec::new();
     for arm in &op.arms {
-        let condition = lookahead_condition_tokens(&arm.when, terminal_map, lookahead_k);
+        let condition = if decision_k > 0 {
+            lookahead_condition_with_getter(&arm.when, terminal_map, lookahead_k, |offset| {
+                if decision_k == 1 {
+                    quote! { __k }
+                } else {
+                    let var =
+                        syn::Ident::new(&format!("__k{}", offset), proc_macro2::Span::call_site());
+                    quote! { #var }
+                }
+            })
+        } else {
+            lookahead_condition_tokens(&arm.when, terminal_map, lookahead_k)
+        };
         let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
         arms.push(quote! {
             if #condition {
@@ -618,7 +718,7 @@ fn emit_choice_op(
         });
     }
 
-    let mut result = TokenStream::new();
+    let mut result = cache;
     for (i, arm) in arms.into_iter().enumerate() {
         if i == 0 {
             result.extend(arm);
@@ -646,7 +746,41 @@ fn emit_optional_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let condition = lookahead_condition_tokens(&when, terminal_map, lookahead_k);
+    let decision_k = when
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+
+    let cache = if decision_k == 0 {
+        quote! {}
+    } else if decision_k == 1 {
+        quote! { let __k = self.peek_kind(); }
+    } else {
+        let lets: Vec<_> = (0..decision_k)
+            .map(|o| {
+                let var = syn::Ident::new(&format!("__k{}", o), proc_macro2::Span::call_site());
+                let lit = syn::LitInt::new(&o.to_string(), proc_macro2::Span::call_site());
+                quote! { let #var = self.peek_kind_at(#lit); }
+            })
+            .collect();
+        quote! { #(#lets)* }
+    };
+
+    let condition = if decision_k > 0 {
+        lookahead_condition_with_getter(&when, terminal_map, lookahead_k, |offset| {
+            if decision_k == 1 {
+                quote! { __k }
+            } else {
+                let var =
+                    syn::Ident::new(&format!("__k{}", offset), proc_macro2::Span::call_site());
+                quote! { #var }
+            }
+        })
+    } else {
+        lookahead_condition_tokens(&when, terminal_map, lookahead_k)
+    };
 
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
@@ -655,6 +789,7 @@ fn emit_optional_op(
     };
 
     quote! {
+        #cache
         if #condition {
             #body
         }
@@ -672,7 +807,25 @@ fn emit_repeat_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let condition = lookahead_condition_tokens(&when, terminal_map, lookahead_k);
+    let decision_k = when
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+    let condition = if decision_k > 0 {
+        lookahead_condition_with_getter(&when, terminal_map, lookahead_k, |offset| {
+            if decision_k == 1 {
+                quote! { __k }
+            } else {
+                let var =
+                    syn::Ident::new(&format!("__k{}", offset), proc_macro2::Span::call_site());
+                quote! { #var }
+            }
+        })
+    } else {
+        lookahead_condition_tokens(&when, terminal_map, lookahead_k)
+    };
     let max_clause = op
         .max
         .map(|max| {
@@ -699,10 +852,29 @@ fn emit_repeat_op(
         quote! {}
     };
 
+    let while_cond = if decision_k > 0 {
+        // cache inside while condition block so it re-evaluates each iteration
+        let cache_inner = if decision_k == 1 {
+            quote! { let __k = self.peek_kind(); }
+        } else {
+            let lets: Vec<_> = (0..decision_k)
+                .map(|o| {
+                    let var = syn::Ident::new(&format!("__k{}", o), proc_macro2::Span::call_site());
+                    let lit = syn::LitInt::new(&o.to_string(), proc_macro2::Span::call_site());
+                    quote! { let #var = self.peek_kind_at(#lit); }
+                })
+                .collect();
+            quote! { #(#lets)* }
+        };
+        quote! { { #cache_inner #condition } }
+    } else {
+        quote! { #condition }
+    };
+
     quote! {
         {
             let mut repeat_count = 0usize;
-            while #condition #max_clause {
+            while #while_cond #max_clause {
                 #body
                 repeat_count += 1;
             }
@@ -716,6 +888,25 @@ fn lookahead_condition_tokens(
     terminal_map: &BTreeMap<String, String>,
     k: usize,
 ) -> TokenStream {
+    lookahead_condition_with_getter(lookahead, terminal_map, k, |offset| {
+        if offset == 0 {
+            quote! { self.peek_kind() }
+        } else {
+            let offset_lit = syn::LitInt::new(&offset.to_string(), proc_macro2::Span::call_site());
+            quote! { self.peek_kind_at(#offset_lit) }
+        }
+    })
+}
+
+fn lookahead_condition_with_getter<F>(
+    lookahead: &[Vec<String>],
+    terminal_map: &BTreeMap<String, String>,
+    k: usize,
+    get_kind: F,
+) -> TokenStream
+where
+    F: Fn(usize) -> TokenStream,
+{
     if lookahead.is_empty() {
         return quote! { false };
     }
@@ -749,7 +940,8 @@ fn lookahead_condition_tokens(
             })
             .collect();
 
-        return quote! { matches!(self.peek_kind(), #(#parts)|*) };
+        let pk = get_kind(0);
+        return quote! { matches!(#pk, #(#parts)|*) };
     }
 
     // For k > 1, group tuples by their prefix and emit a disjunction of
@@ -771,9 +963,8 @@ fn lookahead_condition_tokens(
                 .iter()
                 .enumerate()
                 .map(|(offset, kind_ident)| {
-                    let offset_lit =
-                        syn::LitInt::new(&offset.to_string(), proc_macro2::Span::call_site());
-                    quote! { matches!(self.peek_kind_at(#offset_lit), TokenKind::#kind_ident) }
+                    let pk = get_kind(offset);
+                    quote! { matches!(#pk, TokenKind::#kind_ident) }
                 })
                 .collect();
             clauses.push(quote! { (#(#conjuncts)&&*) });

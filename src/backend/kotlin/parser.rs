@@ -39,7 +39,62 @@ pub fn generate_parser_section(
         )
     };
 
+    let accessor_code = if trivia_kinds.is_empty() {
+        "    private fun currentKind(): TokenKind = tokens[position.toInt()].kind\n\n\
+         \x20   private fun peek(): Token { return tokens[position.toInt()] }\n\n\
+         \x20   private fun peekKind(): TokenKind = currentKind()\n\n\
+         \x20   private fun peekKindAt(offset: Int): TokenKind {\n\
+         \x20       val index = position.toInt() + offset\n\
+         \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
+         \x20   }\n\n\
+         \x20   private fun isEof(): Boolean = currentKind() == TokenKind.Eof\n"
+    } else {
+        "    private fun peek(): Token { skipTrivia(); return tokens[position.toInt()] }\n\n\
+         \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
+         \x20   private fun peekKindAt(offset: Int): TokenKind {\n\
+         \x20       val index = position.toInt() + offset\n\
+         \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
+         \x20   }\n\n\
+         \x20   private fun isEof(): Boolean = peekKind() == TokenKind.Eof\n"
+    };
+
     let keep_lit = if keep_trivia { "true" } else { "false" };
+
+    let expect_code = if trivia_kinds.is_empty() {
+        "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
+	         \x20       val current = tokens[position.toInt()]\n\
+	         \x20       return if (current.kind == expected) {\n\
+	         \x20           position++\n\
+	         \x20           if (open.isNotEmpty()) {\n\
+	         \x20               val id = pushNode(CstNode(current.kind.asStr(), current))\n\
+	         \x20               pending.add(id)\n\
+	         \x20           }\n\
+	         \x20           ParseResult.Ok(current)\n\
+	         \x20       } else {\n\
+	         \x20           ParseResult.Err(ParseError(\n\
+	         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
+	         \x20               Span(current.start, current.end),\n\
+	         \x20           ))\n\
+	         \x20       }\n\
+	         \x20   }\n"
+    } else {
+        "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
+	         \x20       val current = peek()\n\
+	         \x20       return if (current.kind == expected) {\n\
+	         \x20           val consumed = bump()\n\
+	         \x20           if (open.isNotEmpty()) {\n\
+	         \x20               val id = pushNode(CstNode(consumed.kind.asStr(), consumed))\n\
+	         \x20               pending.add(id)\n\
+	         \x20           }\n\
+	         \x20           ParseResult.Ok(consumed)\n\
+	         \x20       } else {\n\
+	         \x20           ParseResult.Err(ParseError(\n\
+	         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
+	         \x20               Span(current.start, current.end),\n\
+	         \x20           ))\n\
+	         \x20       }\n\
+	         \x20   }\n"
+    };
 
     // Generate wrapper methods (public parseFoo) and impl methods (private parseFooImpl)
     let mut wrapper_methods = String::new();
@@ -75,7 +130,7 @@ pub fn generate_parser_section(
     let entry_fn = generate_entry_fn(ir, entry_override, lib_mode, &rule_method_map);
 
     format!(
-        "class Parser(private val input: String, private val tokens: List<Token>) {{\n\
+        "class Parser(val input: String, private val tokens: List<Token>) {{\n\
          \x20   private var position: UInt = 0u\n\
          \x20   private val nodes = mutableListOf<CstNode>()\n\
          \x20   private val childIndices = mutableListOf<UInt>()\n\
@@ -107,13 +162,7 @@ pub fn generate_parser_section(
          \x20       ops.clear()\n\
          \x20   }}\n\n\
          {trivia_code}\n\n\
-         \x20   private fun peek(): Token {{ skipTrivia(); return tokens[position.toInt()] }}\n\n\
-         \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
-         \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
-         \x20       val index = position.toInt() + offset\n\
-         \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
-         \x20   }}\n\n\
-         \x20   private fun isEof(): Boolean = peekKind() == TokenKind.Eof\n\n\
+         {accessor_code}\n\n\
          \x20   private fun bump(): Token {{\n\
          \x20       val token = tokens[position.toInt()]\n\
          \x20       position++\n\
@@ -167,26 +216,11 @@ pub fn generate_parser_section(
          \x20       frame.add(Pair(fieldName, children))\n\
          \x20       return ParseResult.Ok(Unit)\n\
          \x20   }}\n\n\
-         \x20   private fun emitOp(group: String) {{\n\
-         \x20       val token = peek()\n\
-         \x20       ops.add(Pair(group, token))\n\
-         \x20   }}\n\n\
-         \x20   private fun expect(expected: TokenKind): ParseResult<Token> {{\n\
-         \x20       val current = peek()\n\
-         \x20       return if (current.kind == expected) {{\n\
-         \x20           val consumed = bump()\n\
-         \x20           if (open.isNotEmpty()) {{\n\
-         \x20               val id = pushNode(CstNode(consumed.kind.asStr(), consumed))\n\
-         \x20               pending.add(id)\n\
-         \x20           }}\n\
-         \x20           ParseResult.Ok(consumed)\n\
-         \x20       }} else {{\n\
-         \x20           ParseResult.Err(ParseError(\n\
-         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
-         \x20               Span(current.start, current.end),\n\
-         \x20           ))\n\
-         \x20       }}\n\
-         \x20   }}\n\n\
+	         \x20   private fun emitOp(group: String) {{\n\
+	         \x20       val token = peek()\n\
+	         \x20       ops.add(Pair(group, token))\n\
+	         \x20   }}\n\n\
+	         {expect_code}\n\n\
          \x20   private fun parseError(message: String): ParseError {{\n\
          \x20       val token = peek()\n\
          \x20       return ParseError(message, Span(token.start, token.end))\n\
@@ -387,10 +421,37 @@ fn emit_choice_op(
         .or(op.message.as_deref())
         .unwrap_or("no viable alternative");
 
+    let decision_k = op
+        .arms
+        .iter()
+        .flat_map(|arm| arm.when.iter().map(|t| t.len()))
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+
+    let cache_decl = if decision_k == 0 {
+        String::new()
+    } else if decision_k == 1 {
+        "        val __k = peekKind()\n".to_string()
+    } else {
+        let mut ds = String::new();
+        for o in 0..decision_k {
+            ds.push_str(&format!("        val __k{} = peekKindAt({})\n", o, o));
+        }
+        ds
+    };
+
     let mut out = String::new();
+    if !cache_decl.is_empty() {
+        out.push_str(&cache_decl);
+    }
 
     for (i, arm) in op.arms.iter().enumerate() {
-        let condition = lookahead_condition(&arm.when, terminal_map, lookahead_k);
+        let condition = if decision_k > 0 {
+            lookahead_condition_with(&arm.when, terminal_map, lookahead_k, true)
+        } else {
+            lookahead_condition(&arm.when, terminal_map, lookahead_k)
+        };
         let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
 
         if i == 0 {
@@ -419,17 +480,43 @@ fn emit_optional_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let condition = lookahead_condition(&when, terminal_map, lookahead_k);
+    let decision_k = when
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+    let cache_decl = if decision_k == 0 {
+        String::new()
+    } else if decision_k == 1 {
+        "        val __k = peekKind()\n".to_string()
+    } else {
+        let mut ds = String::new();
+        for o in 0..decision_k {
+            ds.push_str(&format!("        val __k{} = peekKindAt({})\n", o, o));
+        }
+        ds
+    };
+    let condition = if decision_k > 0 {
+        lookahead_condition_with(&when, terminal_map, lookahead_k, true)
+    } else {
+        lookahead_condition(&when, terminal_map, lookahead_k)
+    };
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
     } else {
         String::new()
     };
 
-    if body.is_empty() {
+    let if_code = if body.is_empty() {
         format!("        if ({condition}) {{ }}\n")
     } else {
         format!("        if ({condition}) {{\n{body}        }}\n")
+    };
+    if cache_decl.is_empty() {
+        if_code
+    } else {
+        format!("{}{}", cache_decl, if_code)
     }
 }
 
@@ -445,7 +532,17 @@ fn emit_repeat_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let condition = lookahead_condition(&when, terminal_map, lookahead_k);
+    let decision_k = when
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+    let condition = if decision_k > 0 {
+        lookahead_condition_with(&when, terminal_map, lookahead_k, true)
+    } else {
+        lookahead_condition(&when, terminal_map, lookahead_k)
+    };
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
     } else {
@@ -461,20 +558,35 @@ fn emit_repeat_op(
         let min = op.min;
         format!(
             "        if (repeatCount < {min}u) {{\n\
-             \x20           return ParseResult.Err(parseError(\"expected at least {min} repetitions\"))\n\
-             \x20       }}\n"
+	             \x20           return ParseResult.Err(parseError(\"expected at least {min} repetitions\"))\n\
+	             \x20       }}\n"
         )
     } else {
         String::new()
     };
 
+    let while_cond = if decision_k > 0 {
+        let cache_inner = if decision_k == 1 {
+            "            val __k = peekKind()\n".to_string()
+        } else {
+            let mut ds = String::new();
+            for o in 0..decision_k {
+                ds.push_str(&format!("            val __k{} = peekKindAt({})\n", o, o));
+            }
+            ds
+        };
+        format!("run {{\n{cache_inner}{}        }}", condition)
+    } else {
+        condition.clone()
+    };
+
     format!(
         "        var repeatCount = 0u\n\
-         \x20       while ({condition}{max_clause}) {{\n\
-         {body}\
-         \x20           repeatCount++\n\
-         \x20       }}\n\
-         {min_check}"
+	         \x20       while ({while_cond}{max_clause}) {{\n\
+	         {body}\
+	         \x20           repeatCount++\n\
+	         \x20       }}\n\
+	         {min_check}"
     )
 }
 
@@ -483,6 +595,15 @@ fn lookahead_condition(
     lookahead: &[Vec<String>],
     terminal_map: &BTreeMap<String, String>,
     k: usize,
+) -> String {
+    lookahead_condition_with(lookahead, terminal_map, k, false)
+}
+
+fn lookahead_condition_with(
+    lookahead: &[Vec<String>],
+    terminal_map: &BTreeMap<String, String>,
+    k: usize,
+    use_cache: bool,
 ) -> String {
     if lookahead.is_empty() {
         return "false".to_string();
@@ -513,7 +634,8 @@ fn lookahead_condition(
             .into_iter()
             .map(|v| format!("TokenKind.{v}"))
             .collect();
-        return format!("peekKind() in setOf({})", parts.join(", "));
+        let name = if use_cache { "__k" } else { "peekKind()" };
+        return format!("{} in setOf({})", name, parts.join(", "));
     }
 
     // For k > 1, emit a disjunction of conjunctions
@@ -529,7 +651,14 @@ fn lookahead_condition(
             let conjuncts: Vec<String> = parts
                 .iter()
                 .enumerate()
-                .map(|(offset, kind)| format!("peekKindAt({offset}) == TokenKind.{kind}"))
+                .map(|(offset, kind)| {
+                    let name = if use_cache {
+                        format!("__k{offset}")
+                    } else {
+                        format!("peekKindAt({offset})")
+                    };
+                    format!("{} == TokenKind.{}", name, kind)
+                })
                 .collect();
             clauses.push(format!("({})", conjuncts.join(" && ")));
         }
