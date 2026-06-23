@@ -1,5 +1,5 @@
 use crate::backend::kotlin::token::{to_pascal_case, to_snake_case};
-use crate::canonical::ir::{IrDocument, ParserOp};
+use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Region markers for the Kotlin parser section.
@@ -409,6 +409,27 @@ fn emit_single_op(
 }
 
 /// Emit an if/else-if/else chain for a choice op.
+fn is_single_token_expect_arm(
+    arm: &ParserOpArm,
+    terminal_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    if arm.when.len() != 1 || arm.when[0].len() != 1 {
+        return None;
+    }
+    if arm.do_ops.len() != 1 {
+        return None;
+    }
+    let op = &arm.do_ops[0];
+    if op.op != "expect" && op.op != "match_token" {
+        return None;
+    }
+    let terminal_id = op.terminal.as_deref()?;
+    if terminal_id != arm.when[0][0] {
+        return None;
+    }
+    terminal_map.get(terminal_id).cloned()
+}
+
 fn emit_choice_op(
     op: &ParserOp,
     fallback_error: Option<&ParserOp>,
@@ -441,12 +462,51 @@ fn emit_choice_op(
         ds
     };
 
+    let all_single_token_expect = decision_k == 1
+        && op
+            .arms
+            .iter()
+            .all(|arm| is_single_token_expect_arm(arm, terminal_map).is_some());
+
     let can_use_when = decision_k == 1
         && !op.arms.is_empty()
         && op
             .arms
             .iter()
             .all(|arm| arm.when.iter().all(|t| t.len() == 1));
+
+    if all_single_token_expect {
+        let mut arms = String::new();
+        for arm in &op.arms {
+            let kind = is_single_token_expect_arm(arm, terminal_map)
+                .expect("validated by all_single_token_expect");
+            arms.push_str(&format!(
+                "            TokenKind.{kind} -> {{\n\
+                 \x20               val __t = tokens[position.toInt()]\n\
+                 \x20               position++\n\
+                 \x20               if (open.isNotEmpty()) {{\n\
+                 \x20                   val id = pushNode(CstNode(__t.kind.asStr(), __t))\n\
+                 \x20                   pending.add(id)\n\
+                 \x20               }}\n\
+                 \x20           }}\n"
+            ));
+        }
+        let fallback = if fallback_error.is_none() {
+            "            else -> error(\"unreachable\")\n".to_string()
+        } else {
+            format!(
+                "            else -> return ParseResult.Err(parseError(\"{}\"))\n",
+                message.replace('"', "\\\"")
+            )
+        };
+        return format!(
+            "        val __k = peekKind()\n\
+             \x20       when (__k) {{\n\
+             {arms}\
+             {fallback}\
+             \x20       }}\n"
+        );
+    }
 
     if can_use_when {
         let mut arms = String::new();

@@ -1,4 +1,4 @@
-use crate::canonical::ir::{IrDocument, ParserOp};
+use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
@@ -660,6 +660,27 @@ fn emit_single_op(
     }
 }
 
+fn is_single_token_expect_arm(
+    arm: &ParserOpArm,
+    terminal_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    if arm.when.len() != 1 || arm.when[0].len() != 1 {
+        return None;
+    }
+    if arm.do_ops.len() != 1 {
+        return None;
+    }
+    let op = &arm.do_ops[0];
+    if op.op != "expect" && op.op != "match_token" {
+        return None;
+    }
+    let terminal_id = op.terminal.as_deref()?;
+    if terminal_id != arm.when[0][0] {
+        return None;
+    }
+    terminal_map.get(terminal_id).cloned()
+}
+
 fn emit_choice_op(
     op: &ParserOp,
     fallback_error: Option<&ParserOp>,
@@ -695,12 +716,49 @@ fn emit_choice_op(
         quote! { #(#lets)* }
     };
 
+    let all_single_token_expect = decision_k == 1
+        && op
+            .arms
+            .iter()
+            .all(|arm| is_single_token_expect_arm(arm, terminal_map).is_some());
+
     let can_use_match = decision_k == 1
         && !op.arms.is_empty()
         && op
             .arms
             .iter()
             .all(|arm| arm.when.iter().all(|t| t.len() == 1));
+
+    if all_single_token_expect {
+        let mut match_arms: Vec<TokenStream> = Vec::new();
+        for arm in &op.arms {
+            let kind = is_single_token_expect_arm(arm, terminal_map)
+                .expect("validated by all_single_token_expect");
+            let kind_ident = syn::Ident::new(&kind, proc_macro2::Span::call_site());
+            match_arms.push(quote! {
+                TokenKind::#kind_ident => {
+                    let __t = self.tokens[self.position];
+                    self.position += 1;
+                    if !self.open.is_empty() {
+                        let id = self.push_node(CstNode::leaf(__t));
+                        self.pending.push(id);
+                    }
+                }
+            });
+        }
+        let fallback = if fallback_error.is_none() {
+            quote! { _ => unreachable!() }
+        } else {
+            quote! { _ => return Err(self.parse_error(#message)) }
+        };
+        return quote! {
+            let __k = self.peek_kind();
+            match __k {
+                #(#match_arms)*
+                #fallback
+            }
+        };
+    }
 
     if can_use_match {
         let mut match_arms: Vec<TokenStream> = Vec::new();
