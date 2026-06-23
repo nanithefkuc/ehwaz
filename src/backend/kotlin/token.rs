@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const TOKENS_REGION_START: &str = "// <ehwaz:region tokens:start>";
 pub const TOKENS_REGION_END: &str = "// <ehwaz:region tokens:end>";
 
+/// Region markers for the Kotlin `NodeKind` enum.
+pub const NODE_KIND_REGION_START: &str = "// <ehwaz:region node_kind:start>";
+pub const NODE_KIND_REGION_END: &str = "// <ehwaz:region node_kind:end>";
+
 /// Generate the Kotlin token section: `TokenKind` enum, `Span`, and `Token`.
 pub fn generate_tokens_section(ir: &IrDocument, terminal_map: &BTreeMap<String, String>) -> String {
     let mut token_kinds = String::new();
@@ -43,6 +47,78 @@ pub fn build_terminal_map(ir: &IrDocument) -> BTreeMap<String, String> {
     }
 
     map
+}
+
+/// Build a mapping for `NodeKind` variants from syntax rules and leaf terminals.
+///
+/// Syntax rules produce PascalCase variants named after the rule name. Leaf
+/// terminals produce `Leaf`-prefixed variants derived from the `TokenKind` name.
+/// Duplicate names are disambiguated with a numeric suffix via [`make_unique_variant`].
+pub fn build_node_kind_map(
+    ir: &IrDocument,
+    terminal_map: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut used = BTreeSet::new();
+
+    for rule in &ir.syntax.rules {
+        let base = to_pascal_case(&rule.name);
+        let unique = make_unique_variant(&base, &mut used);
+        map.insert(rule.name.clone(), unique);
+    }
+
+    for (term_id, token_variant) in terminal_map {
+        let base = format!("Leaf{token_variant}");
+        let unique = make_unique_variant(&base, &mut used);
+        map.insert(format!("leaf:{term_id}"), unique);
+    }
+
+    map
+}
+
+/// Generate the Kotlin `NodeKind` enum: one variant per rule plus `Leaf*` variants
+/// per terminal, with a `label` property mirroring the canonical rule/terminal name
+/// and a `leafFromTokenKind` companion mapping `TokenKind` to leaf `NodeKind`.
+pub fn generate_node_kind_section(
+    node_kind_map: &BTreeMap<String, String>,
+    terminal_map: &BTreeMap<String, String>,
+) -> String {
+    let mut variants = String::new();
+    let entries: Vec<_> = node_kind_map.iter().collect();
+    for (i, (canonical, variant)) in entries.iter().enumerate() {
+        // Kotlin requires the last enum entry to end with `;` when followed by
+        // members (companion object / functions).
+        let terminator = if i + 1 == entries.len() { ';' } else { ',' };
+        variants.push_str(&format!("    {variant}(\"{}\"){}\n", canonical, terminator));
+    }
+
+    let mut leaf_arms = String::new();
+    for (canonical, variant) in node_kind_map {
+        if let Some(term_id) = canonical.strip_prefix("leaf:") {
+            if let Some(token_variant) = terminal_map.get(term_id) {
+                leaf_arms.push_str(&format!(
+                    "            TokenKind.{token_variant} -> NodeKind.{variant}\n"
+                ));
+            }
+        }
+    }
+
+    format!(
+        "/// Discriminator for CST / parse-tree node kinds.\n\
+         ///\n\
+         /// Each variant identifies either a parser rule or a leaf (token) node.\n\
+         enum class NodeKind(val label: String) {{\n\
+         {variants}\
+             companion object {{\n\
+                 fun leafFromTokenKind(kind: TokenKind): NodeKind = when (kind) {{\n\
+         {leaf_arms}\
+                     TokenKind.Eof -> error(\"no NodeKind leaf for Eof\")\n\
+                 }}\n\
+                 fun asStr(kind: NodeKind): String = kind.label\n\
+             }}\n\
+             fun asStr(): String = label\n\
+         }}"
+    )
 }
 
 /// Derive a PascalCase variant name from a terminal's human-readable name or ID.

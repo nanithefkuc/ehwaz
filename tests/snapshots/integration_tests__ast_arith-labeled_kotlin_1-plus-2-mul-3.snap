@@ -2,4 +2,4 @@
 source: tests/integration_tests.rs
 expression: output
 ---
-null
+exprNodeWrapper(node=exprNode(left=termNode(left=factorNode(value=1), op=[], right=[]), op=[], right=[termNode(left=factorNode(value=2), op=[], right=[factorNode(value=3)])]))

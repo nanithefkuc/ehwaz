@@ -2,4 +2,4 @@
 source: tests/integration_tests.rs
 expression: output
 ---
-null
+declNodeWrapper(node=declNode(init=null, name=x))

@@ -31,25 +31,45 @@ pub fn generate_cst_section() -> String {
     writeln!(s).unwrap();
     writeln!(s, "#[derive(Debug, Clone, Copy)]").unwrap();
     writeln!(s, "pub struct CstNode<'a> {{").unwrap();
-    writeln!(s, "    pub kind: &'static str,").unwrap();
-    writeln!(s, "    pub token: Option<Token<'a>>,").unwrap();
-    writeln!(s, "    children_start: u32,").unwrap();
-    writeln!(s, "    children_len: u32,").unwrap();
+    writeln!(s, "    pub kind: NodeKind,").unwrap();
+    writeln!(s, "    pub data: CstNodeData<'a>,").unwrap();
     writeln!(s, "}}").unwrap();
-    writeln!(s, "impl<'a> CstNode<'a> {{").unwrap();
-    writeln!(s, "    fn branch(kind: &'static str) -> Self {{").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "#[derive(Debug, Clone, Copy)]").unwrap();
+    writeln!(s, "pub enum CstNodeData<'a> {{").unwrap();
     writeln!(
         s,
-        "        Self {{ kind, token: None, children_start: 0, children_len: 0 }}"
+        "    Branch {{ children_start: u32, children_len: u32 }},"
+    )
+    .unwrap();
+    writeln!(s, "    Leaf {{ token: Token<'a> }},").unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s, "impl<'a> CstNode<'a> {{").unwrap();
+    writeln!(
+        s,
+        "    fn branch(kind: NodeKind, children_start: u32, children_len: u32) -> Self {{"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        Self {{ kind, data: CstNodeData::Branch {{ children_start, children_len }} }}"
     )
     .unwrap();
     writeln!(s, "    }}").unwrap();
-    writeln!(s, "    fn leaf(token: Token<'a>) -> Self {{").unwrap();
-    writeln!(s, "        Self {{ kind: token.kind.as_str(), token: Some(token), children_start: 0, children_len: 0 }}").unwrap();
+    writeln!(
+        s,
+        "    fn leaf(kind: NodeKind, token: Token<'a>) -> Self {{"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        Self {{ kind, data: CstNodeData::Leaf {{ token }} }}"
+    )
+    .unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(
         s,
-        "    pub fn child_count(&self) -> usize {{ self.children_len as usize }}"
+        "    pub fn child_count(&self) -> usize {{ match self.data {{ CstNodeData::Branch {{ children_len, .. }} => children_len as usize, _ => 0 }} }}"
     )
     .unwrap();
     writeln!(s, "}}").unwrap();
@@ -71,7 +91,7 @@ pub fn generate_cst_section() -> String {
     .unwrap();
     writeln!(
         s,
-        "    pub fn kind(&self, id: NodeId) -> &'static str {{ self.nodes[id.0 as usize].kind }}"
+        "    pub fn kind(&self, id: NodeId) -> NodeKind {{ self.nodes[id.0 as usize].kind }}"
     )
     .unwrap();
     writeln!(
@@ -80,13 +100,26 @@ pub fn generate_cst_section() -> String {
     )
     .unwrap();
     writeln!(s, "        let node = &self.nodes[id.0 as usize];").unwrap();
-    writeln!(s, "        let start = node.children_start as usize;").unwrap();
-    writeln!(s, "        let end = start + node.children_len as usize;").unwrap();
+    writeln!(s, "        match node.data {{").unwrap();
     writeln!(
         s,
-        "        self.child_indices[start..end].iter().copied().map(NodeId)"
+        "            CstNodeData::Branch {{ children_start, children_len }} => {{"
     )
     .unwrap();
+    writeln!(s, "                let start = children_start as usize;").unwrap();
+    writeln!(
+        s,
+        "                let end = start + children_len as usize;"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "                self.child_indices[start..end].iter().copied().map(NodeId)"
+    )
+    .unwrap();
+    writeln!(s, "            }}").unwrap();
+    writeln!(s, "            _ => [].iter().copied().map(NodeId),").unwrap();
+    writeln!(s, "        }}").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s, "    pub fn node_fields(&self, id: NodeId) -> Option<&std::collections::BTreeMap<String, Vec<u32>>> {{").unwrap();
     writeln!(s, "        self.fields.get(&id.0)").unwrap();

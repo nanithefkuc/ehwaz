@@ -37,11 +37,15 @@ fn serialize_cst_rust() -> &'static str {
 fn serialize_cst(cst: &generated::Cst) -> String {
     fn serialize_node(cst: &generated::Cst, id: generated::NodeId) -> String {
         let node = cst.node(id);
-        if let Some(token) = node.token {
-            return format!("{{\"kind\":\"{}\",\"text\":\"{}\"}}", token.kind.as_str(), token.text.replace("\\", "\\\\").replace("\"", "\\\""));
+        match node.data {
+            generated::CstNodeData::Leaf { token } => {
+                return format!("{{\"kind\":\"{}\",\"text\":\"{}\"}}", token.kind.as_str(), token.text.replace("\\", "\\\\").replace("\"", "\\\""));
+            }
+            generated::CstNodeData::Branch { .. } => {
+                let children: Vec<String> = cst.children(id).map(|child| serialize_node(cst, child)).collect();
+                format!("{{\"kind\":\"{}\",\"children\":[{}]}}", node.kind.as_str(), children.join(","))
+            }
         }
-        let children: Vec<String> = cst.children(id).map(|child| serialize_node(cst, child)).collect();
-        format!("{{\"kind\":\"{}\",\"children\":[{}]}}", node.kind, children.join(","))
     }
     serialize_node(cst, cst.root())
 }
@@ -130,12 +134,16 @@ fn run_kotlin_harness(parser_path: &Path, payload: &str, with_ast: bool) -> Stri
 fun serializeCst(cst: Cst, input: String): String {
     fun serializeNode(cst: Cst, id: NodeId): String {
         val node = cst.node(id)
-        if (node.token != null) {
-            val text = node.token.text(input).replace("\\", "\\\\").replace("\"", "\\\"")
-            return "{\"kind\":\"${node.kind}\",\"text\":\"$text\"}"
+        when (val d = node.data) {
+            is CstNodeData.Leaf -> {
+                val text = d.token.text(input).replace("\\", "\\\\").replace("\"", "\\\"")
+                return "{\"kind\":\"${d.token.kind.asStr()}\",\"text\":\"$text\"}"
+            }
+            is CstNodeData.Branch -> {
+                val children = cst.children(id).map { serializeNode(cst, it) }.joinToString(",")
+                return "{\"kind\":\"${node.kind.asStr()}\",\"children\":[$children]}"
+            }
         }
-        val children = cst.children(id).map { serializeNode(cst, it) }.joinToString(",")
-        return "{\"kind\":\"${node.kind}\",\"children\":[$children]}"
     }
     return serializeNode(cst, cst.root)
 }
@@ -162,6 +170,7 @@ fun serializeAst(ast: AstNode?): String {
     let main_source = format!(
         "import com.ehwaz.generated.Parser\n\
          import com.ehwaz.generated.Cst\n\
+         import com.ehwaz.generated.CstNodeData\n\
          import com.ehwaz.generated.NodeId\n\
          import com.ehwaz.generated.ParseResult\n\
          import com.ehwaz.generated.getOrElse\n\
@@ -383,3 +392,64 @@ define_ast_fixture_tests!("optional", "rust");
 define_ast_fixture_tests!("arith-labeled", "kotlin");
 define_ast_fixture_tests!("list", "kotlin");
 define_ast_fixture_tests!("optional", "kotlin");
+
+// ---------------------------------------------------------------------------
+// CST node representation invariants
+// ---------------------------------------------------------------------------
+
+/// Compile a generated Rust parser and print `size_of::<CstNode>()`.
+///
+/// `CstNode` packs a `NodeKind` (u16) and a `CstNodeData` enum whose largest
+/// variant is the leaf (carrying a `Token`). The threshold leaves headroom
+/// above the theoretical minimum so platform-specific alignment differences
+/// don't make the test flaky while still catching regressions (e.g. re-adding
+/// a `&'static str` kind or an `Option<Token>` would blow past it).
+#[test]
+fn rust_cst_node_size_below_threshold() {
+    let temp = generate_parser("arith", "rust");
+    let parser_path = temp.path().join("generated/parser.rs");
+    assert!(parser_path.exists(), "generated parser file missing");
+
+    let harness_dir = temp.path().join("size_harness");
+    fs::create_dir_all(harness_dir.join("src")).expect("failed to create harness src");
+    fs::write(
+        harness_dir.join("Cargo.toml"),
+        r#"[package]
+name = "cst-size-harness"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .expect("failed to write harness Cargo.toml");
+
+    let main_source = format!(
+        "mod generated {{ include!(r#\"{}\"#); }}\n\n\
+         fn main() {{\n\
+             // NodeKind is a u16; CstNodeData's largest variant carries a Token.\n\
+             // Documented threshold: 48 bytes on 64-bit (kind + padding + enum).\n\
+             const MAX_CST_NODE_SIZE: usize = 48;\n\
+             let size = std::mem::size_of::<generated::CstNode<'static>>();\n\
+             println!(\"{{}}\", size);\n\
+             assert!(\n\
+                 size <= MAX_CST_NODE_SIZE,\n\
+                 \"CstNode grew to {{}} bytes (threshold {{}}): regressed CST node representation\",\n\
+                 size,\n\
+                 MAX_CST_NODE_SIZE,\n\
+             );\n\
+         }}\n",
+        parser_path.display(),
+    );
+    fs::write(harness_dir.join("src/main.rs"), main_source).expect("failed to write harness main");
+
+    let output = Command::new("cargo")
+        .args(["run", "--quiet"])
+        .current_dir(&harness_dir)
+        .output()
+        .expect("failed to run size harness");
+    assert_success(&output, "cst node size harness failed");
+    let size: usize = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("size harness printed non-integer");
+    assert!(size <= 48, "CstNode size {size} exceeds 48-byte threshold");
+}
