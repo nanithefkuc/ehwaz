@@ -1,6 +1,6 @@
 use crate::canonical::ir::{
-    Decision, Expr, IrDocument, ParserOp, ParserOpArm, ParserSection, ParserStrategy, ParserUnit,
-    RuleDef,
+    Ast, Decision, Expr, IrDocument, ParserOp, ParserOpArm, ParserSection, ParserStrategy,
+    ParserUnit, RuleDef,
 };
 use crate::util::fingerprint::fingerprint_str;
 use crate::util::uid::{self, generate_uid};
@@ -54,11 +54,11 @@ impl Lowerer {
         }
 
         if run_passes {
-            collapse_adjacent_cst_nodes(&mut units);
+            collapse_adjacent_cst_nodes(&mut units, &ir.ast);
         }
 
         if run_passes {
-            inline_trivial_rules(&mut units);
+            inline_trivial_rules(&mut units, &mut ir.ast);
         }
 
         for unit in &mut units {
@@ -350,7 +350,7 @@ fn find_expr_by_id<'a>(exprs: &'a [Expr], id: &str) -> Option<&'a Expr> {
     exprs.iter().find(|e| e.id == id)
 }
 
-fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>) {
+fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>, ast: &Ast) {
     loop {
         let incoming_calls = build_incoming_call_counts(units);
         let mut collapse: Option<(usize, usize)> = None;
@@ -403,6 +403,15 @@ fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>) {
             let inner_ops = &callee.body[1..callee.body.len() - 1];
             if contains_op(inner_ops, "choice") {
                 continue;
+            }
+
+            // AST guard: a callee with an AST node carrying fields would lose
+            // those fields when its `start_node`/`finish_node` wrapper is
+            // replaced by the caller's, so skip it.
+            if let Some(node) = ast.nodes.iter().find(|n| &n.source_rule == callee_rule_id) {
+                if !node.fields.is_empty() {
+                    continue;
+                }
             }
 
             collapse = Some((caller_idx, callee_idx));
@@ -467,12 +476,17 @@ fn contains_op(ops: &[ParserOp], target: &str) -> bool {
 
 /// L5: inline trivial wrapper rules into their sole caller.
 ///
-/// A rule is eligible when it has exactly one incoming call site and its body is
-/// `[start_node, <flat ops...>, finish_node]` where the flat ops contain no
-/// `choice`, `start_field`, or `finish_field`. When inlined, the callee's
-/// `start_node`/`finish_node` are dropped and its inner ops are spliced into the
-/// caller at the call site.
-fn inline_trivial_rules(units: &mut Vec<ParserUnit>) {
+/// A rule is eligible when:
+/// - it has exactly one incoming call site,
+/// - its body is `[start_node, <flat ops...>, finish_node]` where the flat ops
+///   contain no `choice`, `start_field`, or `finish_field`, and
+/// - it has no AST node with fields (those would be lost by inlining).
+///
+/// When inlined, the callee's `start_node`/`finish_node` are dropped and its
+/// inner ops are spliced into the caller at the call site. If the callee has an
+/// AST node without fields, its `source_rule` is rewritten to the caller's rule
+/// id so the AST shape is preserved.
+fn inline_trivial_rules(units: &mut Vec<ParserUnit>, ast: &mut Ast) {
     loop {
         let incoming_calls = build_incoming_call_counts(units);
         let mut inline: Option<(usize, usize)> = None;
@@ -501,6 +515,15 @@ fn inline_trivial_rules(units: &mut Vec<ParserUnit>) {
                 continue;
             }
 
+            // AST guard: a callee with an AST node carrying fields would lose
+            // those fields when its `start_node`/`finish_node` wrapper is
+            // dropped, so skip it.
+            if let Some(node) = ast.nodes.iter().find(|n| n.source_rule == callee_rule_id) {
+                if !node.fields.is_empty() {
+                    continue;
+                }
+            }
+
             // Find the sole caller. A caller is any unit whose body contains a
             // `call(callee_rule_id)` op (recursively). The caller must differ
             // from the callee (no self-inlining).
@@ -526,12 +549,23 @@ fn inline_trivial_rules(units: &mut Vec<ParserUnit>) {
         };
 
         let callee_rule_id = units[callee_idx].rule.clone();
+        let caller_rule_id = units[caller_idx].rule.clone();
         let callee_body = units[callee_idx].body.clone();
         let inner_ops: Vec<ParserOp> = callee_body[1..callee_body.len() - 1].to_vec();
 
         // Splice the callee's inner ops into the caller at the call site.
         let caller_body = std::mem::take(&mut units[caller_idx].body);
         units[caller_idx].body = splice_call(&caller_body, &callee_rule_id, &inner_ops);
+
+        // Preserve AST node identity: if the callee had a field-less AST node,
+        // repoint it at the caller's rule so `cst_to_ast` still produces it.
+        if let Some(node) = ast
+            .nodes
+            .iter_mut()
+            .find(|n| n.source_rule == callee_rule_id)
+        {
+            node.source_rule = caller_rule_id.clone();
+        }
 
         units.remove(callee_idx);
     }
@@ -956,6 +990,32 @@ NUMBER = /[0-9]+/
         // match_token + optional ops that came from inner's body.
         assert!(!outer.body.iter().any(|op| op.op == "call"));
         assert!(outer.body.iter().any(|op| op.op == "optional"));
+    }
+
+    #[test]
+    fn pass_l5_skips_callee_with_ast_fields() {
+        // `inner` has an AST node with a field; inlining would lose it, so the
+        // pass must skip.
+        let source = r#"
+%grammar Test
+%start outer
+
+outer = inner
+inner = value:NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        // `inner` survives because it has a labelled field.
+        assert!(ir.parser.units.iter().any(|u| u.rule == "rule:Test.inner"));
+        let outer = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.outer")
+            .expect("outer unit missing");
+        assert!(outer.body.iter().any(|op| op.op == "call"));
     }
 
     #[test]
