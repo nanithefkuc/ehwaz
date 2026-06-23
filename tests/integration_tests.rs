@@ -387,3 +387,64 @@ define_ast_fixture_tests!("optional", "rust");
 define_ast_fixture_tests!("arith-labeled", "kotlin");
 define_ast_fixture_tests!("list", "kotlin");
 define_ast_fixture_tests!("optional", "kotlin");
+
+// ---------------------------------------------------------------------------
+// CST node representation invariants
+// ---------------------------------------------------------------------------
+
+/// Compile a generated Rust parser and print `size_of::<CstNode>()`.
+///
+/// `CstNode` packs a `NodeKind` (u16) and a `CstNodeData` enum whose largest
+/// variant is the leaf (carrying a `Token`). The threshold leaves headroom
+/// above the theoretical minimum so platform-specific alignment differences
+/// don't make the test flaky while still catching regressions (e.g. re-adding
+/// a `&'static str` kind or an `Option<Token>` would blow past it).
+#[test]
+fn rust_cst_node_size_below_threshold() {
+    let temp = generate_parser("arith", "rust");
+    let parser_path = temp.path().join("generated/parser.rs");
+    assert!(parser_path.exists(), "generated parser file missing");
+
+    let harness_dir = temp.path().join("size_harness");
+    fs::create_dir_all(harness_dir.join("src")).expect("failed to create harness src");
+    fs::write(
+        harness_dir.join("Cargo.toml"),
+        r#"[package]
+name = "cst-size-harness"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .expect("failed to write harness Cargo.toml");
+
+    let main_source = format!(
+        "mod generated {{ include!(r#\"{}\"#); }}\n\n\
+         fn main() {{\n\
+             // NodeKind is a u16; CstNodeData's largest variant carries a Token.\n\
+             // Documented threshold: 48 bytes on 64-bit (kind + padding + enum).\n\
+             const MAX_CST_NODE_SIZE: usize = 48;\n\
+             let size = std::mem::size_of::<generated::CstNode<'static>>();\n\
+             println!(\"{{}}\", size);\n\
+             assert!(\n\
+                 size <= MAX_CST_NODE_SIZE,\n\
+                 \"CstNode grew to {{}} bytes (threshold {{}}): regressed CST node representation\",\n\
+                 size,\n\
+                 MAX_CST_NODE_SIZE,\n\
+             );\n\
+         }}\n",
+        parser_path.display(),
+    );
+    fs::write(harness_dir.join("src/main.rs"), main_source).expect("failed to write harness main");
+
+    let output = Command::new("cargo")
+        .args(["run", "--quiet"])
+        .current_dir(&harness_dir)
+        .output()
+        .expect("failed to run size harness");
+    assert_success(&output, "cst node size harness failed");
+    let size: usize = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("size harness printed non-integer");
+    assert!(size <= 48, "CstNode size {size} exceeds 48-byte threshold");
+}
