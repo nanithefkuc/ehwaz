@@ -78,7 +78,7 @@ impl RustBackend {
             cst_section,
         ));
 
-        let ast_section = ast::generate_ast_section(ir);
+        let ast_section = ast::generate_ast_section(ir, &node_kind_map);
         sections.push((
             "ast".to_string(),
             AST_REGION_START.to_string(),

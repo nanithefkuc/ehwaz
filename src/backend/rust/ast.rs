@@ -1,5 +1,5 @@
 use crate::canonical::ir::{AstField, AstNode, IrDocument};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::generate::format_rust_source;
@@ -10,7 +10,11 @@ pub const AST_REGION_START: &str = "// <ehwaz:region ast:start>";
 pub const AST_REGION_END: &str = "// <ehwaz:region ast:end>";
 
 /// Generate the Rust AST section: op enums, ResolvedOp, node structs, cst_to_ast converter.
-pub fn generate_ast_section(ir: &IrDocument) -> String {
+///
+/// `node_kind_map` maps rule names and `leaf:<terminal_id>` keys to their `NodeKind`
+/// variant names; it is used to emit `match kind { NodeKind::Variant => ... }` arms
+/// in the CST→AST converter instead of string comparisons.
+pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
 
     // Generate operator enums from %op groups.
@@ -172,7 +176,13 @@ pub fn generate_ast_section(ir: &IrDocument) -> String {
     }
 
     // Generate the CST→AST conversion function.
-    generate_ast_conversion_fn(ir, &mut out, &effective_nodes, &needs_lifetime);
+    generate_ast_conversion_fn(
+        ir,
+        &mut out,
+        &effective_nodes,
+        &needs_lifetime,
+        node_kind_map,
+    );
 
     format_rust_source(&out)
 }
@@ -182,6 +192,7 @@ fn generate_ast_conversion_fn(
     out: &mut String,
     effective_nodes: &[AstNode],
     needs_lifetime: &BTreeSet<String>,
+    node_kind_map: &BTreeMap<String, String>,
 ) {
     // Determine if any node needs a lifetime — if so, the whole enum and
     // conversion functions are generic over 'a.
@@ -218,7 +229,7 @@ fn generate_ast_conversion_fn(
 
         writeln!(
             out,
-            "fn convert_node<'a>(cst: &Cst<'a>, node_id: NodeId, rule_kind: &str) -> Option<AstNode<'a>> {{"
+            "fn convert_node<'a>(cst: &Cst<'a>, node_id: NodeId, kind: NodeKind) -> Option<AstNode<'a>> {{"
         )
         .unwrap();
     } else {
@@ -246,11 +257,11 @@ fn generate_ast_conversion_fn(
 
         writeln!(
             out,
-            "fn convert_node(cst: &Cst<'_>, node_id: NodeId, rule_kind: &str) -> Option<AstNode> {{"
+            "fn convert_node(cst: &Cst<'_>, node_id: NodeId, kind: NodeKind) -> Option<AstNode> {{"
         )
         .unwrap();
     }
-    writeln!(out, "    match rule_kind {{").unwrap();
+    writeln!(out, "    match kind {{").unwrap();
     for node in effective_nodes {
         let struct_name = &node.name;
         let rule_kind_name = node
@@ -263,7 +274,15 @@ fn generate_ast_conversion_fn(
                     .map(|(_, n)| n)
                     .unwrap_or(&node.source_rule)
             });
-        writeln!(out, "        \"{rule_kind_name}\" => {{").unwrap();
+        let node_kind_variant = node_kind_map
+            .get(rule_kind_name)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "AST node {struct_name} references rule `{rule_kind_name}` with no NodeKind variant"
+                )
+            });
+        writeln!(out, "        NodeKind::{node_kind_variant} => {{").unwrap();
         writeln!(out, "            let fields = cst.node_fields(node_id);").unwrap();
 
         for field in &node.fields {
@@ -389,13 +408,9 @@ fn generate_ast_conversion_fn(
             .unwrap();
 
             if element.starts_with("rule:") {
-                let rule_kind = element
-                    .rsplit_once('.')
-                    .map(|(_, n)| n)
-                    .unwrap_or_else(|| element.rsplit_once(':').map(|(_, n)| n).unwrap_or(element));
                 writeln!(
                     out,
-                    "    convert_node(cst, node_id, \"{rule_kind}\").map(|n| match n {{"
+                    "    convert_node(cst, node_id, cst.kind(node_id)).map(|n| match n {{"
                 )
                 .unwrap();
                 if let Some(target_node) = ir.ast.nodes.iter().find(|n| n.source_rule == *element) {
@@ -409,7 +424,7 @@ fn generate_ast_conversion_fn(
             } else if element.starts_with("term:") {
                 writeln!(
                     out,
-                    "    cst.node(node_id).token.map(|t| t.text.to_string())"
+                    "    match cst.node(node_id).data {{ CstNodeData::Leaf {{ token }} => Some(token.text.to_string()), _ => None }}"
                 )
                 .unwrap();
             } else {
@@ -476,6 +491,36 @@ mod tests {
             source_rule: source_rule.to_string(),
             fields,
         }
+    }
+
+    /// Build a `node_kind_map` covering every rule referenced by the given AST nodes,
+    /// including implicit nodes synthesized for unlabeled rules referenced as field
+    /// element types. Each rule name maps to its PascalCase `NodeKind` variant,
+    /// matching what `build_node_kind_map` would produce for a real IR with those rules.
+    fn node_kind_map_for(nodes: &[AstNode]) -> BTreeMap<String, String> {
+        fn rule_name_of(source_rule: &str) -> &str {
+            source_rule
+                .rsplit_once('.')
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| {
+                    source_rule
+                        .rsplit_once(':')
+                        .map(|(_, n)| n)
+                        .unwrap_or(source_rule)
+                })
+        }
+        let mut map = BTreeMap::new();
+        for node in nodes {
+            let rule_name = rule_name_of(&node.source_rule);
+            map.insert(rule_name.to_string(), to_pascal_case(rule_name));
+            for field in &node.fields {
+                if field.element.starts_with("rule:") {
+                    let rule_name = rule_name_of(&field.element);
+                    map.insert(rule_name.to_string(), to_pascal_case(rule_name));
+                }
+            }
+        }
+        map
     }
 
     fn make_field(name: &str, kind: &str, element: &str) -> AstField {
@@ -577,7 +622,7 @@ mod tests {
     #[test]
     fn generate_ast_section_returns_placeholder_when_empty() {
         let ir = IrDocument::new("Test");
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("No AST annotations defined"));
     }
 
@@ -592,7 +637,7 @@ mod tests {
             mappings,
         });
 
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("pub enum InfixOp"));
         assert!(section.contains("Add"));
         assert!(section.contains("Sub"));
@@ -609,7 +654,7 @@ mod tests {
             mappings,
         });
 
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("pub fn resolve_op"));
         assert!(section.contains("pub enum ResolvedOp"));
         assert!(section.contains("InfixOp"));
@@ -622,8 +667,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("pub struct Expr"));
         assert!(section.contains("pub value: String"));
@@ -636,8 +682,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("pub enum AstNode"));
         assert!(section.contains("pub fn cst_to_ast"));
@@ -651,8 +698,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("expect(\"missing AST field: value\")"));
     }
@@ -664,8 +712,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "optional", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("Option<String>"));
     }
@@ -677,8 +726,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("items", "many", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("Vec<String>"));
         assert!(section.contains("filter_map"));
@@ -691,8 +741,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "unknown_kind", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("pub struct Expr"));
     }
@@ -704,8 +755,9 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("child", "one", "rule:Test.term")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("fn convert_child_child_rule_test_term"));
     }
@@ -717,11 +769,12 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
+        let nkm = node_kind_map_for(&[node.clone()]);
         let ir = make_ir_with_ast_nodes(vec![node]);
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &nkm);
 
         assert!(section.contains("fn convert_child_value_term_test_n_u_m_b_e_r"));
-        assert!(section.contains("cst.node(node_id).token.map(|t| t.text.to_string())"));
+        assert!(section.contains("CstNodeData::Leaf { token } => Some(token.text.to_string())"));
     }
 
     #[test]
@@ -740,7 +793,7 @@ mod tests {
             mappings: mappings2,
         });
 
-        let section = generate_ast_section(&ir);
+        let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("InfixOp"));
         assert!(section.contains("PrefixOp"));
     }
