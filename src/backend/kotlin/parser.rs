@@ -39,6 +39,25 @@ pub fn generate_parser_section(
         )
     };
 
+    let accessor_code = if trivia_kinds.is_empty() {
+        "    private fun currentKind(): TokenKind = tokens[position.toInt()].kind\n\n\
+         \x20   private fun peek(): Token { return tokens[position.toInt()] }\n\n\
+         \x20   private fun peekKind(): TokenKind = currentKind()\n\n\
+         \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
+         \x20       val index = position.toInt() + offset\n\
+         \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
+         \x20   }}\n\n\
+         \x20   private fun isEof(): Boolean = currentKind() == TokenKind.Eof\n"
+    } else {
+        "    private fun peek(): Token {{ skipTrivia(); return tokens[position.toInt()] }}\n\n\
+         \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
+         \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
+         \x20       val index = position.toInt() + offset\n\
+         \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
+         \x20   }}\n\n\
+         \x20   private fun isEof(): Boolean = peekKind() == TokenKind.Eof\n"
+    };
+
     let keep_lit = if keep_trivia { "true" } else { "false" };
 
     // Generate wrapper methods (public parseFoo) and impl methods (private parseFooImpl)
@@ -107,13 +126,7 @@ pub fn generate_parser_section(
          \x20       ops.clear()\n\
          \x20   }}\n\n\
          {trivia_code}\n\n\
-         \x20   private fun peek(): Token {{ skipTrivia(); return tokens[position.toInt()] }}\n\n\
-         \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
-         \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
-         \x20       val index = position.toInt() + offset\n\
-         \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
-         \x20   }}\n\n\
-         \x20   private fun isEof(): Boolean = peekKind() == TokenKind.Eof\n\n\
+         {accessor_code}\n\n\
          \x20   private fun bump(): Token {{\n\
          \x20       val token = tokens[position.toInt()]\n\
          \x20       position++\n\

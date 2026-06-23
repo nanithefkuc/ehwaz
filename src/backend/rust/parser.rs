@@ -206,77 +206,113 @@ pub fn generate_parser_section(
     )
     .unwrap();
     writeln!(s, "        frame.push((field_name, children));").unwrap();
-    writeln!(s, "        Ok(())").unwrap();
-    writeln!(s, "    }}").unwrap();
-    writeln!(s).unwrap();
-    writeln!(s, "    fn emit_op(&mut self, group: &'static str) {{").unwrap();
-    writeln!(s, "        let token = *self.peek();").unwrap();
-    writeln!(s, "        self.ops.push((group, token));").unwrap();
-    writeln!(s, "    }}").unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn peek(&mut self) -> &Token<'a> {{ self.skip_trivia(); &self.tokens[self.position] }}"
-    )
-    .unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn peek_kind(&mut self) -> TokenKind {{ self.peek().kind }}"
-    )
-    .unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn peek_kind_at(&mut self, offset: usize) -> TokenKind {{"
-    )
-    .unwrap();
-    let _ = writeln!(s, "        let index = self.position + offset;");
-    let _ = writeln!(
-        s,
-        "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
-    );
-    let _ = writeln!(s, "    }}");
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn is_eof(&mut self) -> bool {{ self.peek_kind() == TokenKind::Eof }}"
-    )
-    .unwrap();
-    writeln!(s).unwrap();
+	    writeln!(s, "        Ok(())").unwrap();
+	    writeln!(s, "    }}").unwrap();
+	    writeln!(s).unwrap();
+	writeln!(s, "    fn emit_op(&mut self, group: &'static str) {{").unwrap();
+	writeln!(s, "        let token = *self.peek();").unwrap();
+	    writeln!(s, "        self.ops.push((group, token));").unwrap();
+	    writeln!(s, "    }}").unwrap();
+	    writeln!(s).unwrap();
 
-    // Trivia support for @trivia annotations: skip trivia tokens transparently for matching,
-    // but attach them as leaves to current CST node.
-    if trivia_kinds.is_empty() {
-        writeln!(
-            s,
-            "    fn is_trivia(&self, _kind: TokenKind) -> bool {{ false }}"
-        )
-        .unwrap();
-        writeln!(s, "    fn skip_trivia(&mut self) {{ }}").unwrap();
-    } else {
-        let trivia_pat = trivia_kinds.join(" | ");
-        writeln!(s, "    fn is_trivia(&self, kind: TokenKind) -> bool {{").unwrap();
-        writeln!(s, "        matches!(kind, {})", trivia_pat).unwrap();
-        writeln!(s, "    }}").unwrap();
-        writeln!(s, "    fn skip_trivia(&mut self) {{").unwrap();
-        writeln!(s, "        while self.position < self.tokens.len() && self.is_trivia(self.tokens[self.position].kind) {{").unwrap();
-        writeln!(s, "            let t = self.bump();").unwrap();
-        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
-        writeln!(
-            s,
-            "                let id = self.push_node(CstNode::leaf(t));"
-        )
-        .unwrap();
-        writeln!(s, "                self.pending.push(id);").unwrap();
-        writeln!(s, "            }}").unwrap();
-        writeln!(s, "        }}").unwrap();
-        writeln!(s, "    }}").unwrap();
-    }
-    writeln!(s).unwrap();
+	    // Trivia support for @trivia annotations: skip trivia tokens transparently for matching,
+	    // but attach them as leaves to current CST node.
+	    // When no trivia, we split peek/peek_kind into non-mutating accessors using current_kind
+	    // so that choice/repeat/optional lookahead conditions do not require &mut self.
+	    if trivia_kinds.is_empty() {
+	        writeln!(
+	            s,
+	            "    fn current_kind(&self) -> TokenKind {{ self.tokens[self.position].kind }}"
+	        )
+	        .unwrap();
+	        writeln!(
+	            s,
+	            "    fn peek(&self) -> &Token<'a> {{ &self.tokens[self.position] }}"
+	        )
+	        .unwrap();
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn peek_kind(&self) -> TokenKind {{ self.current_kind() }}"
+	        )
+	        .unwrap();
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn peek_kind_at(&self, offset: usize) -> TokenKind {{"
+	        )
+	        .unwrap();
+	        let _ = writeln!(s, "        let index = self.position + offset;");
+	        let _ = writeln!(
+	            s,
+	            "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
+	        );
+	        let _ = writeln!(s, "    }}");
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn is_eof(&self) -> bool {{ self.current_kind() == TokenKind::Eof }}"
+	        )
+	        .unwrap();
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn is_trivia(&self, _kind: TokenKind) -> bool {{ false }}"
+	        )
+	        .unwrap();
+	        writeln!(s, "    fn skip_trivia(&mut self) {{ }}").unwrap();
+	    } else {
+	        let trivia_pat = trivia_kinds.join(" | ");
+	        writeln!(s, "    fn is_trivia(&self, kind: TokenKind) -> bool {{").unwrap();
+	        writeln!(s, "        matches!(kind, {})", trivia_pat).unwrap();
+	        writeln!(s, "    }}").unwrap();
+	        writeln!(s, "    fn skip_trivia(&mut self) {{").unwrap();
+	        writeln!(s, "        while self.position < self.tokens.len() && self.is_trivia(self.tokens[self.position].kind) {{").unwrap();
+	        writeln!(s, "            let t = self.bump();").unwrap();
+	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+	        writeln!(
+	            s,
+	            "                let id = self.push_node(CstNode::leaf(t));"
+	        )
+	        .unwrap();
+	        writeln!(s, "                self.pending.push(id);").unwrap();
+	        writeln!(s, "            }}").unwrap();
+	        writeln!(s, "        }}").unwrap();
+	        writeln!(s, "    }}").unwrap();
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn peek(&mut self) -> &Token<'a> {{ self.skip_trivia(); &self.tokens[self.position] }}"
+	        )
+	        .unwrap();
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn peek_kind(&mut self) -> TokenKind {{ self.peek().kind }}"
+	        )
+	        .unwrap();
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn peek_kind_at(&mut self, offset: usize) -> TokenKind {{"
+	        )
+	        .unwrap();
+	        let _ = writeln!(s, "        let index = self.position + offset;");
+	        let _ = writeln!(
+	            s,
+	            "        if index < self.tokens.len() {{ self.tokens[index].kind }} else {{ TokenKind::Eof }}"
+	        );
+	        let _ = writeln!(s, "    }}");
+	        writeln!(s).unwrap();
+	        writeln!(
+	            s,
+	            "    fn is_eof(&mut self) -> bool {{ self.peek_kind() == TokenKind::Eof }}"
+	        )
+	        .unwrap();
+	    }
+	    writeln!(s).unwrap();
 
-    writeln!(s, "    fn bump(&mut self) -> Token<'a> {{ let token = self.tokens[self.position]; self.position += 1; token }}").unwrap();
-    writeln!(s).unwrap();
+	    writeln!(s, "    fn bump(&mut self) -> Token<'a> {{ let token = self.tokens[self.position]; self.position += 1; token }}").unwrap();
     writeln!(s, "    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{ let id = self.nodes.len() as u32; self.nodes.push(node); id }}").unwrap();
     writeln!(s).unwrap();
     writeln!(s, "    fn start_node(&mut self, kind: &'static str) {{ self.open.push((kind, self.pending.len() as u32)); self.field_frames.push(Vec::new()); }}").unwrap();
