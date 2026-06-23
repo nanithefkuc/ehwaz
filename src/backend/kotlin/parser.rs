@@ -441,6 +441,55 @@ fn emit_choice_op(
         ds
     };
 
+    let can_use_when = decision_k == 1
+        && !op.arms.is_empty()
+        && op
+            .arms
+            .iter()
+            .all(|arm| arm.when.iter().all(|t| t.len() == 1));
+
+    if can_use_when {
+        let mut arms = String::new();
+        for arm in &op.arms {
+            let mut variants = BTreeSet::new();
+            for tuple in &arm.when {
+                if let Some(token_id) = tuple.first() {
+                    if let Some(kind) = terminal_map.get(token_id) {
+                        variants.insert(kind.clone());
+                    }
+                }
+            }
+            let patterns = variants
+                .into_iter()
+                .map(|v| format!("TokenKind.{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
+            arms.push_str(&format!(
+                "            {patterns} -> {{\n{body}            }}\n"
+            ));
+        }
+        let fallback = if fallback_error.is_none() {
+            "            else -> error(\"unreachable\")\n".to_string()
+        } else {
+            format!(
+                "            else -> return ParseResult.Err(parseError(\"{}\"))\n",
+                message.replace('"', "\\\"")
+            )
+        };
+        let mut out = String::new();
+        if !cache_decl.is_empty() {
+            out.push_str(&cache_decl);
+        }
+        out.push_str(&format!(
+            "        when (__k) {{\n\
+             {arms}\
+             {fallback}\
+             \x20       }}\n"
+        ));
+        return out;
+    }
+
     let mut out = String::new();
     if !cache_decl.is_empty() {
         out.push_str(&cache_decl);
@@ -461,9 +510,14 @@ fn emit_choice_op(
         }
     }
 
-    out.push_str(&format!(
-        " else {{\n            return ParseResult.Err(parseError(\"{message}\"))\n        }}\n"
-    ));
+    if fallback_error.is_none() {
+        out.push_str(" else {\n            error(\"unreachable\")\n        }\n");
+    } else {
+        out.push_str(&format!(
+            " else {{\n            return ParseResult.Err(parseError(\"{}\"))\n        }}\n",
+            message.replace('"', "\\\"")
+        ));
+    }
 
     out
 }
@@ -949,7 +1003,7 @@ mod tests {
         let map = std::collections::BTreeMap::new();
         let rule_map = std::collections::BTreeMap::new();
         let result = emit_ops(&ops, &map, &rule_map, 1);
-        assert!(result.contains("no viable alternative"));
+        assert!(result.contains("unreachable"));
     }
 
     #[test]
@@ -1146,10 +1200,10 @@ mod tests {
         map.insert("term:Test.B".to_string(), "B".to_string());
         let rule_map = std::collections::BTreeMap::new();
         let result = emit_choice_op(&op, None, &map, &rule_map, 1);
-        assert!(result.contains("if"));
-        assert!(result.contains("else if"));
-        assert!(result.contains("else"));
-        assert!(result.contains("no match"));
+        assert!(result.contains("when"));
+        assert!(result.contains("TokenKind.A"));
+        assert!(result.contains("TokenKind.B"));
+        assert!(result.contains("unreachable"));
     }
 
     #[test]
