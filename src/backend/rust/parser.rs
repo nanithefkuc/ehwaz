@@ -43,16 +43,17 @@ pub fn generate_parser_section(
             let impl_ident =
                 syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
             let rule_name = unit.rule.split('.').next_back().unwrap_or(&unit.rule);
-            let node_kind = node_kind_map
+            let node_kind_variant = node_kind_map
                 .get(rule_name)
                 .cloned()
                 .unwrap_or_else(|| "NodeKind".to_string());
-            let node_kind_ident = syn::Ident::new(&node_kind, proc_macro2::Span::call_site());
+            let node_kind_ident =
+                syn::Ident::new(&node_kind_variant, proc_macro2::Span::call_site());
             quote! {
                 pub fn #method_ident(&mut self) -> ParseResult<Cst<'a>> {
                     self.reset_cst();
                     self.#impl_ident()?;
-                    self.take_root(#node_kind_ident)
+                    self.take_root(NodeKind::#node_kind_ident)
                 }
             }
         })
@@ -552,11 +553,12 @@ fn generate_entry_fn_tokens(
                 .map(|(_, n)| n)
                 .unwrap_or(entry_rule_id.as_str())
         });
-    let entry_node_kind = node_kind_map
+    let entry_node_kind_variant = node_kind_map
         .get(entry_rule_name)
         .cloned()
         .unwrap_or_else(|| "NodeKind".to_string());
-    let entry_node_kind_ident = syn::Ident::new(&entry_node_kind, proc_macro2::Span::call_site());
+    let entry_node_kind_ident =
+        syn::Ident::new(&entry_node_kind_variant, proc_macro2::Span::call_site());
 
     quote! {
         pub fn parse(&mut self) -> ParseResult<Cst<'a>> {
@@ -570,7 +572,7 @@ fn generate_entry_fn_tokens(
                     token.span.end,
                 ));
             }
-            self.take_root(#entry_node_kind_ident)
+            self.take_root(NodeKind::#entry_node_kind_ident)
         }
     }
 }
