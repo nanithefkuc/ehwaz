@@ -939,13 +939,30 @@ fn emit_repeat_op(
     } else {
         lookahead_condition_tokens(&when, terminal_map, lookahead_k)
     };
-    let max_clause = op
-        .max
-        .map(|max| {
-            let max_lit = syn::LitInt::new(&max.to_string(), proc_macro2::Span::call_site());
-            quote! { && repeat_count < #max_lit }
-        })
-        .unwrap_or_else(|| quote! {});
+    let needs_repeat_count = op.max.is_some() || op.min > 0;
+
+    let max_clause = if needs_repeat_count {
+        op.max
+            .map(|max| {
+                let max_lit = syn::LitInt::new(&max.to_string(), proc_macro2::Span::call_site());
+                quote! { && repeat_count < #max_lit }
+            })
+            .unwrap_or_else(|| quote! {})
+    } else {
+        quote! {}
+    };
+
+    let repeat_count_decl = if needs_repeat_count {
+        quote! { let mut repeat_count = 0usize; }
+    } else {
+        quote! {}
+    };
+
+    let repeat_count_inc = if needs_repeat_count {
+        quote! { repeat_count += 1; }
+    } else {
+        quote! {}
+    };
 
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
@@ -986,10 +1003,10 @@ fn emit_repeat_op(
 
     quote! {
         {
-            let mut repeat_count = 0usize;
+            #repeat_count_decl
             while #while_cond #max_clause {
                 #body
-                repeat_count += 1;
+                #repeat_count_inc
             }
             #min_check
         }

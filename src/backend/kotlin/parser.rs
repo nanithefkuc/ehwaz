@@ -663,10 +663,27 @@ fn emit_repeat_op(
         String::new()
     };
 
-    let max_clause = op
-        .max
-        .map(|max| format!(" && repeatCount < {max}u"))
-        .unwrap_or_default();
+    let needs_repeat_count = op.max.is_some() || op.min > 0;
+
+    let max_clause = if needs_repeat_count {
+        op.max
+            .map(|max| format!(" && repeatCount < {max}u"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let repeat_count_decl = if needs_repeat_count {
+        "        var repeatCount = 0u\n"
+    } else {
+        ""
+    };
+
+    let repeat_count_inc = if needs_repeat_count {
+        "            repeatCount++\n"
+    } else {
+        ""
+    };
 
     let min_check = if op.min > 0 {
         let min = op.min;
@@ -695,12 +712,12 @@ fn emit_repeat_op(
     };
 
     format!(
-        "        var repeatCount = 0u\n\
-	         \x20       while ({while_cond}{max_clause}) {{\n\
-	         {body}\
-	         \x20           repeatCount++\n\
-	         \x20       }}\n\
-	         {min_check}"
+        "{repeat_count_decl}\
+         \x20       while ({while_cond}{max_clause}) {{\n\
+         {body}\
+         {repeat_count_inc}\
+         \x20       }}\n\
+         {min_check}"
     )
 }
 
