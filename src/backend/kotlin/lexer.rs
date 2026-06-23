@@ -89,6 +89,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
              \x20   val order: Int,\n\
              \x20   val skip: Boolean,\n\
              )\n\n\
+             val REGEX_SPECS: List<RegexSpec> = listOf({regex_specs_static_entries})\n\n\
              fun matchCombinedDfa(input: String, offset: UInt): Pair<UInt, IntArray>? {{\n\
              \x20   val dfa = COMBINED_DFA\n\
              \x20   var state = dfa.startState.toInt()\n\
@@ -123,6 +124,25 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
             ap = render_int_array(&combined.accept_patterns),
             sao = render_int_array(&combined.state_accept_offsets),
             tmap = terminal_map_data,
+            regex_specs_static_entries = {
+                let mut entries = String::new();
+                let mut first = true;
+                for (term_idx, t) in ir.lexicon.terminals.iter().enumerate() {
+                    if t.kind == "regex" {
+                        if !first {
+                            entries.push_str(", ");
+                        }
+                        first = false;
+                        let kind = terminal_map.get(&t.id).unwrap();
+                        let skip = t.skip || skip_ids.contains(t.id.as_str());
+                        entries.push_str(&format!(
+                            "RegexSpec(TokenKind.{kind}, {}u, {term_idx}, {skip})",
+                            t.priority
+                        ));
+                    }
+                }
+                entries
+            },
         )
     } else {
         String::new()
@@ -130,21 +150,8 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
 
     // Build the tokenize loop body.
     let tokenize_body = if has_combined {
-        let mut regex_specs_init = String::new();
-        for (term_idx, t) in ir.lexicon.terminals.iter().enumerate() {
-            if t.kind == "regex" {
-                let kind = terminal_map.get(&t.id).unwrap();
-                let skip = t.skip || skip_ids.contains(t.id.as_str());
-                regex_specs_init.push_str(&format!(
-                    "            regexSpecs.add(RegexSpec(TokenKind.{kind}, {priority}u, {term_idx}, {skip}))\n",
-                    priority = t.priority,
-                ));
-            }
-        }
         format!(
-            "val regexSpecs = mutableListOf<RegexSpec>()\n\
-             {regex_specs_init}\n\
-             while (pos < input.length.toUInt()) {{\n\
+            "while (pos < input.length.toUInt()) {{\n\
                  var bestLen = 0u\n\
                  var bestPriority = 0u\n\
                  var bestOrder: Int? = null\n\
@@ -176,7 +183,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                      if (len > 0u) {{\n\
                          for (patternIdx in patternIds) {{\n\
                              val termIdx = COMBINED_DFA_TERMINAL_MAP[patternIdx]\n\
-                             val spec = regexSpecs[termIdx]\n\
+                             val spec = REGEX_SPECS[termIdx]\n\
                              val better = len > bestLen\n\
                                  || (len == bestLen && spec.priority > bestPriority)\n\
                                  || (len == bestLen && spec.priority == bestPriority && (bestOrder == null || spec.order < bestOrder))\n\
