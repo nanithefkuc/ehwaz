@@ -12,6 +12,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
     let mut dfa_tables = String::new();
     let mut specs = String::new();
     let skip_ids: BTreeSet<&str> = ir.lexicon.skip.iter().map(|id| id.as_str()).collect();
+    let has_combined = ir.lexicon.combined_dfa.is_some();
 
     for (index, terminal) in ir.lexicon.terminals.iter().enumerate() {
         let kind = terminal_map
@@ -29,6 +30,11 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                 ));
             }
             "regex" => {
+                if has_combined {
+                    // Regex terminals are handled by the combined DFA; skip
+                    // per-terminal DFA specs.
+                    continue;
+                }
                 let dfa_var = format!("DFA_{}", terminal.id.replace([':', '.'], "_"));
                 if let Some(dfa) = &terminal.dfa {
                     dfa_tables.push_str(&render_static_dfa(&dfa_var, dfa));
@@ -52,6 +58,214 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
             _ => {}
         }
     }
+
+    // Emit combined DFA data and match function when available.
+    let combined_dfa_data = if let Some(ref combined) = ir.lexicon.combined_dfa {
+        let terminal_map_data = render_u32_array(&ir.lexicon.combined_dfa_terminal_map);
+
+        format!(
+            "#[derive(Debug, Clone, Copy)]\n\
+             struct CombinedDfa {{\n\
+                 start_state: u32,\n\
+                 dead_state: u32,\n\
+                 class_count: u32,\n\
+                 byte_classes: &'static [u8],\n\
+                 transitions: &'static [u32],\n\
+                 accept_patterns: &'static [u32],\n\
+                 state_accept_offsets: &'static [u32],\n\
+             }}\n\n\
+             static COMBINED_DFA: CombinedDfa = CombinedDfa {{\n\
+                 start_state: {start},\n\
+                 dead_state: {dead},\n\
+                 class_count: {cc},\n\
+                 byte_classes: &{bc},\n\
+                 transitions: &{trans},\n\
+                 accept_patterns: &{ap},\n\
+                 state_accept_offsets: &{sao},\n\
+             }};\n\n\
+             static COMBINED_DFA_TERMINAL_MAP: &[u32] = &{tmap};\n\n\
+             struct RegexSpec {{\n\
+                 kind: TokenKind,\n\
+                 priority: u32,\n\
+                 order: usize,\n\
+                 skip: bool,\n\
+             }}\n\n\
+             fn match_combined_dfa(input: &[u8]) -> Option<(usize, &'static [u32])> {{\n\
+                 let dfa = &COMBINED_DFA;\n\
+                 let mut state = dfa.start_state;\n\
+                 let mut last_match: Option<(usize, &'static [u32])> = None;\n\
+                 let class_count = dfa.class_count as usize;\n\
+                 let lo = dfa.state_accept_offsets[state as usize] as usize;\n\
+                 let hi = dfa.state_accept_offsets[state as usize + 1] as usize;\n\
+                 if lo < hi {{\n\
+                     last_match = Some((0, &dfa.accept_patterns[lo..hi]));\n\
+                 }}\n\
+                 for (i, &byte) in input.iter().enumerate() {{\n\
+                     let cls = dfa.byte_classes[byte as usize] as usize;\n\
+                     state = dfa.transitions[state as usize * class_count + cls];\n\
+                     if state == dfa.dead_state {{\n\
+                         break;\n\
+                     }}\n\
+                     let lo = dfa.state_accept_offsets[state as usize] as usize;\n\
+                     let hi = dfa.state_accept_offsets[state as usize + 1] as usize;\n\
+                     if lo < hi {{\n\
+                         last_match = Some((i + 1, &dfa.accept_patterns[lo..hi]));\n\
+                     }}\n\
+                 }}\n\
+                 last_match\n\
+             }}\n\n",
+            start = combined.start_state,
+            dead = combined.dead_state,
+            cc = combined.class_count,
+            bc = render_u8_array(&combined.byte_classes),
+            trans = render_u32_array(&combined.transitions),
+            ap = render_u32_array(&combined.accept_patterns),
+            sao = render_u32_array(&combined.state_accept_offsets),
+            tmap = terminal_map_data,
+        )
+    } else {
+        String::new()
+    };
+
+    // Build the tokenize loop body: either combined DFA + literals, or
+    // per-terminal specs loop.
+    let tokenize_body = if has_combined {
+        format!(
+            "let mut regex_specs: Vec<RegexSpec> = Vec::new();\n\
+             {regex_specs_init}\n\
+             while pos < self.input.len() {{\n\
+                 let rest = &self.input[pos..];\n\
+                 let mut best_len = 0usize;\n\
+                 let mut best_priority = 0u32;\n\
+                 let mut best_order = None;\n\
+                 let mut best_kind = TokenKind::Eof;\n\
+                 let mut best_skip = false;\n\
+                 // Try literal terminals.\n\
+                 for spec in &self.specs {{\n\
+                     if let MatchKind::Literal(value) = &spec.matcher {{\n\
+                         if rest.starts_with(value) {{\n\
+                             let len = value.len();\n\
+                             let better = len > best_len\n\
+                                 || (len == best_len && spec.priority > best_priority)\n\
+                                 || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
+                             if better {{\n\
+                                 best_len = len;\n\
+                                 best_priority = spec.priority;\n\
+                                 best_order = Some(spec.order);\n\
+                                 best_kind = spec.kind;\n\
+                                 best_skip = spec.skip;\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 // Try combined DFA for all regex terminals at once.\n\
+                 if let Some((len, pattern_ids)) = match_combined_dfa(rest.as_bytes()) {{\n\
+                     if len > 0 {{\n\
+                         for &pattern_idx in pattern_ids {{\n\
+                             let term_idx = COMBINED_DFA_TERMINAL_MAP[pattern_idx as usize] as usize;\n\
+                             let spec = &regex_specs[term_idx];\n\
+                             let better = len > best_len\n\
+                                 || (len == best_len && spec.priority > best_priority)\n\
+                                 || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
+                             if better {{\n\
+                                 best_len = len;\n\
+                                 best_priority = spec.priority;\n\
+                                 best_order = Some(spec.order);\n\
+                                 best_kind = spec.kind;\n\
+                                 best_skip = spec.skip;\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 if best_len == 0 {{\n\
+                     return Err(ParseError::new(\n\
+                         format!(\"unexpected character '{{}}'\", rest.chars().next().unwrap_or('\\0')),\n\
+                         pos,\n\
+                         pos + 1,\n\
+                     ));\n\
+                 }}\n\
+                 let text = &self.input[pos..pos + best_len];\n\
+                 let token = Token {{\n\
+                     kind: best_kind,\n\
+                     text,\n\
+                     span: Span {{ start: pos, end: pos + best_len }},\n\
+                 }};\n\
+                 if !best_skip {{\n\
+                     tokens.push(token);\n\
+                 }}\n\
+                 pos += best_len;\n\
+             }}",
+            regex_specs_init = {
+                let mut s = String::new();
+                for (term_idx, t) in ir.lexicon.terminals.iter().enumerate() {
+                    if t.kind == "regex" {
+                        let kind = terminal_map.get(&t.id).unwrap();
+                        let skip = t.skip || skip_ids.contains(t.id.as_str());
+                        s.push_str(&format!(
+                            "        regex_specs.push(RegexSpec {{ kind: TokenKind::{kind}, priority: {}, order: {term_idx}, skip: {skip} }});\n"
+                            , t.priority));
+                    }
+                }
+                s
+            },
+        )
+    } else {
+        // Original per-terminal loop.
+        format!(
+            "while pos < self.input.len() {{\n\
+                 let rest = &self.input[pos..];\n\
+                 let mut best_len = 0usize;\n\
+                 let mut best_priority = 0u32;\n\
+                 let mut best_order = None;\n\
+                 let mut best_kind = TokenKind::Eof;\n\
+                 let mut best_skip = false;\n\
+                 for spec in &self.specs {{\n\
+                     let matched = match &spec.matcher {{\n\
+                         MatchKind::Literal(value) => {{\n\
+                             if rest.starts_with(value) {{\n\
+                                 Some(value.len())\n\
+                             }} else {{\n\
+                                 None\n\
+                             }}\n\
+                         }}\n\
+                         MatchKind::Dfa(dfa) => match_dfa(dfa, rest.as_bytes()),\n\
+                     }};\n\
+                     if let Some(len) = matched {{\n\
+                         if len == 0 {{\n\
+                             continue;\n\
+                         }}\n\
+                         let better = len > best_len\n\
+                             || (len == best_len && spec.priority > best_priority)\n\
+                             || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
+                         if better {{\n\
+                             best_len = len;\n\
+                             best_priority = spec.priority;\n\
+                             best_order = Some(spec.order);\n\
+                             best_kind = spec.kind;\n\
+                             best_skip = spec.skip;\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 if best_len == 0 {{\n\
+                     return Err(ParseError::new(\n\
+                         format!(\"unexpected character '{{}}'\", rest.chars().next().unwrap_or('\\0')),\n\
+                         pos,\n\
+                         pos + 1,\n\
+                     ));\n\
+                 }}\n\
+                 let text = &self.input[pos..pos + best_len];\n\
+                 let token = Token {{\n\
+                     kind: best_kind,\n\
+                     text,\n\
+                     span: Span {{ start: pos, end: pos + best_len }},\n\
+                 }};\n\
+                 if !best_skip {{\n\
+                     tokens.push(token);\n\
+                 }}\n\
+                 pos += best_len;\n\
+             }}"
+        )
+    };
 
     let source = format!(
         "#[derive(Debug, Clone, Copy)]\n\
@@ -94,6 +308,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
              last_match\n\
          }}\n\n\
          {dfa_tables}\
+         {combined_dfa_data}\
          #[derive(Debug)]\n\
          enum MatchKind {{\n\
              Literal(&'static str),\n\
@@ -141,78 +356,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
              pub fn tokenize(&self) -> ParseResult<Vec<Token<'a>>> {{\n\
                  let mut tokens = Vec::new();\n\
                  let mut pos = 0usize;\n\
-        \n\
-        \n\
-                 while pos < self.input.len() {{\n\
-                     let rest = &self.input[pos..];\n\
-                     let mut best_len = 0usize;\n\
-                     let mut best_priority = 0u32;\n\
-                     let mut best_order = None;\n\
-                     let mut best_kind = TokenKind::Eof;\n\
-                     let mut best_skip = false;\n\
-        \n\
-        \n\
-                     for spec in &self.specs {{\n\
-                         let matched = match &spec.matcher {{\n\
-                             MatchKind::Literal(value) => {{\n\
-                                 if rest.starts_with(value) {{\n\
-                                     Some(value.len())\n\
-                                 }} else {{\n\
-                                     None\n\
-                                 }}\n\
-                             }}\n\
-                             MatchKind::Dfa(dfa) => match_dfa(dfa, rest.as_bytes()),\n\
-                         }};\n\
-        \n\
-        \n\
-                         if let Some(len) = matched {{\n\
-                             if len == 0 {{\n\
-                                 continue;\n\
-                             }}\n\
-        \n\
-        \n\
-                             let better = len > best_len\n\
-                                 || (len == best_len && spec.priority > best_priority)\n\
-                                 || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
-        \n\
-        \n\
-                             if better {{\n\
-                                 best_len = len;\n\
-                                 best_priority = spec.priority;\n\
-                                 best_order = Some(spec.order);\n\
-                                 best_kind = spec.kind;\n\
-                                 best_skip = spec.skip;\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-        \n\
-        \n\
-                     if best_len == 0 {{\n\
-                         return Err(ParseError::new(\n\
-                             format!(\"unexpected character '{{}}'\", rest.chars().next().unwrap_or('\\0')),\n\
-                             pos,\n\
-                             pos + 1,\n\
-                         ));\n\
-                     }}\n\
-        \n\
-        \n\
-                     let text = &self.input[pos..pos + best_len];\n\
-                     let token = Token {{\n\
-                         kind: best_kind,\n\
-                         text,\n\
-                         span: Span {{ start: pos, end: pos + best_len }},\n\
-                     }};\n\
-        \n\
-        \n\
-                     if !best_skip {{\n\
-                         tokens.push(token);\n\
-                     }}\n\
-        \n\
-        \n\
-                     pos += best_len;\n\
-                 }}\n\
-        \n\
-        \n\
+                 {tokenize_body}\n\
                  tokens.push(Token {{\n\
                      kind: TokenKind::Eof,\n\
                      text: \"\",\n\
@@ -221,8 +365,6 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                          end: self.input.len(),\n\
                      }},\n\
                  }});\n\
-        \n\
-        \n\
                  Ok(tokens)\n\
              }}\n\
          }}"

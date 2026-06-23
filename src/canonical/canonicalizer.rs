@@ -5,8 +5,8 @@ use super::ir::{
 };
 use super::passes::run_to_fixpoint;
 use super::stdlib::find_std_terminal;
-use crate::dfa_compiler::compiler::{DfaCompileError, compile_dfa};
-use crate::dfa_compiler::dense::extract_dfa;
+use crate::dfa_compiler::compiler::{DfaCompileError, compile_combined_dfa, compile_dfa};
+use crate::dfa_compiler::dense::{extract_combined_dfa, extract_dfa};
 use crate::parser::surface::{
     Annotation, AnnotationArg, Directive, DirectiveValue, Expr as SurfaceExpr,
     ExprKind as SurfaceExprKind, GrammarFile, OpGroup as SurfaceOpGroup, Rule as SurfaceRule,
@@ -123,6 +123,9 @@ impl Canonicalizer {
 
         // Mark @trivia terminals.
         ctx.apply_trivia_annotations();
+
+        // Build combined DFA for all regex terminals.
+        ctx.build_combined_dfa()?;
 
         // Process local rule definitions.
         ctx.process_rules(&surface.rules)?;
@@ -1218,6 +1221,49 @@ impl<'a> Context<'a> {
                 term.trivia = true;
             }
         }
+    }
+
+    /// Build a combined DFA from all regex terminals.
+    ///
+    /// When there are two or more regex terminals, they are compiled into a
+    /// single multi-pattern DFA. The combined DFA is stored in
+    /// `doc.lexicon.combined_dfa` with a terminal index map so the lexer can
+    /// resolve pattern indices back to terminal definitions.
+    fn build_combined_dfa(&mut self) -> Result<(), CanonicalizeError> {
+        let regex_terminals: Vec<(usize, &TerminalDef)> = self
+            .doc
+            .lexicon
+            .terminals
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == "regex" && t.pattern.is_some())
+            .collect();
+
+        if regex_terminals.len() < 2 {
+            return Ok(());
+        }
+
+        let patterns: Vec<(String, Vec<String>)> = regex_terminals
+            .iter()
+            .map(|(_, t)| (t.pattern.clone().unwrap_or_default(), t.flags.clone()))
+            .collect();
+
+        let raw = compile_combined_dfa(&patterns).map_err(|source| {
+            CanonicalizeError::RegexCompileError {
+                name: "<combined>".to_string(),
+                source: Box::new(source),
+            }
+        })?;
+
+        let pattern_count = patterns.len() as u32;
+        let combined = extract_combined_dfa(&raw, pattern_count);
+
+        let terminal_map: Vec<u32> = regex_terminals.iter().map(|(idx, _)| *idx as u32).collect();
+
+        self.doc.lexicon.combined_dfa = Some(combined);
+        self.doc.lexicon.combined_dfa_terminal_map = terminal_map;
+
+        Ok(())
     }
 
     fn apply_list_annotations(&mut self) {

@@ -10,6 +10,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
     let mut dfa_tables = String::new();
     let mut specs = String::new();
     let skip_ids: BTreeSet<&str> = ir.lexicon.skip.iter().map(|id| id.as_str()).collect();
+    let has_combined = ir.lexicon.combined_dfa.is_some();
 
     for (index, terminal) in ir.lexicon.terminals.iter().enumerate() {
         let kind = terminal_map
@@ -26,6 +27,9 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                 ));
             }
             "regex" => {
+                if has_combined {
+                    continue;
+                }
                 let dfa_var = format!("DFA_{}", terminal.id.replace([':', '.'], "_"));
                 if let Some(dfa) = &terminal.dfa {
                     dfa_tables.push_str(&render_static_dfa(&dfa_var, dfa));
@@ -46,6 +50,197 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
             _ => {}
         }
     }
+
+    // Emit combined DFA data and match function when available.
+    let combined_dfa_data = if let Some(ref combined) = ir.lexicon.combined_dfa {
+        let terminal_map_data = render_int_array(&ir.lexicon.combined_dfa_terminal_map);
+        format!(
+            "data class CombinedDfa(\n\
+             \x20   val startState: UInt,\n\
+             \x20   val deadState: UInt,\n\
+             \x20   val classCount: UInt,\n\
+             \x20   val byteClasses: ByteArray,\n\
+             \x20   val transitions: IntArray,\n\
+             \x20   val acceptPatterns: IntArray,\n\
+             \x20   val stateAcceptOffsets: IntArray,\n\
+             )\n\n\
+             val COMBINED_DFA = CombinedDfa(\n\
+             \x20   {start}u, {dead}u, {cc}u,\n\
+             \x20   {bc},\n\
+             \x20   {trans},\n\
+             \x20   {ap},\n\
+             \x20   {sao},\n\
+             )\n\n\
+             val COMBINED_DFA_TERMINAL_MAP = {tmap}\n\n\
+             data class RegexSpec(\n\
+             \x20   val kind: TokenKind,\n\
+             \x20   val priority: UInt,\n\
+             \x20   val order: Int,\n\
+             \x20   val skip: Boolean,\n\
+             )\n\n\
+             fun matchCombinedDfa(input: String, offset: UInt): Pair<UInt, IntArray>? {{\n\
+             \x20   val dfa = COMBINED_DFA\n\
+             \x20   var state = dfa.startState.toInt()\n\
+             \x20   var lastMatch: Pair<UInt, IntArray>? = null\n\
+             \x20   val classCount = dfa.classCount.toInt()\n\
+             \x20   val lo = dfa.stateAcceptOffsets[state]\n\
+             \x20   val hi = dfa.stateAcceptOffsets[state + 1]\n\
+             \x20   if (lo < hi) {{\n\
+             \x20       lastMatch = 0u to dfa.acceptPatterns.copyOfRange(lo, hi)\n\
+             \x20   }}\n\
+             \x20   var i = offset.toInt()\n\
+             \x20   while (i < input.length) {{\n\
+             \x20       val byte = input[i].code\n\
+             \x20       if (byte >= 256) break\n\
+             \x20       val cls = dfa.byteClasses[byte].toInt() and 0xFF\n\
+             \x20       state = dfa.transitions[state * classCount + cls]\n\
+             \x20       if (state == dfa.deadState.toInt()) break\n\
+             \x20       val lo2 = dfa.stateAcceptOffsets[state]\n\
+             \x20       val hi2 = dfa.stateAcceptOffsets[state + 1]\n\
+             \x20       if (lo2 < hi2) {{\n\
+             \x20           lastMatch = (i - offset.toInt() + 1).toUInt() to dfa.acceptPatterns.copyOfRange(lo2, hi2)\n\
+             \x20       }}\n\
+             \x20       i++\n\
+             \x20   }}\n\
+             \x20   return lastMatch\n\
+             }}\n\n",
+            start = combined.start_state,
+            dead = combined.dead_state,
+            cc = combined.class_count,
+            bc = render_byte_array(&combined.byte_classes),
+            trans = render_int_array(&combined.transitions),
+            ap = render_int_array(&combined.accept_patterns),
+            sao = render_int_array(&combined.state_accept_offsets),
+            tmap = terminal_map_data,
+        )
+    } else {
+        String::new()
+    };
+
+    // Build the tokenize loop body.
+    let tokenize_body = if has_combined {
+        let mut regex_specs_init = String::new();
+        for (term_idx, t) in ir.lexicon.terminals.iter().enumerate() {
+            if t.kind == "regex" {
+                let kind = terminal_map.get(&t.id).unwrap();
+                let skip = t.skip || skip_ids.contains(t.id.as_str());
+                regex_specs_init.push_str(&format!(
+                    "            regexSpecs.add(RegexSpec(TokenKind.{kind}, {priority}u, {term_idx}, {skip}))\n",
+                    priority = t.priority,
+                ));
+            }
+        }
+        format!(
+            "val regexSpecs = mutableListOf<RegexSpec>()\n\
+             {regex_specs_init}\n\
+             while (pos < input.length.toUInt()) {{\n\
+                 var bestLen = 0u\n\
+                 var bestPriority = 0u\n\
+                 var bestOrder: Int? = null\n\
+                 var bestKind = TokenKind.Eof\n\
+                 var bestSkip = false\n\
+                 // Try literal terminals.\n\
+                 for (spec in specs) {{\n\
+                     if (spec.matcher is MatchKind.Literal) {{\n\
+                         val value = (spec.matcher as MatchKind.Literal).value\n\
+                         if (input.regionMatches(pos.toInt(), value, 0, value.length)) {{\n\
+                             val len = value.length.toUInt()\n\
+                             val better = len > bestLen\n\
+                                 || (len == bestLen && spec.priority > bestPriority)\n\
+                                 || (len == bestLen && spec.priority == bestPriority && (bestOrder == null || spec.order < bestOrder))\n\
+                             if (better) {{\n\
+                                 bestLen = len\n\
+                                 bestPriority = spec.priority\n\
+                                 bestOrder = spec.order\n\
+                                 bestKind = spec.kind\n\
+                                 bestSkip = spec.skip\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 // Try combined DFA for all regex terminals at once.\n\
+                 val combinedMatch = matchCombinedDfa(input, pos)\n\
+                 if (combinedMatch != null) {{\n\
+                     val (len, patternIds) = combinedMatch\n\
+                     if (len > 0u) {{\n\
+                         for (patternIdx in patternIds) {{\n\
+                             val termIdx = COMBINED_DFA_TERMINAL_MAP[patternIdx]\n\
+                             val spec = regexSpecs[termIdx]\n\
+                             val better = len > bestLen\n\
+                                 || (len == bestLen && spec.priority > bestPriority)\n\
+                                 || (len == bestLen && spec.priority == bestPriority && (bestOrder == null || spec.order < bestOrder))\n\
+                             if (better) {{\n\
+                                 bestLen = len\n\
+                                 bestPriority = spec.priority\n\
+                                 bestOrder = spec.order\n\
+                                 bestKind = spec.kind\n\
+                                 bestSkip = spec.skip\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 if (bestLen == 0u) {{\n\
+                     return ParseResult.Err(ParseError(\n\
+                         \"unexpected character '${{input[pos.toInt()]}}'\",\n\
+                         Span(pos, pos + 1u),\n\
+                     ))\n\
+                 }}\n\
+                 if (!bestSkip) {{\n\
+                     val text = input.substring(pos.toInt(), (pos + bestLen).toInt())\n\
+                     tokens.add(Token(bestKind, text, pos, pos + bestLen))\n\
+                 }}\n\
+                 pos += bestLen\n\
+             }}"
+        )
+    } else {
+        // Original per-terminal loop.
+        format!(
+            "while (pos < input.length.toUInt()) {{\n\
+                 var bestLen = 0u\n\
+                 var bestPriority = 0u\n\
+                 var bestOrder: Int? = null\n\
+                 var bestKind = TokenKind.Eof\n\
+                 var bestSkip = false\n\
+                 for (spec in specs) {{\n\
+                     val matched = when (spec.matcher) {{\n\
+                         is MatchKind.Literal -> {{\n\
+                             val value = spec.matcher.value\n\
+                             if (input.regionMatches(pos.toInt(), value, 0, value.length)) {{\n\
+                                 value.length.toUInt()\n\
+                             }} else {{\n\
+                                 null\n\
+                             }}\n\
+                         }}\n\
+                         is MatchKind.DfaMatcher -> matchDfa(spec.matcher.value, input, pos)\n\
+                     }}\n\
+                     if (matched != null) {{\n\
+                         if (matched == 0u) continue\n\
+                         val better = matched > bestLen\n\
+                             || (matched == bestLen && spec.priority > bestPriority)\n\
+                             || (matched == bestLen && spec.priority == bestPriority && (bestOrder == null || spec.order < bestOrder))\n\
+                         if (better) {{\n\
+                             bestLen = matched\n\
+                             bestPriority = spec.priority\n\
+                             bestOrder = spec.order\n\
+                             bestKind = spec.kind\n\
+                             bestSkip = spec.skip\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 if (bestLen == 0u) {{\n\
+                     return ParseResult.Err(ParseError(\n\
+                         \"unexpected character '${{input[pos.toInt()]}}'\",\n\
+                         Span(pos, pos + 1u),\n\
+                     ))\n\
+                 }}\n\
+                 if (!bestSkip) {{\n\
+                     val text = input.substring(pos.toInt(), (pos + bestLen).toInt())\n\
+                     tokens.add(Token(bestKind, text, pos, pos + bestLen))\n\
+                 }}\n\
+                 pos += bestLen\n\
+             }}"
+        )
+    };
 
     format!(
         "data class Dfa(\n\
@@ -83,6 +278,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
          \x20   return lastMatch\n\
          }}\n\n\
          {dfa_tables}\
+         {combined_dfa_data}\
          sealed class MatchKind {{\n\
          \x20   data class Literal(val value: String) : MatchKind()\n\
          \x20   data class DfaMatcher(val value: Dfa) : MatchKind()\n\
@@ -113,50 +309,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
          \x20   fun tokenize(): ParseResult<List<Token>> {{\n\
          \x20       val tokens = mutableListOf<Token>()\n\
          \x20       var pos = 0u\n\n\
-         \x20       while (pos < input.length.toUInt()) {{\n\
-         \x20           var bestLen = 0u\n\
-         \x20           var bestPriority = 0u\n\
-         \x20           var bestOrder: Int? = null\n\
-         \x20           var bestKind = TokenKind.Eof\n\
-         \x20           var bestSkip = false\n\n\
-         \x20           for (spec in specs) {{\n\
-         \x20               val matched = when (spec.matcher) {{\n\
-         \x20                   is MatchKind.Literal -> {{\n\
-         \x20                       val value = spec.matcher.value\n\
-         \x20                       if (input.regionMatches(pos.toInt(), value, 0, value.length)) {{\n\
-         \x20                           value.length.toUInt()\n\
-         \x20                       }} else {{\n\
-         \x20                           null\n\
-         \x20                       }}\n\
-         \x20                   }}\n\
-         \x20                   is MatchKind.DfaMatcher -> matchDfa(spec.matcher.value, input, pos)\n\
-         \x20               }}\n\n\
-         \x20               if (matched != null) {{\n\
-         \x20                   if (matched == 0u) continue\n\n\
-         \x20                   val better = matched > bestLen\n\
-         \x20                       || (matched == bestLen && spec.priority > bestPriority)\n\
-         \x20                       || (matched == bestLen && spec.priority == bestPriority && (bestOrder == null || spec.order < bestOrder))\n\n\
-         \x20                   if (better) {{\n\
-         \x20                       bestLen = matched\n\
-         \x20                       bestPriority = spec.priority\n\
-         \x20                       bestOrder = spec.order\n\
-         \x20                       bestKind = spec.kind\n\
-         \x20                       bestSkip = spec.skip\n\
-         \x20                   }}\n\
-         \x20               }}\n\
-         \x20           }}\n\n\
-         \x20           if (bestLen == 0u) {{\n\
-         \x20               return ParseResult.Err(ParseError(\n\
-         \x20                   \"unexpected character '${{input[pos.toInt()]}}'\",\n\
-         \x20                   Span(pos, pos + 1u),\n\
-         \x20               ))\n\
-         \x20           }}\n\n\
-         \x20           if (!bestSkip) {{\n\
-         \x20               val text = input.substring(pos.toInt(), (pos + bestLen).toInt())\n\
-         \x20               tokens.add(Token(bestKind, text, pos, pos + bestLen))\n\
-         \x20           }}\n\
-         \x20           pos += bestLen\n\
-         \x20       }}\n\n\
+         {tokenize_body}\n\n\
          \x20       tokens.add(Token(TokenKind.Eof, \"\", pos, pos))\n\
          \x20       return ParseResult.Ok(tokens)\n\
          \x20   }}\n\

@@ -152,6 +152,15 @@ pub struct Lexicon {
     pub match_policy: MatchPolicy,
     pub terminals: Vec<TerminalDef>,
     pub skip: Vec<String>,
+    /// Merged DFA for all regex terminals. When present, the lexer walks this
+    /// single DFA instead of each terminal's individual DFA. The pattern index
+    /// from an accept state maps to `terminals` via `combined_dfa_terminal_map`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combined_dfa: Option<CombinedDfa>,
+    /// Maps a pattern index in `combined_dfa` to an index into `terminals`.
+    /// Only defined when `combined_dfa` is `Some`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub combined_dfa_terminal_map: Vec<u32>,
 }
 
 impl Lexicon {
@@ -170,6 +179,8 @@ impl Lexicon {
             },
             terminals: Vec::new(),
             skip: Vec::new(),
+            combined_dfa: None,
+            combined_dfa_terminal_map: Vec::new(),
         }
     }
 }
@@ -237,6 +248,48 @@ pub struct Dfa {
     /// This enables O(1) accept-state checks in the hot loop instead of
     /// O(n) linear scans over `accept_states`.
     pub accept_table: Vec<u8>,
+}
+
+/// A combined DFA that matches multiple regex patterns simultaneously.
+///
+/// Instead of running one DFA per regex terminal, all regex terminals are
+/// compiled into a single DFA. Each accepting state encodes the set of pattern
+/// indices that matched (resolving to terminal indices via
+/// `combined_dfa_terminal_map`). The lexer hot loop walks this DFA once per
+/// position, then checks which specific patterns matched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombinedDfa {
+    /// Logical state id where matching begins.
+    pub start_state: u32,
+    /// Logical state id used for transitions not explicitly listed.
+    pub dead_state: u32,
+    /// Number of byte equivalence classes.
+    pub class_count: u32,
+    /// 256-element map from input byte to equivalence class.
+    pub byte_classes: Vec<u8>,
+    /// Flattened transition table with row-major layout
+    /// `transitions[state * class_count + class] -> target_state`.
+    pub transitions: Vec<u32>,
+    /// Flat array of pattern indices for all accept states, concatenated.
+    /// Index into this via `state_accept_offsets`.
+    pub accept_patterns: Vec<u32>,
+    /// Offset table, length = num_states + 1.
+    /// Patterns for state S are at
+    /// `accept_patterns[offsets[S]..offsets[S + 1]]`.
+    pub state_accept_offsets: Vec<u32>,
+    /// Total number of regex patterns compiled into this DFA.
+    pub pattern_count: u32,
+}
+
+impl CombinedDfa {
+    /// Return the slice of pattern indices that accept at the given state,
+    /// or an empty slice if the state is not accepting.
+    pub fn patterns_at(&self, state: u32) -> &[u32] {
+        let s = state as usize;
+        let lo = self.state_accept_offsets[s] as usize;
+        let hi = self.state_accept_offsets[s + 1] as usize;
+        &self.accept_patterns[lo..hi]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
