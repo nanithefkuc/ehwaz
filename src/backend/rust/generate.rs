@@ -3,7 +3,9 @@ use crate::backend::rust::ast::{self, AST_REGION_END, AST_REGION_START};
 use crate::backend::rust::cst::{self, CST_REGION_END, CST_REGION_START};
 use crate::backend::rust::lexer::{self, LEXER_REGION_END, LEXER_REGION_START};
 use crate::backend::rust::parser::{self, PARSER_REGION_END, PARSER_REGION_START};
-use crate::backend::rust::token::{self, TOKENS_REGION_END, TOKENS_REGION_START};
+use crate::backend::rust::token::{
+    self, NODE_KIND_REGION_END, NODE_KIND_REGION_START, TOKENS_REGION_END, TOKENS_REGION_START,
+};
 use crate::canonical::ir::IrDocument;
 use crate::util::fingerprint::fingerprint_str;
 
@@ -41,6 +43,7 @@ impl RustBackend {
     pub fn generate(&self, ir: &IrDocument) -> GeneratedRustFile {
         let _ = self.keep_trivia; // controls trivia in generated AST (future: filter in cst_to_ast)
         let terminal_map = token::build_terminal_map(ir);
+        let node_kind_map = token::build_node_kind_map(ir, &terminal_map);
         let mut sections = Vec::new();
 
         let tokens_section = token::generate_tokens_section(ir, &terminal_map);
@@ -49,6 +52,14 @@ impl RustBackend {
             TOKENS_REGION_START.to_string(),
             TOKENS_REGION_END.to_string(),
             tokens_section,
+        ));
+
+        let node_kind_section = token::generate_node_kind_section(&node_kind_map, &terminal_map);
+        sections.push((
+            "node_kind".to_string(),
+            NODE_KIND_REGION_START.to_string(),
+            NODE_KIND_REGION_END.to_string(),
+            node_kind_section,
         ));
 
         let lexer_section = lexer::generate_lexer_section(ir, &terminal_map);
