@@ -57,6 +57,10 @@ impl Lowerer {
             collapse_adjacent_cst_nodes(&mut units);
         }
 
+        if run_passes {
+            inline_trivial_rules(&mut units);
+        }
+
         for unit in &mut units {
             unit.fingerprint = fingerprint_ops(&unit.body);
         }
@@ -461,6 +465,118 @@ fn contains_op(ops: &[ParserOp], target: &str) -> bool {
     false
 }
 
+/// L5: inline trivial wrapper rules into their sole caller.
+///
+/// A rule is eligible when it has exactly one incoming call site and its body is
+/// `[start_node, <flat ops...>, finish_node]` where the flat ops contain no
+/// `choice`, `start_field`, or `finish_field`. When inlined, the callee's
+/// `start_node`/`finish_node` are dropped and its inner ops are spliced into the
+/// caller at the call site.
+fn inline_trivial_rules(units: &mut Vec<ParserUnit>) {
+    loop {
+        let incoming_calls = build_incoming_call_counts(units);
+        let mut inline: Option<(usize, usize)> = None;
+
+        for (callee_idx, callee) in units.iter().enumerate() {
+            let callee_rule_id = callee.rule.clone();
+
+            if incoming_calls.get(&callee_rule_id).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+
+            if callee.body.len() < 2 {
+                continue;
+            }
+            if callee.body.first().is_none_or(|op| op.op != "start_node")
+                || callee.body.last().is_none_or(|op| op.op != "finish_node")
+            {
+                continue;
+            }
+
+            let inner_ops = &callee.body[1..callee.body.len() - 1];
+            if contains_op(inner_ops, "choice")
+                || contains_op(inner_ops, "start_field")
+                || contains_op(inner_ops, "finish_field")
+            {
+                continue;
+            }
+
+            // Find the sole caller. A caller is any unit whose body contains a
+            // `call(callee_rule_id)` op (recursively). The caller must differ
+            // from the callee (no self-inlining).
+            let caller_idx = units.iter().enumerate().find(|(idx, unit)| {
+                *idx != callee_idx && contains_call(&unit.body, &callee_rule_id)
+            });
+
+            let Some((caller_idx, _)) = caller_idx else {
+                continue;
+            };
+
+            // Don't inline away the sole remaining unit.
+            if units.len() == 1 {
+                continue;
+            }
+
+            inline = Some((caller_idx, callee_idx));
+            break;
+        }
+
+        let Some((caller_idx, callee_idx)) = inline else {
+            break;
+        };
+
+        let callee_rule_id = units[callee_idx].rule.clone();
+        let callee_body = units[callee_idx].body.clone();
+        let inner_ops: Vec<ParserOp> = callee_body[1..callee_body.len() - 1].to_vec();
+
+        // Splice the callee's inner ops into the caller at the call site.
+        let caller_body = std::mem::take(&mut units[caller_idx].body);
+        units[caller_idx].body = splice_call(&caller_body, &callee_rule_id, &inner_ops);
+
+        units.remove(callee_idx);
+    }
+}
+
+/// Recursively check whether `ops` contains a `call(rule_id)` op.
+fn contains_call(ops: &[ParserOp], rule_id: &str) -> bool {
+    for op in ops {
+        if op.op == "call" && op.rule.as_deref() == Some(rule_id) {
+            return true;
+        }
+        for arm in &op.arms {
+            if contains_call(&arm.do_ops, rule_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Recursively replace the first `call(rule_id)` op with `inner_ops`, returning a
+/// new op vector. Returns `None` if no call site was found.
+fn splice_call(ops: &[ParserOp], rule_id: &str, inner_ops: &[ParserOp]) -> Vec<ParserOp> {
+    let mut out = Vec::new();
+    let mut spliced = false;
+    for op in ops {
+        if !spliced && op.op == "call" && op.rule.as_deref() == Some(rule_id) {
+            out.extend(inner_ops.iter().cloned());
+            spliced = true;
+            continue;
+        }
+        let mut rewritten = op.clone();
+        if !rewritten.arms.is_empty() {
+            for arm in &mut rewritten.arms {
+                if !spliced && contains_call(&arm.do_ops, rule_id) {
+                    arm.do_ops = splice_call(&arm.do_ops, rule_id, inner_ops);
+                    spliced = true;
+                }
+            }
+        }
+        out.push(rewritten);
+    }
+    out
+}
+
 fn fingerprint_ops(ops: &[ParserOp]) -> String {
     let mut data = String::new();
     for op in ops {
@@ -810,5 +926,81 @@ NUMBER = /[0-9]+/
             .find(|op| op.op == "error")
             .expect("error op for non-covering choice");
         assert_eq!(err_op.message.as_deref(), Some("custom message for stmt"));
+    }
+
+    #[test]
+    fn pass_l5_inlines_flat_sequence_callee_into_caller() {
+        // `inner` is a flat sequence (call + optional) with a single caller; it
+        // should be inlined into `outer`, dropping `inner`'s start/finish node.
+        let source = r#"
+%grammar Test
+%start outer
+
+outer = inner
+inner = NUMBER ("," NUMBER)?
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        // `inner` unit should be gone.
+        assert!(!ir.parser.units.iter().any(|u| u.rule == "rule:Test.inner"));
+
+        let outer = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.outer")
+            .expect("outer unit missing");
+        // outer should no longer call inner; it should directly contain the
+        // match_token + optional ops that came from inner's body.
+        assert!(!outer.body.iter().any(|op| op.op == "call"));
+        assert!(outer.body.iter().any(|op| op.op == "optional"));
+    }
+
+    #[test]
+    fn pass_l5_inlines_expression_chain() {
+        // Mirrors the JavaScript fixture's `expr = assign_expr` chain (without
+        // the recursive tail, which would make `assign_expr` multi-call and thus
+        // ineligible). `expr` is a pure wrapper around `assign_expr`; `assign_expr`
+        // is a flat sequence (call + optional). After L5, `assign_expr` should be
+        // inlined into `expr`, and `expr`'s body should directly contain
+        // `assign_expr`'s ops.
+        let source = r#"
+%grammar Test
+%start expr
+
+expr = assign_expr
+assign_expr = logic_or_expr ("=")?
+logic_or_expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        assert!(
+            !ir.parser
+                .units
+                .iter()
+                .any(|u| u.rule == "rule:Test.assign_expr")
+        );
+
+        let expr = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+        // expr should no longer call assign_expr; it should directly contain
+        // the optional tail from assign_expr and (after further inlining of
+        // logic_or_expr) a match_token for NUMBER.
+        assert!(
+            !expr
+                .body
+                .iter()
+                .any(|op| op.op == "call" && op.rule.as_deref() == Some("rule:Test.assign_expr"))
+        );
+        assert!(expr.body.iter().any(|op| op.op == "optional"));
+        assert!(expr.body.iter().any(|op| op.op == "match_token"));
     }
 }
