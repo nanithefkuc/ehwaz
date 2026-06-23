@@ -2,7 +2,9 @@ use crate::backend::kotlin::ast::{self, AST_REGION_END, AST_REGION_START};
 use crate::backend::kotlin::cst::{self, CST_REGION_END, CST_REGION_START};
 use crate::backend::kotlin::lexer::{self, LEXER_REGION_END, LEXER_REGION_START};
 use crate::backend::kotlin::parser::{self, PARSER_REGION_END, PARSER_REGION_START};
-use crate::backend::kotlin::token::{self, TOKENS_REGION_END, TOKENS_REGION_START};
+use crate::backend::kotlin::token::{
+    self, NODE_KIND_REGION_END, NODE_KIND_REGION_START, TOKENS_REGION_END, TOKENS_REGION_START,
+};
 use crate::backend::manifest::GeneratedRegion;
 use crate::canonical::ir::IrDocument;
 use crate::util::fingerprint::fingerprint_str;
@@ -34,6 +36,7 @@ impl KotlinBackend {
     pub fn generate(&self, ir: &IrDocument) -> GeneratedKotlinFile {
         let _ = self.keep_trivia; // --keep-trivia flag for trivia in AST
         let terminal_map = token::build_terminal_map(ir);
+        let node_kind_map = token::build_node_kind_map(ir, &terminal_map);
         let mut sections = Vec::new();
 
         let tokens_section = token::generate_tokens_section(ir, &terminal_map);
@@ -42,6 +45,14 @@ impl KotlinBackend {
             TOKENS_REGION_START.to_string(),
             TOKENS_REGION_END.to_string(),
             tokens_section,
+        ));
+
+        let node_kind_section = token::generate_node_kind_section(&node_kind_map, &terminal_map);
+        sections.push((
+            "node_kind".to_string(),
+            NODE_KIND_REGION_START.to_string(),
+            NODE_KIND_REGION_END.to_string(),
+            node_kind_section,
         ));
 
         let lexer_section = lexer::generate_lexer_section(ir, &terminal_map);
@@ -60,7 +71,7 @@ impl KotlinBackend {
             cst_section,
         ));
 
-        let ast_section = ast::generate_ast_section(ir);
+        let ast_section = ast::generate_ast_section(ir, &node_kind_map);
         sections.push((
             "ast".to_string(),
             AST_REGION_START.to_string(),
@@ -72,6 +83,7 @@ impl KotlinBackend {
         let parser_section = parser::generate_parser_section(
             ir,
             &terminal_map,
+            &node_kind_map,
             &self.entry_override,
             self.lib_mode,
             &rule_method_map,
