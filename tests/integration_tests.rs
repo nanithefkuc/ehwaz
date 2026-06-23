@@ -134,12 +134,16 @@ fn run_kotlin_harness(parser_path: &Path, payload: &str, with_ast: bool) -> Stri
 fun serializeCst(cst: Cst, input: String): String {
     fun serializeNode(cst: Cst, id: NodeId): String {
         val node = cst.node(id)
-        if (node.token != null) {
-            val text = node.token.text(input).replace("\\", "\\\\").replace("\"", "\\\"")
-            return "{\"kind\":\"${node.kind}\",\"text\":\"$text\"}"
+        when (val d = node.data) {
+            is CstNodeData.Leaf -> {
+                val text = d.token.text(input).replace("\\", "\\\\").replace("\"", "\\\"")
+                return "{\"kind\":\"${d.token.kind.asStr()}\",\"text\":\"$text\"}"
+            }
+            is CstNodeData.Branch -> {
+                val children = cst.children(id).map { serializeNode(cst, it) }.joinToString(",")
+                return "{\"kind\":\"${node.kind.asStr()}\",\"children\":[$children]}"
+            }
         }
-        val children = cst.children(id).map { serializeNode(cst, it) }.joinToString(",")
-        return "{\"kind\":\"${node.kind}\",\"children\":[$children]}"
     }
     return serializeNode(cst, cst.root)
 }
@@ -166,6 +170,7 @@ fun serializeAst(ast: AstNode?): String {
     let main_source = format!(
         "import com.ehwaz.generated.Parser\n\
          import com.ehwaz.generated.Cst\n\
+         import com.ehwaz.generated.CstNodeData\n\
          import com.ehwaz.generated.NodeId\n\
          import com.ehwaz.generated.ParseResult\n\
          import com.ehwaz.generated.getOrElse\n\
