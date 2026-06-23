@@ -89,6 +89,7 @@ impl RustBackend {
         let parser_section = parser::generate_parser_section(
             ir,
             &terminal_map,
+            &node_kind_map,
             &self.entry_override,
             self.lib_mode,
             self.keep_trivia,

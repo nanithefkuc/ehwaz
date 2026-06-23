@@ -14,6 +14,7 @@ pub const PARSER_REGION_END: &str = "// <ehwaz:region parser:end>";
 pub fn generate_parser_section(
     ir: &IrDocument,
     terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
     entry_override: &Option<String>,
     lib_mode: bool,
     keep_trivia: bool,
@@ -41,12 +42,17 @@ pub fn generate_parser_section(
             let method_ident = syn::Ident::new(method, proc_macro2::Span::call_site());
             let impl_ident =
                 syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
-            let rule_label = &unit.rule;
+            let rule_name = unit.rule.split('.').next_back().unwrap_or(&unit.rule);
+            let node_kind = node_kind_map
+                .get(rule_name)
+                .cloned()
+                .unwrap_or_else(|| "NodeKind".to_string());
+            let node_kind_ident = syn::Ident::new(&node_kind, proc_macro2::Span::call_site());
             quote! {
                 pub fn #method_ident(&mut self) -> ParseResult<Cst<'a>> {
                     self.reset_cst();
                     self.#impl_ident()?;
-                    self.take_root(#rule_label)
+                    self.take_root(#node_kind_ident)
                 }
             }
         })
@@ -65,6 +71,7 @@ pub fn generate_parser_section(
             let body = emit_ops(
                 &unit.body,
                 terminal_map,
+                node_kind_map,
                 &rule_method_map,
                 ir.parser.strategy.lookahead_k as usize,
             );
@@ -77,7 +84,13 @@ pub fn generate_parser_section(
         })
         .collect();
 
-    let entry_fn = generate_entry_fn_tokens(entry_override, lib_mode, ir, &rule_method_map);
+    let entry_fn = generate_entry_fn_tokens(
+        entry_override,
+        lib_mode,
+        ir,
+        &rule_method_map,
+        node_kind_map,
+    );
 
     let wrapper_str: String = wrapper_methods
         .iter()
@@ -100,7 +113,7 @@ pub fn generate_parser_section(
     writeln!(s, "    nodes: Vec<CstNode<'a>>,").unwrap();
     writeln!(s, "    child_indices: Vec<u32>,").unwrap();
     writeln!(s, "    pending: Vec<u32>,").unwrap();
-    writeln!(s, "    open: Vec<(&'static str, u32)>,").unwrap();
+    writeln!(s, "    open: Vec<(NodeKind, u32)>,").unwrap();
     writeln!(s, "    field_stack: Vec<(&'static str, u32)>,").unwrap();
     // Per-node field frames. Each `start_node` pushes a fresh frame; each
     // `finish_field` appends (name, children) into the top frame; `finish_node`
@@ -272,7 +285,7 @@ pub fn generate_parser_section(
         writeln!(s, "            if !self.open.is_empty() {{").unwrap();
         writeln!(
             s,
-            "                let id = self.push_node(CstNode::leaf(t));"
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(t.kind), t));"
         )
         .unwrap();
         writeln!(s, "                self.pending.push(id);").unwrap();
@@ -315,7 +328,7 @@ pub fn generate_parser_section(
     writeln!(s, "    fn bump(&mut self) -> Token<'a> {{ let token = self.tokens[self.position]; self.position += 1; token }}").unwrap();
     writeln!(s, "    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{ let id = self.nodes.len() as u32; self.nodes.push(node); id }}").unwrap();
     writeln!(s).unwrap();
-    writeln!(s, "    fn start_node(&mut self, kind: &'static str) {{ self.open.push((kind, self.pending.len() as u32)); self.field_frames.push(Vec::new()); }}").unwrap();
+    writeln!(s, "    fn start_node(&mut self, kind: NodeKind) {{ self.open.push((kind, self.pending.len() as u32)); self.field_frames.push(Vec::new()); }}").unwrap();
     writeln!(s).unwrap();
     writeln!(s, "    fn finish_node(&mut self) -> ParseResult<()> {{").unwrap();
     writeln!(
@@ -356,9 +369,11 @@ pub fn generate_parser_section(
         "        let frame = self.field_frames.pop().expect(\"field frame missing; finish_node without start_node\");"
     )
     .unwrap();
-    writeln!(s, "        let mut node = CstNode::branch(kind);").unwrap();
-    writeln!(s, "        node.children_start = children_start;").unwrap();
-    writeln!(s, "        node.children_len = children_len;").unwrap();
+    writeln!(
+        s,
+        "        let node = CstNode::branch(kind, children_start, children_len);"
+    )
+    .unwrap();
     writeln!(s, "        let id = self.push_node(node);").unwrap();
     writeln!(s, "        if !frame.is_empty() {{").unwrap();
     writeln!(
@@ -393,7 +408,7 @@ pub fn generate_parser_section(
         writeln!(s, "            if !self.open.is_empty() {{").unwrap();
         writeln!(
             s,
-            "                let id = self.push_node(CstNode::leaf(current));"
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(current.kind), current));"
         )
         .unwrap();
         writeln!(s, "                self.pending.push(id);").unwrap();
@@ -420,7 +435,7 @@ pub fn generate_parser_section(
         writeln!(s, "            if !self.open.is_empty() {{").unwrap();
         writeln!(
             s,
-            "                let id = self.push_node(CstNode::leaf(consumed));"
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(consumed.kind), consumed));"
         )
         .unwrap();
         writeln!(s, "                self.pending.push(id);").unwrap();
@@ -452,7 +467,7 @@ pub fn generate_parser_section(
     writeln!(s).unwrap();
     writeln!(
         s,
-        "    fn take_root(&mut self, fallback_kind: &'static str) -> ParseResult<Cst<'a>> {{"
+        "    fn take_root(&mut self, fallback_kind: NodeKind) -> ParseResult<Cst<'a>> {{"
     )
     .unwrap();
     writeln!(
@@ -464,7 +479,7 @@ pub fn generate_parser_section(
     writeln!(s, "        }} else {{").unwrap();
     writeln!(
         s,
-        "            NodeId(self.push_node(CstNode::branch(fallback_kind)))"
+        "            NodeId(self.push_node(CstNode::branch(fallback_kind, 0, 0)))"
     )
     .unwrap();
     writeln!(s, "        }};").unwrap();
@@ -498,6 +513,7 @@ fn generate_entry_fn_tokens(
     lib_mode: bool,
     ir: &IrDocument,
     rule_method_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
 ) -> TokenStream {
     if lib_mode {
         return TokenStream::new();
@@ -527,6 +543,21 @@ fn generate_entry_fn_tokens(
         proc_macro2::Span::call_site(),
     );
 
+    let entry_rule_name = entry_rule_id
+        .rsplit_once('.')
+        .map(|(_, n)| n)
+        .unwrap_or_else(|| {
+            entry_rule_id
+                .rsplit_once(':')
+                .map(|(_, n)| n)
+                .unwrap_or(entry_rule_id.as_str())
+        });
+    let entry_node_kind = node_kind_map
+        .get(entry_rule_name)
+        .cloned()
+        .unwrap_or_else(|| "NodeKind".to_string());
+    let entry_node_kind_ident = syn::Ident::new(&entry_node_kind, proc_macro2::Span::call_site());
+
     quote! {
         pub fn parse(&mut self) -> ParseResult<Cst<'a>> {
             self.reset_cst();
@@ -539,7 +570,7 @@ fn generate_entry_fn_tokens(
                     token.span.end,
                 ));
             }
-            self.take_root(#entry_rule_id)
+            self.take_root(#entry_node_kind_ident)
         }
     }
 }
@@ -565,6 +596,7 @@ fn snake_case_rule_name(rule_id: &str) -> String {
 fn emit_ops(
     ops: &[ParserOp],
     terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
     rule_method_map: &BTreeMap<String, String>,
     lookahead_k: usize,
 ) -> TokenStream {
@@ -584,6 +616,7 @@ fn emit_ops(
                 op,
                 fallback,
                 terminal_map,
+                node_kind_map,
                 rule_method_map,
                 lookahead_k,
             ));
@@ -594,6 +627,7 @@ fn emit_ops(
         stmts.push(emit_single_op(
             op,
             terminal_map,
+            node_kind_map,
             rule_method_map,
             lookahead_k,
         ));
@@ -606,13 +640,19 @@ fn emit_ops(
 fn emit_single_op(
     op: &ParserOp,
     terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
     rule_method_map: &BTreeMap<String, String>,
     lookahead_k: usize,
 ) -> TokenStream {
     match op.op.as_str() {
         "start_node" => {
             let node = op.node.as_deref().unwrap_or("node");
-            quote! { self.start_node(#node); }
+            if let Some(variant) = node_kind_map.get(node) {
+                let kind_ident = syn::Ident::new(variant, proc_macro2::Span::call_site());
+                quote! { self.start_node(NodeKind::#kind_ident); }
+            } else {
+                quote! { return Err(self.parse_error("unknown node kind in start_node")); }
+            }
         }
         "finish_node" => {
             quote! { self.finish_node()?; }
@@ -647,8 +687,20 @@ fn emit_single_op(
                 quote! { return Err(self.parse_error("unknown rule in call")); }
             }
         }
-        "optional" => emit_optional_op(op, terminal_map, rule_method_map, lookahead_k),
-        "repeat" => emit_repeat_op(op, terminal_map, rule_method_map, lookahead_k),
+        "optional" => emit_optional_op(
+            op,
+            terminal_map,
+            node_kind_map,
+            rule_method_map,
+            lookahead_k,
+        ),
+        "repeat" => emit_repeat_op(
+            op,
+            terminal_map,
+            node_kind_map,
+            rule_method_map,
+            lookahead_k,
+        ),
         "error" => {
             let message = op.message.as_deref().unwrap_or("parse error");
             quote! { return Err(self.parse_error(#message)); }
@@ -685,6 +737,7 @@ fn emit_choice_op(
     op: &ParserOp,
     fallback_error: Option<&ParserOp>,
     terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
     rule_method_map: &BTreeMap<String, String>,
     lookahead_k: usize,
 ) -> TokenStream {
@@ -740,7 +793,7 @@ fn emit_choice_op(
                     let __t = self.tokens[self.position];
                     self.position += 1;
                     if !self.open.is_empty() {
-                        let id = self.push_node(CstNode::leaf(__t));
+                        let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(__t.kind), __t));
                         self.pending.push(id);
                     }
                 }
@@ -778,7 +831,13 @@ fn emit_choice_op(
                     quote! { TokenKind::#ident }
                 })
                 .collect();
-            let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
+            let body = emit_ops(
+                &arm.do_ops,
+                terminal_map,
+                node_kind_map,
+                rule_method_map,
+                lookahead_k,
+            );
             match_arms.push(quote! {
                 #(#patterns)|* => {
                     #body
@@ -815,7 +874,13 @@ fn emit_choice_op(
         } else {
             lookahead_condition_tokens(&arm.when, terminal_map, lookahead_k)
         };
-        let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
+        let body = emit_ops(
+            &arm.do_ops,
+            terminal_map,
+            node_kind_map,
+            rule_method_map,
+            lookahead_k,
+        );
         arms.push(quote! {
             if #condition {
                 #body
@@ -851,6 +916,7 @@ fn emit_choice_op(
 fn emit_optional_op(
     op: &ParserOp,
     terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
     rule_method_map: &BTreeMap<String, String>,
     lookahead_k: usize,
 ) -> TokenStream {
@@ -896,7 +962,13 @@ fn emit_optional_op(
     };
 
     let body = if let Some(arm) = op.arms.first() {
-        emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
+        emit_ops(
+            &arm.do_ops,
+            terminal_map,
+            node_kind_map,
+            rule_method_map,
+            lookahead_k,
+        )
     } else {
         TokenStream::new()
     };
@@ -912,6 +984,7 @@ fn emit_optional_op(
 fn emit_repeat_op(
     op: &ParserOp,
     terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
     rule_method_map: &BTreeMap<String, String>,
     lookahead_k: usize,
 ) -> TokenStream {
@@ -965,7 +1038,13 @@ fn emit_repeat_op(
     };
 
     let body = if let Some(arm) = op.arms.first() {
-        emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
+        emit_ops(
+            &arm.do_ops,
+            terminal_map,
+            node_kind_map,
+            rule_method_map,
+            lookahead_k,
+        )
     } else {
         TokenStream::new()
     };
@@ -1142,6 +1221,13 @@ mod tests {
         map
     }
 
+    fn make_node_kind_map(
+        ir: &IrDocument,
+        terminal_map: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        crate::backend::rust::token::build_node_kind_map(ir, terminal_map)
+    }
+
     #[test]
     fn snake_case_rule_name_extracts_tail() {
         assert_eq!(snake_case_rule_name("rule:Test.expr"), "expr");
@@ -1173,7 +1259,8 @@ mod tests {
     fn generate_parser_section_includes_core_types() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, false, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
         assert!(section.contains("pub struct Parser"));
         assert!(section.contains("pub fn from_source"));
@@ -1196,7 +1283,8 @@ mod tests {
     fn generate_parser_section_includes_parse_entry() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, false, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
         assert!(section.contains("pub fn parse(&mut self)"));
     }
@@ -1205,7 +1293,8 @@ mod tests {
     fn generate_parser_section_omits_parse_entry_in_lib_mode() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, true, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, true, false);
 
         assert!(!section.contains("pub fn parse(&mut self)"));
     }
@@ -1214,7 +1303,8 @@ mod tests {
     fn generate_parser_section_omits_parse_entry_when_no_start() {
         let ir = lower("%grammar Test; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, false, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
         assert!(!section.contains("pub fn parse(&mut self)"));
     }
@@ -1223,8 +1313,15 @@ mod tests {
     fn generate_parser_section_uses_entry_override() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
-        let section =
-            generate_parser_section(&ir, &map, &Some("rule:Test.expr".to_string()), false, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(
+            &ir,
+            &map,
+            &nkm,
+            &Some("rule:Test.expr".to_string()),
+            false,
+            false,
+        );
 
         assert!(section.contains("pub fn parse(&mut self)"));
     }
@@ -1236,7 +1333,8 @@ mod tests {
             terminal.trivia = true;
         }
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, false, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
         assert!(section.contains("fn is_trivia"));
         assert!(section.contains("fn skip_trivia"));
@@ -1246,7 +1344,8 @@ mod tests {
     fn generate_parser_section_includes_keep_trivia_constant() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, false, true);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, true);
 
         assert!(section.contains("pub const KEEP_TRIVIA: bool = true"));
     }
@@ -1260,7 +1359,8 @@ mod tests {
             allow_trailing: true,
         });
         let map = make_terminal_map(&ir);
-        let section = generate_parser_section(&ir, &map, &None, false, false);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
         // List metadata is emitted as comments which are stripped by prettyplease.
         // We just verify the section is generated without panicking.
@@ -1271,11 +1371,13 @@ mod tests {
     fn emit_ops_handles_start_node() {
         let ops = vec![ParserOp::start_node("test_node")];
         let map = BTreeMap::new();
+        let mut nkm = BTreeMap::new();
+        nkm.insert("test_node".to_string(), "TestNode".to_string());
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &nkm, &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("start_node"));
-        assert!(s.contains("test_node"));
+        assert!(s.contains("NodeKind :: TestNode"));
     }
 
     #[test]
@@ -1283,7 +1385,7 @@ mod tests {
         let ops = vec![ParserOp::finish_node()];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("finish_node"));
     }
@@ -1293,7 +1395,7 @@ mod tests {
         let ops = vec![ParserOp::emit_token("term:Test.NUMBER")];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("emit_token"));
     }
@@ -1304,7 +1406,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("term:Test.NUMBER".to_string(), "Number".to_string());
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("expect"));
         assert!(s.contains("Number"));
@@ -1315,7 +1417,7 @@ mod tests {
         let ops = vec![ParserOp::expect("term:Test.UNKNOWN")];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("unknown terminal in expect"));
     }
@@ -1326,7 +1428,7 @@ mod tests {
         let map = BTreeMap::new();
         let mut rule_map = BTreeMap::new();
         rule_map.insert("rule:Test.expr".to_string(), "parse_expr".to_string());
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("parse_expr_impl"));
     }
@@ -1336,7 +1438,7 @@ mod tests {
         let ops = vec![ParserOp::call("rule:Test.UNKNOWN")];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("unknown rule in call"));
     }
@@ -1346,7 +1448,7 @@ mod tests {
         let ops = vec![ParserOp::error(vec![], "custom error")];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("custom error"));
     }
@@ -1357,7 +1459,7 @@ mod tests {
         let ops = vec![op, ParserOp::error(vec![], "fallback")];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("else"));
         assert!(s.contains("fallback"));
@@ -1369,7 +1471,7 @@ mod tests {
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("unreachable"));
     }
@@ -1380,7 +1482,7 @@ mod tests {
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("if"));
     }
@@ -1391,7 +1493,7 @@ mod tests {
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("while"));
     }
@@ -1402,7 +1504,7 @@ mod tests {
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("at least 2 repetitions"));
     }
@@ -1413,7 +1515,7 @@ mod tests {
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("repeat_count < 3"));
     }
@@ -1425,7 +1527,7 @@ mod tests {
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_ops(&ops, &map, &rule_map, 1);
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         // The unsupported op generates a comment which is stripped by quote!.
         // We just verify that the function doesn't panic and returns something.
@@ -1512,7 +1614,7 @@ mod tests {
     fn generate_entry_fn_tokens_returns_empty_in_lib_mode() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = build_rule_method_map(&ir);
-        let result = generate_entry_fn_tokens(&None, true, &ir, &map);
+        let result = generate_entry_fn_tokens(&None, true, &ir, &map, &BTreeMap::new());
         assert_eq!(result.to_string(), "");
     }
 
@@ -1520,7 +1622,7 @@ mod tests {
     fn generate_entry_fn_tokens_returns_empty_when_no_entry() {
         let ir = lower("%grammar Test; NUMBER = /[0-9]+/;");
         let map = build_rule_method_map(&ir);
-        let result = generate_entry_fn_tokens(&None, false, &ir, &map);
+        let result = generate_entry_fn_tokens(&None, false, &ir, &map, &BTreeMap::new());
         assert_eq!(result.to_string(), "");
     }
 
@@ -1528,7 +1630,7 @@ mod tests {
     fn generate_entry_fn_tokens_returns_empty_when_entry_not_in_map() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = BTreeMap::new();
-        let result = generate_entry_fn_tokens(&None, false, &ir, &map);
+        let result = generate_entry_fn_tokens(&None, false, &ir, &map, &BTreeMap::new());
         assert_eq!(result.to_string(), "");
     }
 
@@ -1536,8 +1638,13 @@ mod tests {
     fn generate_entry_fn_tokens_generates_parse_with_entry_override() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = build_rule_method_map(&ir);
-        let result =
-            generate_entry_fn_tokens(&Some("rule:Test.expr".to_string()), false, &ir, &map);
+        let result = generate_entry_fn_tokens(
+            &Some("rule:Test.expr".to_string()),
+            false,
+            &ir,
+            &map,
+            &BTreeMap::new(),
+        );
         let s = result.to_string();
         assert!(s.contains("pub fn parse"));
         assert!(s.contains("trailing tokens"));
@@ -1547,7 +1654,13 @@ mod tests {
     fn generate_entry_fn_tokens_uses_short_name_override() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = build_rule_method_map(&ir);
-        let result = generate_entry_fn_tokens(&Some("expr".to_string()), false, &ir, &map);
+        let result = generate_entry_fn_tokens(
+            &Some("expr".to_string()),
+            false,
+            &ir,
+            &map,
+            &BTreeMap::new(),
+        );
         let s = result.to_string();
         assert!(s.contains("pub fn parse"));
     }
@@ -1556,7 +1669,7 @@ mod tests {
     fn generate_entry_fn_tokens_uses_start_rule_when_no_override() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = build_rule_method_map(&ir);
-        let result = generate_entry_fn_tokens(&None, false, &ir, &map);
+        let result = generate_entry_fn_tokens(&None, false, &ir, &map, &BTreeMap::new());
         let s = result.to_string();
         assert!(s.contains("pub fn parse"));
     }
@@ -1582,7 +1695,7 @@ mod tests {
         map.insert("term:Test.A".to_string(), "A".to_string());
         map.insert("term:Test.B".to_string(), "B".to_string());
         let rule_map = BTreeMap::new();
-        let result = emit_choice_op(&op, None, &map, &rule_map, 1);
+        let result = emit_choice_op(&op, None, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("match"));
         assert!(s.contains("TokenKind :: A"));
@@ -1597,7 +1710,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("term:Test.A".to_string(), "A".to_string());
         let rule_map = BTreeMap::new();
-        let result = emit_choice_op(&op, Some(&fallback), &map, &rule_map, 1);
+        let result = emit_choice_op(&op, Some(&fallback), &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("fallback message"));
     }
@@ -1607,7 +1720,7 @@ mod tests {
         let op = ParserOp::optional("decision:Test.x", vec![], vec![]);
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_optional_op(&op, &map, &rule_map, 1);
+        let result = emit_optional_op(&op, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("if"));
     }
@@ -1617,7 +1730,7 @@ mod tests {
         let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_repeat_op(&op, &map, &rule_map, 1);
+        let result = emit_repeat_op(&op, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(s.contains("while"));
         assert!(!s.contains("repeat_count <"));
@@ -1628,7 +1741,7 @@ mod tests {
         let op = ParserOp::repeat("decision:Test.x", 0, None, vec![], vec![]);
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
-        let result = emit_repeat_op(&op, &map, &rule_map, 1);
+        let result = emit_repeat_op(&op, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
         assert!(!s.contains("at least 0 repetitions"));
     }
