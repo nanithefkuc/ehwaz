@@ -379,35 +379,64 @@ pub fn generate_parser_section(
     writeln!(s, "        Ok(())").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
-    writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
-    writeln!(s).unwrap();
-    writeln!(
-        s,
-        "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
-    )
-    .unwrap();
-    writeln!(s, "        let current = *self.peek();").unwrap();
-    writeln!(s, "        if current.kind == expected {{").unwrap();
-    writeln!(s, "            let consumed = self.bump();").unwrap();
-    writeln!(s, "            if !self.open.is_empty() {{").unwrap();
-    writeln!(
-        s,
-        "                let id = self.push_node(CstNode::leaf(consumed));"
-    )
-    .unwrap();
-    writeln!(s, "                self.pending.push(id);").unwrap();
-    writeln!(s, "            }}").unwrap();
-    writeln!(s, "            Ok(consumed)").unwrap();
-    writeln!(s, "        }} else {{").unwrap();
-    writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
-    writeln!(
-        s,
-        "            Err(ParseError::new(msg, current.span.start, current.span.end))"
-    )
-    .unwrap();
-    writeln!(s, "        }}").unwrap();
-    writeln!(s, "    }}").unwrap();
-    writeln!(s).unwrap();
+    	writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
+    	    writeln!(s).unwrap();
+    	    if trivia_kinds.is_empty() {
+    	        writeln!(
+    	            s,
+    	            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        let current = self.tokens[self.position];").unwrap();
+    	        writeln!(s, "        if current.kind == expected {{").unwrap();
+    	        writeln!(s, "            self.position += 1;").unwrap();
+    	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+    	        writeln!(
+    	            s,
+    	            "                let id = self.push_node(CstNode::leaf(current));"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "                self.pending.push(id);").unwrap();
+    	        writeln!(s, "            }}").unwrap();
+    	        writeln!(s, "            Ok(current)").unwrap();
+    	        writeln!(s, "        }} else {{").unwrap();
+    	        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+    	        writeln!(
+    	            s,
+    	            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        }}").unwrap();
+    	        writeln!(s, "    }}").unwrap();
+    	    } else {
+    	        writeln!(
+    	            s,
+    	            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        let current = *self.peek();").unwrap();
+    	        writeln!(s, "        if current.kind == expected {{").unwrap();
+    	        writeln!(s, "            let consumed = self.bump();").unwrap();
+    	        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+    	        writeln!(
+    	            s,
+    	            "                let id = self.push_node(CstNode::leaf(consumed));"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "                self.pending.push(id);").unwrap();
+    	        writeln!(s, "            }}").unwrap();
+    	        writeln!(s, "            Ok(consumed)").unwrap();
+    	        writeln!(s, "        }} else {{").unwrap();
+    	        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+    	        writeln!(
+    	            s,
+    	            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+    	        )
+    	        .unwrap();
+    	        writeln!(s, "        }}").unwrap();
+    	        writeln!(s, "    }}").unwrap();
+    	    }
+    	    writeln!(s).unwrap();
     writeln!(
         s,
         "    fn parse_error(&mut self, message: &str) -> ParseError {{"

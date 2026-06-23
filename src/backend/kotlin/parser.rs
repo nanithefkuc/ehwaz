@@ -43,22 +43,58 @@ pub fn generate_parser_section(
         "    private fun currentKind(): TokenKind = tokens[position.toInt()].kind\n\n\
          \x20   private fun peek(): Token { return tokens[position.toInt()] }\n\n\
          \x20   private fun peekKind(): TokenKind = currentKind()\n\n\
-         \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
+         \x20   private fun peekKindAt(offset: Int): TokenKind {\n\
          \x20       val index = position.toInt() + offset\n\
          \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
-         \x20   }}\n\n\
+         \x20   }\n\n\
          \x20   private fun isEof(): Boolean = currentKind() == TokenKind.Eof\n"
     } else {
-        "    private fun peek(): Token {{ skipTrivia(); return tokens[position.toInt()] }}\n\n\
+        "    private fun peek(): Token { skipTrivia(); return tokens[position.toInt()] }\n\n\
          \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
-         \x20   private fun peekKindAt(offset: Int): TokenKind {{\n\
+         \x20   private fun peekKindAt(offset: Int): TokenKind {\n\
          \x20       val index = position.toInt() + offset\n\
          \x20       return if (index < tokens.size) tokens[index].kind else TokenKind.Eof\n\
-         \x20   }}\n\n\
+         \x20   }\n\n\
          \x20   private fun isEof(): Boolean = peekKind() == TokenKind.Eof\n"
     };
 
     let keep_lit = if keep_trivia { "true" } else { "false" };
+
+    let expect_code = if trivia_kinds.is_empty() {
+        "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
+	         \x20       val current = tokens[position.toInt()]\n\
+	         \x20       return if (current.kind == expected) {\n\
+	         \x20           position++\n\
+	         \x20           if (open.isNotEmpty()) {\n\
+	         \x20               val id = pushNode(CstNode(current.kind.asStr(), current))\n\
+	         \x20               pending.add(id)\n\
+	         \x20           }\n\
+	         \x20           ParseResult.Ok(current)\n\
+	         \x20       } else {\n\
+	         \x20           ParseResult.Err(ParseError(\n\
+	         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
+	         \x20               Span(current.start, current.end),\n\
+	         \x20           ))\n\
+	         \x20       }\n\
+	         \x20   }\n"
+    } else {
+        "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
+	         \x20       val current = peek()\n\
+	         \x20       return if (current.kind == expected) {\n\
+	         \x20           val consumed = bump()\n\
+	         \x20           if (open.isNotEmpty()) {\n\
+	         \x20               val id = pushNode(CstNode(consumed.kind.asStr(), consumed))\n\
+	         \x20               pending.add(id)\n\
+	         \x20           }\n\
+	         \x20           ParseResult.Ok(consumed)\n\
+	         \x20       } else {\n\
+	         \x20           ParseResult.Err(ParseError(\n\
+	         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
+	         \x20               Span(current.start, current.end),\n\
+	         \x20           ))\n\
+	         \x20       }\n\
+	         \x20   }\n"
+    };
 
     // Generate wrapper methods (public parseFoo) and impl methods (private parseFooImpl)
     let mut wrapper_methods = String::new();
@@ -180,26 +216,11 @@ pub fn generate_parser_section(
          \x20       frame.add(Pair(fieldName, children))\n\
          \x20       return ParseResult.Ok(Unit)\n\
          \x20   }}\n\n\
-         \x20   private fun emitOp(group: String) {{\n\
-         \x20       val token = peek()\n\
-         \x20       ops.add(Pair(group, token))\n\
-         \x20   }}\n\n\
-         \x20   private fun expect(expected: TokenKind): ParseResult<Token> {{\n\
-         \x20       val current = peek()\n\
-         \x20       return if (current.kind == expected) {{\n\
-         \x20           val consumed = bump()\n\
-         \x20           if (open.isNotEmpty()) {{\n\
-         \x20               val id = pushNode(CstNode(consumed.kind.asStr(), consumed))\n\
-         \x20               pending.add(id)\n\
-         \x20           }}\n\
-         \x20           ParseResult.Ok(consumed)\n\
-         \x20       }} else {{\n\
-         \x20           ParseResult.Err(ParseError(\n\
-         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
-         \x20               Span(current.start, current.end),\n\
-         \x20           ))\n\
-         \x20       }}\n\
-         \x20   }}\n\n\
+	         \x20   private fun emitOp(group: String) {{\n\
+	         \x20       val token = peek()\n\
+	         \x20       ops.add(Pair(group, token))\n\
+	         \x20   }}\n\n\
+	         {expect_code}\n\n\
          \x20   private fun parseError(message: String): ParseError {{\n\
          \x20       val token = peek()\n\
          \x20       return ParseError(message, Span(token.start, token.end))\n\
