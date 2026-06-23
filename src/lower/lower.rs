@@ -478,8 +478,9 @@ fn contains_op(ops: &[ParserOp], target: &str) -> bool {
 ///
 /// A rule is eligible when:
 /// - it has exactly one incoming call site,
-/// - its body is `[start_node, <flat ops...>, finish_node]` where the flat ops
-///   contain no `choice`, `start_field`, or `finish_field`, and
+/// - its body is `[start_node, <flat ops...>, finish_node]` (or just `<flat
+///   ops...>` when `@inline`d) where the flat ops contain no `choice`,
+///   `start_field`, or `finish_field`, and
 /// - it has no AST node with fields (those would be lost by inlining).
 ///
 /// When inlined, the callee's `start_node`/`finish_node` are dropped and its
@@ -498,16 +499,27 @@ fn inline_trivial_rules(units: &mut Vec<ParserUnit>, ast: &mut Ast) {
                 continue;
             }
 
-            if callee.body.len() < 2 {
-                continue;
-            }
-            if callee.body.first().is_none_or(|op| op.op != "start_node")
-                || callee.body.last().is_none_or(|op| op.op != "finish_node")
-            {
-                continue;
-            }
+            let callee_short_name = callee_rule_id
+                .rsplit_once('.')
+                .map(|(_, n)| n)
+                .unwrap_or(&callee_rule_id);
+            let is_inlined = ast.inlined_rules.contains(callee_short_name);
 
-            let inner_ops = &callee.body[1..callee.body.len() - 1];
+            // Determine the inner ops (between start_node/finish_node, or the
+            // whole body when @inline suppresses the wrapper).
+            let inner_ops: &[ParserOp] = if is_inlined {
+                callee.body.as_slice()
+            } else {
+                if callee.body.len() < 2 {
+                    continue;
+                }
+                if callee.body.first().is_none_or(|op| op.op != "start_node")
+                    || callee.body.last().is_none_or(|op| op.op != "finish_node")
+                {
+                    continue;
+                }
+                &callee.body[1..callee.body.len() - 1]
+            };
             if contains_op(inner_ops, "choice")
                 || contains_op(inner_ops, "start_field")
                 || contains_op(inner_ops, "finish_field")
@@ -550,8 +562,19 @@ fn inline_trivial_rules(units: &mut Vec<ParserUnit>, ast: &mut Ast) {
 
         let callee_rule_id = units[callee_idx].rule.clone();
         let caller_rule_id = units[caller_idx].rule.clone();
+        let is_inlined = {
+            let short = callee_rule_id
+                .rsplit_once('.')
+                .map(|(_, n)| n)
+                .unwrap_or(&callee_rule_id);
+            ast.inlined_rules.contains(short)
+        };
         let callee_body = units[callee_idx].body.clone();
-        let inner_ops: Vec<ParserOp> = callee_body[1..callee_body.len() - 1].to_vec();
+        let inner_ops: Vec<ParserOp> = if is_inlined {
+            callee_body
+        } else {
+            callee_body[1..callee_body.len() - 1].to_vec()
+        };
 
         // Splice the callee's inner ops into the caller at the call site.
         let caller_body = std::mem::take(&mut units[caller_idx].body);
@@ -1062,5 +1085,41 @@ NUMBER = /[0-9]+/
         );
         assert!(expr.body.iter().any(|op| op.op == "optional"));
         assert!(expr.body.iter().any(|op| op.op == "match_token"));
+    }
+
+    #[test]
+    fn pass_l5_respects_inlined_callee() {
+        // An `@inline`d callee has no start_node/finish_node wrapper; L5 should
+        // splice its body directly.
+        let source = r#"
+%grammar Test
+%start outer
+
+@inline inner
+outer = inner "," NUMBER
+inner = NUMBER NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        // `inner` is inlined away.
+        assert!(!ir.parser.units.iter().any(|u| u.rule == "rule:Test.inner"));
+
+        let outer = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.outer")
+            .expect("outer unit missing");
+        // outer should contain four match_token ops (two from inner, one for
+        // ",", one for the trailing NUMBER) — no calls.
+        assert!(!outer.body.iter().any(|op| op.op == "call"));
+        let match_count = outer
+            .body
+            .iter()
+            .filter(|op| op.op == "match_token")
+            .count();
+        assert_eq!(match_count, 4);
     }
 }
