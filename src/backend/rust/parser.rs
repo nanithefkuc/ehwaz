@@ -102,12 +102,17 @@ pub fn generate_parser_section(
     writeln!(s, "    pending: Vec<u32>,").unwrap();
     writeln!(s, "    open: Vec<(&'static str, u32)>,").unwrap();
     writeln!(s, "    field_stack: Vec<(&'static str, u32)>,").unwrap();
+    // Per-node field frames. Each `start_node` pushes a fresh frame; each
+    // `finish_field` appends (name, children) into the top frame; `finish_node`
+    // pops the frame and writes it directly to `node_fields` without filtering.
+    // This replaces the previous global `BTreeMap` + O(children × fields)
+    // filter, which was the dominant parser hot-path cost.
+    writeln!(s, "    field_frames: Vec<Vec<(&'static str, Vec<u32>)>>,").unwrap();
     writeln!(
         s,
-        "    fields: std::collections::BTreeMap<String, Vec<u32>>,"
+        "    node_fields: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, Vec<u32>>>,"
     )
     .unwrap();
-    writeln!(s, "    node_fields: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, Vec<u32>>>,").unwrap();
     writeln!(s, "    ops: Vec<(&'static str, Token<'a>)>,").unwrap();
     writeln!(s, "}}").unwrap();
     writeln!(s).unwrap();
@@ -147,7 +152,7 @@ pub fn generate_parser_section(
     writeln!(s, "            pending: Vec::new(),").unwrap();
     writeln!(s, "            open: Vec::new(),").unwrap();
     writeln!(s, "            field_stack: Vec::new(),").unwrap();
-    writeln!(s, "            fields: std::collections::BTreeMap::new(),").unwrap();
+    writeln!(s, "            field_frames: Vec::new(),").unwrap();
     writeln!(
         s,
         "            node_fields: std::collections::BTreeMap::new(),"
@@ -163,7 +168,7 @@ pub fn generate_parser_section(
     writeln!(s, "        self.pending.clear();").unwrap();
     writeln!(s, "        self.open.clear();").unwrap();
     writeln!(s, "        self.field_stack.clear();").unwrap();
-    writeln!(s, "        self.fields.clear();").unwrap();
+    writeln!(s, "        self.field_frames.clear();").unwrap();
     writeln!(s, "        self.node_fields.clear();").unwrap();
     writeln!(s, "        self.ops.clear();").unwrap();
     writeln!(s, "    }}").unwrap();
@@ -197,9 +202,10 @@ pub fn generate_parser_section(
     .unwrap();
     writeln!(
         s,
-        "        self.fields.entry(field_name.to_string()).or_default().extend(children);"
+        "        let frame = self.field_frames.last_mut().expect(\"field frame missing; finish_field without start_node\");"
     )
     .unwrap();
+    writeln!(s, "        frame.push((field_name, children));").unwrap();
     writeln!(s, "        Ok(())").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
@@ -273,7 +279,7 @@ pub fn generate_parser_section(
     writeln!(s).unwrap();
     writeln!(s, "    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{ let id = self.nodes.len() as u32; self.nodes.push(node); id }}").unwrap();
     writeln!(s).unwrap();
-    writeln!(s, "    fn start_node(&mut self, kind: &'static str) {{ self.open.push((kind, self.pending.len() as u32)); }}").unwrap();
+    writeln!(s, "    fn start_node(&mut self, kind: &'static str) {{ self.open.push((kind, self.pending.len() as u32)); self.field_frames.push(Vec::new()); }}").unwrap();
     writeln!(s).unwrap();
     writeln!(s, "    fn finish_node(&mut self) -> ParseResult<()> {{").unwrap();
     writeln!(
@@ -304,41 +310,34 @@ pub fn generate_parser_section(
         "        let children_len = (self.pending.len() - mark) as u32;"
     )
     .unwrap();
+    writeln!(s, "        self.pending.truncate(mark);").unwrap();
+    // Pop the field frame for this node. Every entry in the frame was produced
+    // by a `finish_field` lexically nested inside this node, so no filtering
+    // against `children` is needed — a major win over the previous O(children
+    // × fields) scan.
     writeln!(
         s,
-        "        let children: Vec<u32> = self.pending[mark..].to_vec();"
+        "        let frame = self.field_frames.pop().expect(\"field frame missing; finish_node without start_node\");"
     )
     .unwrap();
-    writeln!(s, "        self.pending.truncate(mark);").unwrap();
     writeln!(s, "        let mut node = CstNode::branch(kind);").unwrap();
     writeln!(s, "        node.children_start = children_start;").unwrap();
     writeln!(s, "        node.children_len = children_len;").unwrap();
     writeln!(s, "        let id = self.push_node(node);").unwrap();
-    writeln!(s, "        if !self.fields.is_empty() {{").unwrap();
+    writeln!(s, "        if !frame.is_empty() {{").unwrap();
     writeln!(
         s,
         "            let mut nf = std::collections::BTreeMap::new();"
     )
     .unwrap();
-    writeln!(s, "            for (fname, cids) in &self.fields {{").unwrap();
+    writeln!(s, "            for (fname, cids) in frame {{").unwrap();
     writeln!(
         s,
-        "                let filtered: Vec<u32> = cids.iter().filter(|&&cid| {{"
-    )
-    .unwrap();
-    writeln!(s, "                    children.contains(&cid)").unwrap();
-    writeln!(s, "                }}).copied().collect();").unwrap();
-    writeln!(
-        s,
-        "                if !filtered.is_empty() {{ nf.insert(fname.clone(), filtered); }}"
+        "                nf.entry(fname.to_string()).or_insert_with(Vec::new).extend(cids);"
     )
     .unwrap();
     writeln!(s, "            }}").unwrap();
-    writeln!(
-        s,
-        "            if !nf.is_empty() {{ self.node_fields.insert(id, nf); }}"
-    )
-    .unwrap();
+    writeln!(s, "            self.node_fields.insert(id, nf);").unwrap();
     writeln!(s, "        }}").unwrap();
     writeln!(s, "        self.pending.push(id);").unwrap();
     writeln!(s, "        Ok(())").unwrap();
