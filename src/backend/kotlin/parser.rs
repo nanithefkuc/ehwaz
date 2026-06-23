@@ -400,10 +400,37 @@ fn emit_choice_op(
         .or(op.message.as_deref())
         .unwrap_or("no viable alternative");
 
+    let decision_k = op
+        .arms
+        .iter()
+        .flat_map(|arm| arm.when.iter().map(|t| t.len()))
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+
+    let cache_decl = if decision_k == 0 {
+        String::new()
+    } else if decision_k == 1 {
+        "        val __k = peekKind()\n".to_string()
+    } else {
+        let mut ds = String::new();
+        for o in 0..decision_k {
+            ds.push_str(&format!("        val __k{} = peekKindAt({})\n", o, o));
+        }
+        ds
+    };
+
     let mut out = String::new();
+    if !cache_decl.is_empty() {
+        out.push_str(&cache_decl);
+    }
 
     for (i, arm) in op.arms.iter().enumerate() {
-        let condition = lookahead_condition(&arm.when, terminal_map, lookahead_k);
+        let condition = if decision_k > 0 {
+            lookahead_condition_with(&arm.when, terminal_map, lookahead_k, true)
+        } else {
+            lookahead_condition(&arm.when, terminal_map, lookahead_k)
+        };
         let body = emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k);
 
         if i == 0 {
@@ -432,17 +459,43 @@ fn emit_optional_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let condition = lookahead_condition(&when, terminal_map, lookahead_k);
+    let decision_k = when
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+    let cache_decl = if decision_k == 0 {
+        String::new()
+    } else if decision_k == 1 {
+        "        val __k = peekKind()\n".to_string()
+    } else {
+        let mut ds = String::new();
+        for o in 0..decision_k {
+            ds.push_str(&format!("        val __k{} = peekKindAt({})\n", o, o));
+        }
+        ds
+    };
+    let condition = if decision_k > 0 {
+        lookahead_condition_with(&when, terminal_map, lookahead_k, true)
+    } else {
+        lookahead_condition(&when, terminal_map, lookahead_k)
+    };
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
     } else {
         String::new()
     };
 
-    if body.is_empty() {
+    let if_code = if body.is_empty() {
         format!("        if ({condition}) {{ }}\n")
     } else {
         format!("        if ({condition}) {{\n{body}        }}\n")
+    };
+    if cache_decl.is_empty() {
+        if_code
+    } else {
+        format!("{}{}", cache_decl, if_code)
     }
 }
 
@@ -458,7 +511,17 @@ fn emit_repeat_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let condition = lookahead_condition(&when, terminal_map, lookahead_k);
+    let decision_k = when
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0)
+        .min(lookahead_k);
+    let condition = if decision_k > 0 {
+        lookahead_condition_with(&when, terminal_map, lookahead_k, true)
+    } else {
+        lookahead_condition(&when, terminal_map, lookahead_k)
+    };
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(&arm.do_ops, terminal_map, rule_method_map, lookahead_k)
     } else {
@@ -474,20 +537,35 @@ fn emit_repeat_op(
         let min = op.min;
         format!(
             "        if (repeatCount < {min}u) {{\n\
-             \x20           return ParseResult.Err(parseError(\"expected at least {min} repetitions\"))\n\
-             \x20       }}\n"
+	             \x20           return ParseResult.Err(parseError(\"expected at least {min} repetitions\"))\n\
+	             \x20       }}\n"
         )
     } else {
         String::new()
     };
 
+    let while_cond = if decision_k > 0 {
+        let cache_inner = if decision_k == 1 {
+            "            val __k = peekKind()\n".to_string()
+        } else {
+            let mut ds = String::new();
+            for o in 0..decision_k {
+                ds.push_str(&format!("            val __k{} = peekKindAt({})\n", o, o));
+            }
+            ds
+        };
+        format!("run {{\n{cache_inner}{}        }}", condition)
+    } else {
+        condition.clone()
+    };
+
     format!(
         "        var repeatCount = 0u\n\
-         \x20       while ({condition}{max_clause}) {{\n\
-         {body}\
-         \x20           repeatCount++\n\
-         \x20       }}\n\
-         {min_check}"
+	         \x20       while ({while_cond}{max_clause}) {{\n\
+	         {body}\
+	         \x20           repeatCount++\n\
+	         \x20       }}\n\
+	         {min_check}"
     )
 }
 
@@ -496,6 +574,15 @@ fn lookahead_condition(
     lookahead: &[Vec<String>],
     terminal_map: &BTreeMap<String, String>,
     k: usize,
+) -> String {
+    lookahead_condition_with(lookahead, terminal_map, k, false)
+}
+
+fn lookahead_condition_with(
+    lookahead: &[Vec<String>],
+    terminal_map: &BTreeMap<String, String>,
+    k: usize,
+    use_cache: bool,
 ) -> String {
     if lookahead.is_empty() {
         return "false".to_string();
@@ -526,7 +613,8 @@ fn lookahead_condition(
             .into_iter()
             .map(|v| format!("TokenKind.{v}"))
             .collect();
-        return format!("peekKind() in setOf({})", parts.join(", "));
+        let name = if use_cache { "__k" } else { "peekKind()" };
+        return format!("{} in setOf({})", name, parts.join(", "));
     }
 
     // For k > 1, emit a disjunction of conjunctions
@@ -542,7 +630,14 @@ fn lookahead_condition(
             let conjuncts: Vec<String> = parts
                 .iter()
                 .enumerate()
-                .map(|(offset, kind)| format!("peekKindAt({offset}) == TokenKind.{kind}"))
+                .map(|(offset, kind)| {
+                    let name = if use_cache {
+                        format!("__k{offset}")
+                    } else {
+                        format!("peekKindAt({offset})")
+                    };
+                    format!("{} == TokenKind.{}", name, kind)
+                })
                 .collect();
             clauses.push(format!("({})", conjuncts.join(" && ")));
         }
