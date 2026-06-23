@@ -37,11 +37,15 @@ fn serialize_cst_rust() -> &'static str {
 fn serialize_cst(cst: &generated::Cst) -> String {
     fn serialize_node(cst: &generated::Cst, id: generated::NodeId) -> String {
         let node = cst.node(id);
-        if let Some(token) = node.token {
-            return format!("{{\"kind\":\"{}\",\"text\":\"{}\"}}", token.kind.as_str(), token.text.replace("\\", "\\\\").replace("\"", "\\\""));
+        match node.data {
+            generated::CstNodeData::Leaf { token } => {
+                return format!("{{\"kind\":\"{}\",\"text\":\"{}\"}}", token.kind.as_str(), token.text.replace("\\", "\\\\").replace("\"", "\\\""));
+            }
+            generated::CstNodeData::Branch { .. } => {
+                let children: Vec<String> = cst.children(id).map(|child| serialize_node(cst, child)).collect();
+                format!("{{\"kind\":\"{}\",\"children\":[{}]}}", node.kind.as_str(), children.join(","))
+            }
         }
-        let children: Vec<String> = cst.children(id).map(|child| serialize_node(cst, child)).collect();
-        format!("{{\"kind\":\"{}\",\"children\":[{}]}}", node.kind, children.join(","))
     }
     serialize_node(cst, cst.root())
 }
