@@ -7,6 +7,18 @@ use super::generate::format_rust_source;
 pub const LEXER_REGION_START: &str = "// <ehwaz:region lexer:start>";
 pub const LEXER_REGION_END: &str = "// <ehwaz:region lexer:end>";
 
+/// Heuristic pre-size for the token vector, emitted into generated parsers.
+///
+/// Most tokens are >= 4 bytes (whitespace-heavy inputs over-allocate slightly,
+/// which is fine). The result is capped at `MAX_TOKEN_CAPACITY` (emitted into
+/// the generated parser) to avoid pathological memory use for grammars with
+/// very long tokens (e.g. minified JS).
+const TOKEN_CAPACITY_HELPER: &str = "\
+const MAX_TOKEN_CAPACITY: usize = 32768;\n\
+fn token_capacity(input_len: usize) -> usize {\n\
+    (input_len / 4).min(MAX_TOKEN_CAPACITY)\n\
+}\n";
+
 /// Generate the Rust lexer section: DFA structs, match_dfa, TermSpec, Lexer.
 pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, String>) -> String {
     let mut dfa_tables = String::new();
@@ -267,8 +279,11 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
         )
     };
 
+    let token_capacity_helper = TOKEN_CAPACITY_HELPER;
+
     let source = format!(
-        "#[derive(Debug, Clone, Copy)]\n\
+        "{token_capacity_helper}\n\
+         #[derive(Debug, Clone, Copy)]\n\
          struct Dfa {{\n\
              start_state: u32,\n\
              dead_state: u32,\n\
@@ -354,7 +369,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                 Self {{ input, specs }}\n\
              }}\n\n\
              pub fn tokenize(&self) -> ParseResult<Vec<Token<'a>>> {{\n\
-                 let mut tokens = Vec::new();\n\
+                 let mut tokens = Vec::with_capacity(token_capacity(self.input.len()));\n\
                  let mut pos = 0usize;\n\
                  {tokenize_body}\n\
                  tokens.push(Token {{\n\

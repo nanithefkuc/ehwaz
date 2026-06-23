@@ -5,6 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const LEXER_REGION_START: &str = "// <ehwaz:region lexer:start>";
 pub const LEXER_REGION_END: &str = "// <ehwaz:region lexer:end>";
 
+/// Heuristic pre-size for the token list, emitted into generated parsers.
+///
+/// Most tokens are >= 4 bytes (whitespace-heavy inputs over-allocate slightly,
+/// which is fine). The result is capped at `MAX_TOKEN_CAPACITY` (emitted into
+/// the generated parser) to avoid pathological memory use for grammars with
+/// very long tokens (e.g. minified JS).
+const TOKEN_CAPACITY_HELPER: &str = "\
+private const val MAX_TOKEN_CAPACITY: Int = 32768\n\
+private fun tokenCapacity(inputLength: Int): Int =\n\
+    (inputLength / 4).coerceAtMost(MAX_TOKEN_CAPACITY)\n";
+
 /// Generate the Kotlin lexer section: DFA struct, `matchDfa()`, `TermSpec`, `Lexer` class.
 pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, String>) -> String {
     let mut dfa_tables = String::new();
@@ -242,8 +253,11 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
         )
     };
 
+    let token_capacity_helper = TOKEN_CAPACITY_HELPER;
+
     format!(
-        "data class Dfa(\n\
+        "{token_capacity_helper}\n\
+         data class Dfa(\n\
          \x20   val startState: UInt,\n\
          \x20   val deadState: UInt,\n\
          \x20   val classCount: UInt,\n\
@@ -307,7 +321,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
          \x20       this.specs = specs\n\
          \x20   }}\n\n\
          \x20   fun tokenize(): ParseResult<List<Token>> {{\n\
-         \x20       val tokens = mutableListOf<Token>()\n\
+         \x20       val tokens = ArrayList<Token>(tokenCapacity(input.length))\n\
          \x20       var pos = 0u\n\n\
          {tokenize_body}\n\n\
          \x20       tokens.add(Token(TokenKind.Eof, \"\", pos, pos))\n\
