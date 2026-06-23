@@ -204,8 +204,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                      ))\n\
                  }}\n\
                  if (!bestSkip) {{\n\
-                     val text = input.substring(pos.toInt(), (pos + bestLen).toInt())\n\
-                     tokens.add(Token(bestKind, text, pos, pos + bestLen))\n\
+                     tokens.add(Token(bestKind, pos, pos + bestLen))\n\
                  }}\n\
                  pos += bestLen\n\
              }}"
@@ -252,8 +251,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                      ))\n\
                  }}\n\
                  if (!bestSkip) {{\n\
-                     val text = input.substring(pos.toInt(), (pos + bestLen).toInt())\n\
-                     tokens.add(Token(bestKind, text, pos, pos + bestLen))\n\
+                     tokens.add(Token(bestKind, pos, pos + bestLen))\n\
                  }}\n\
                  pos += bestLen\n\
              }}"
@@ -331,7 +329,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
          \x20       val tokens = ArrayList<Token>(tokenCapacity(input.length))\n\
          \x20       var pos = 0u\n\n\
          {tokenize_body}\n\n\
-         \x20       tokens.add(Token(TokenKind.Eof, \"\", pos, pos))\n\
+         \x20       tokens.add(Token(TokenKind.Eof, pos, pos))\n\
          \x20       return ParseResult.Ok(tokens)\n\
          \x20   }}\n\
          }}"

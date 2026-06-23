@@ -23,10 +23,11 @@ pub fn generate_tokens_section(ir: &IrDocument, terminal_map: &BTreeMap<String, 
          data class Span(val start: UInt, val end: UInt)\n\n\
          data class Token(\n\
              val kind: TokenKind,\n\
-             val text: String,\n\
              val start: UInt,\n\
              val end: UInt,\n\
-         )"
+         ) {{\n\
+             fun text(input: String): String = input.substring(start.toInt(), end.toInt())\n\
+         }}"
     )
 }
 

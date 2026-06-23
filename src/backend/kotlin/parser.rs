@@ -75,7 +75,7 @@ pub fn generate_parser_section(
     let entry_fn = generate_entry_fn(ir, entry_override, lib_mode, &rule_method_map);
 
     format!(
-        "class Parser(private val input: String, private val tokens: List<Token>) {{\n\
+        "class Parser(val input: String, private val tokens: List<Token>) {{\n\
          \x20   private var position: UInt = 0u\n\
          \x20   private val nodes = mutableListOf<CstNode>()\n\
          \x20   private val childIndices = mutableListOf<UInt>()\n\
