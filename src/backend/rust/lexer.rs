@@ -103,7 +103,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  skip: bool,\n\
              }}\n\n\
              static REGEX_SPECS: &[RegexSpec] = &[{regex_specs_static_entries}];\n\n\
-             fn match_combined_dfa(input: &[u8]) -> Option<(usize, &'static [u32])> {{\n\
+             fn match_combined_dfa(input: &[u8], offset: usize) -> Option<(usize, &'static [u32])> {{
                  let dfa = &COMBINED_DFA;\n\
                  let mut state = dfa.start_state;\n\
                  let mut last_match: Option<(usize, &'static [u32])> = None;\n\
@@ -113,7 +113,9 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  if lo < hi {{\n\
                      last_match = Some((0, &dfa.accept_patterns[lo..hi]));\n\
                  }}\n\
-                 for (i, &byte) in input.iter().enumerate() {{\n\
+                 let mut i = offset;\n\
+                 while i < input.len() {{\n\
+                     let byte = input[i];\n\
                      let cls = dfa.byte_classes[byte as usize] as usize;\n\
                      state = dfa.transitions[state as usize * class_count + cls];\n\
                      if state == dfa.dead_state {{\n\
@@ -122,8 +124,9 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                      let lo = dfa.state_accept_offsets[state as usize] as usize;\n\
                      let hi = dfa.state_accept_offsets[state as usize + 1] as usize;\n\
                      if lo < hi {{\n\
-                         last_match = Some((i + 1, &dfa.accept_patterns[lo..hi]));\n\
+                         last_match = Some((i - offset + 1, &dfa.accept_patterns[lo..hi]));\n\
                      }}\n\
+                     i += 1;\n\
                  }}\n\
                  last_match\n\
              }}\n\n",
@@ -163,8 +166,8 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
     // per-terminal specs loop.
     let tokenize_body = if has_combined {
         format!(
-            "while pos < self.input.len() {{\n\
-                 let rest = &self.input[pos..];\n\
+            "let input = self.input.as_bytes();\n\
+             while pos < input.len() {{\n\
                  let mut best_len = 0usize;\n\
                  let mut best_priority = 0u32;\n\
                  let mut best_order = None;\n\
@@ -173,7 +176,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  // Try literal terminals.\n\
                  for spec in &self.specs {{\n\
                      if let MatchKind::Literal(value) = &spec.matcher {{\n\
-                         if rest.starts_with(value) {{\n\
+                         if input[pos..].starts_with(value.as_bytes()) {{\n\
                              let len = value.len();\n\
                              let better = len > best_len\n\
                                  || (len == best_len && spec.priority > best_priority)\n\
@@ -189,7 +192,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                      }}\n\
                  }}\n\
                  // Try combined DFA for all regex terminals at once.\n\
-                 if let Some((len, pattern_ids)) = match_combined_dfa(rest.as_bytes()) {{\n\
+                 if let Some((len, pattern_ids)) = match_combined_dfa(input, pos) {{\n\
                      if len > 0 {{\n\
                          for &pattern_idx in pattern_ids {{\n\
                              let term_idx = COMBINED_DFA_TERMINAL_MAP[pattern_idx as usize] as usize;\n\
@@ -209,7 +212,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  }}\n\
                  if best_len == 0 {{\n\
                      return Err(ParseError::new(\n\
-                         format!(\"unexpected character '{{}}'\", rest.chars().next().unwrap_or('\\0')),\n\
+                         format!(\"unexpected character '{{}}'\", self.input[pos..].chars().next().unwrap_or('\\0')),\n\
                          pos,\n\
                          pos + 1,\n\
                      ));\n\
@@ -229,8 +232,8 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
     } else {
         // Original per-terminal loop.
         format!(
-            "while pos < self.input.len() {{\n\
-                 let rest = &self.input[pos..];\n\
+            "let input = self.input.as_bytes();\n\
+             while pos < input.len() {{\n\
                  let mut best_len = 0usize;\n\
                  let mut best_priority = 0u32;\n\
                  let mut best_order = None;\n\
@@ -239,13 +242,13 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  for spec in &self.specs {{\n\
                      let matched = match &spec.matcher {{\n\
                          MatchKind::Literal(value) => {{\n\
-                             if rest.starts_with(value) {{\n\
+                             if input[pos..].starts_with(value.as_bytes()) {{\n\
                                  Some(value.len())\n\
                              }} else {{\n\
                                  None\n\
                              }}\n\
                          }}\n\
-                         MatchKind::Dfa(dfa) => match_dfa(dfa, rest.as_bytes()),\n\
+                         MatchKind::Dfa(dfa) => match_dfa(dfa, input, pos),\n\
                      }};\n\
                      if let Some(len) = matched {{\n\
                          if len == 0 {{\n\
@@ -265,7 +268,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  }}\n\
                  if best_len == 0 {{\n\
                      return Err(ParseError::new(\n\
-                         format!(\"unexpected character '{{}}'\", rest.chars().next().unwrap_or('\\0')),\n\
+                         format!(\"unexpected character '{{}}'\", self.input[pos..].chars().next().unwrap_or('\\0')),\n\
                          pos,\n\
                          pos + 1,\n\
                      ));\n\
@@ -307,7 +310,7 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
              accept_states: &[],\n\
              accept_table: &[],\n\
          }};\n\n\
-         fn match_dfa(dfa: &Dfa, input: &[u8]) -> Option<usize> {{\n\
+         fn match_dfa(dfa: &Dfa, input: &[u8], offset: usize) -> Option<usize> {{\n\
              let mut state = dfa.start_state;\n\
              let mut last_match: Option<usize> = if dfa.accept_table[state as usize] != 0 {{\n\
                  Some(0)\n\
@@ -315,15 +318,18 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
                  None\n\
              }};\n\
              let class_count = dfa.class_count as usize;\n\
-             for (i, &byte) in input.iter().enumerate() {{\n\
+             let mut i = offset;\n\
+             while i < input.len() {{\n\
+                 let byte = input[i];\n\
                  let cls = dfa.byte_classes[byte as usize] as usize;\n\
                  state = dfa.transitions[state as usize * class_count + cls];\n\
                  if state == dfa.dead_state {{\n\
                      break;\n\
                  }}\n\
                  if dfa.accept_table[state as usize] != 0 {{\n\
-                     last_match = Some(i + 1);\n\
+                     last_match = Some(i - offset + 1);\n\
                  }}\n\
+                 i += 1;\n\
              }}\n\
              last_match\n\
          }}\n\n\
