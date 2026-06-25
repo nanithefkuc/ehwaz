@@ -2,6 +2,7 @@ use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use super::generate::format_rust_source;
 use super::token::to_snake_case;
@@ -228,6 +229,14 @@ pub fn generate_parser_section(
     writeln!(s, "        self.ops.push((group, token));").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
+
+    // Pratt parsing support: generate `peek_op_entry` and `pratt_parse` methods
+    // when any rule is marked `@pratt`. The operator table is sourced from
+    // `ir.ast.op_groups` (which carry binding power and associativity).
+    if !ir.ast.pratt_rules.is_empty() {
+        let pratt_methods = generate_pratt_methods(ir, terminal_map, node_kind_map, &rule_method_map);
+        write!(s, "{pratt_methods}").unwrap();
+    }
 
     // Trivia support for @trivia annotations: skip trivia tokens transparently for matching,
     // but attach them as leaves to current CST node.
@@ -595,6 +604,111 @@ fn snake_case_rule_name(rule_id: &str) -> String {
     to_snake_case(raw)
 }
 
+/// Generate `peek_op_entry` and `pratt_parse` methods for Pratt parsing.
+///
+/// Called when `ir.ast.pratt_rules` is non-empty. The operator table is built
+/// from `ir.ast.op_groups`, resolving token spellings to `TokenKind` variants
+/// via `terminal_map` (anonymous literal terminals carry the spelling in
+/// `terminal.value`).
+fn generate_pratt_methods(
+    ir: &IrDocument,
+    terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
+    rule_method_map: &BTreeMap<String, String>,
+) -> String {
+    let mut s = String::new();
+
+    // Build operator table entries: (TokenKind variant, bp, assoc).
+    // For each op group, resolve each spelling to a terminal's TokenKind variant.
+    // Anonymous literal terminals store the spelling in `terminal.value`.
+    // Named terminals use `terminal.name` as the spelling.
+    let mut op_entries: Vec<(String, u32, String)> = Vec::new();
+    for group in &ir.ast.op_groups {
+        for (spelling, mapping) in &group.mappings {
+            let bp = mapping
+                .binding_power
+                .unwrap_or(group.binding_power);
+            let assoc = mapping
+                .associativity
+                .clone()
+                .unwrap_or_else(|| group.associativity.clone());
+            // Find the terminal whose value or name matches this spelling.
+            let terminal_variant = ir
+                .lexicon
+                .terminals
+                .iter()
+                .find(|t| {
+                    t.value.as_deref() == Some(spelling.as_str())
+                        || t.name.as_deref() == Some(spelling.as_str())
+                })
+                .and_then(|t| terminal_map.get(&t.id))
+                .cloned();
+            if let Some(variant) = terminal_variant {
+                op_entries.push((variant, bp, assoc));
+            }
+        }
+    }
+
+    // Generate `peek_op_entry` -> Option<(u32, &'static str)> (bp, assoc).
+    // Returns the binding power and associativity for the current token kind,
+    // or None if it's not an operator.
+    writeln!(s, "    fn peek_op_entry(&self) -> Option<(u32, &'static str)> {{").unwrap();
+    writeln!(s, "        match self.current_kind() {{").unwrap();
+    for (variant, bp, assoc) in &op_entries {
+        writeln!(
+            s,
+            "            TokenKind::{variant} => Some(({bp}, \"{assoc}\")),"
+        )
+        .unwrap();
+    }
+    writeln!(s, "            _ => None,").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+
+    // Generate the `pratt_parse` method. It takes a minimum binding power and
+    // a function pointer to the atom parser. The loop: parse atom, then while
+    // the next token is an operator with bp >= min_bp, consume it and recurse.
+    writeln!(s, "    fn pratt_parse(&mut self, min_bp: u32, atom: fn(&mut Self) -> ParseResult<()>) -> ParseResult<()> {{").unwrap();
+    writeln!(s, "        atom(self)?;").unwrap();
+    writeln!(s, "        while let Some((bp, assoc)) = self.peek_op_entry() {{").unwrap();
+    writeln!(s, "            if bp < min_bp {{ break; }}").unwrap();
+    writeln!(s, "            let op_token = *self.peek();").unwrap();
+    writeln!(s, "            self.bump();").unwrap();
+    writeln!(s, "            let next_bp = if assoc == \"left\" {{ bp + 1 }} else {{ bp }};").unwrap();
+    writeln!(s, "            // Save left operand, parse right operand, then build a binary node.").unwrap();
+    writeln!(s, "            let left_mark = self.pending.len() as u32;").unwrap();
+    writeln!(s, "            // Emit the operator token as a leaf if there's an open node.").unwrap();
+    writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+    writeln!(s, "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(op_token.kind), op_token));").unwrap();
+    writeln!(s, "                self.pending.push(id);").unwrap();
+    writeln!(s, "            }}").unwrap();
+    writeln!(s, "            self.pratt_parse(next_bp, atom)?;").unwrap();
+    writeln!(s, "            // The left operand, operator, and right operand are now on `pending`.").unwrap();
+    writeln!(s, "            // They were produced by the atom calls; no extra grouping needed here").unwrap();
+    writeln!(s, "            // because the CST node wrapping is handled by the enclosing rule's").unwrap();
+    writeln!(s, "            // start_node/finish_node ops around the `pratt` op.").unwrap();
+    writeln!(s, "            let _ = left_mark;").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "        Ok(())").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+
+    // Generate a `bump` helper if trivia handling needs it, or rely on expect.
+    // We generate a simple bump that advances position and emits the token
+    // only if there's an open node (already done above). Actually, we already
+    // consumed via bump and emitted the leaf above, so no separate helper is
+    // needed for the non-trivia case. For trivia, the existing skip_trivia
+    // mechanism handles it.
+
+    // The `ParserAtom` enum is not needed since we pass `fn(&mut Self) -> ParseResult<()>`.
+    // The atom parser is referenced by the `pratt` op arm via `Self::parse_<atom>_impl`.
+    let _ = node_kind_map;
+    let _ = rule_method_map;
+
+    s
+}
+
 fn emit_ops(
     ops: &[ParserOp],
     terminal_map: &BTreeMap<String, String>,
@@ -666,6 +780,10 @@ fn emit_single_op(
         "finish_field" => {
             quote! { self.finish_field()?; }
         }
+        "emit_op" => {
+            let group = op.field.as_deref().unwrap_or("");
+            quote! { self.emit_op(#group); }
+        }
         "emit_token" => {
             let terminal_id = op.terminal.as_deref().unwrap_or("");
             quote! { self.emit_token(#terminal_id); }
@@ -706,6 +824,16 @@ fn emit_single_op(
         "error" => {
             let message = op.message.as_deref().unwrap_or("parse error");
             quote! { return Err(self.parse_error(#message)); }
+        }
+        "pratt" => {
+            let atom_rule_id = op.rule.as_deref().unwrap_or("");
+            if let Some(method) = rule_method_map.get(atom_rule_id) {
+                let impl_ident =
+                    syn::Ident::new(&format!("{}_impl", method), proc_macro2::Span::call_site());
+                quote! { self.pratt_parse(0, Self::#impl_ident)?; }
+            } else {
+                quote! { return Err(self.parse_error("unknown atom rule in pratt")); }
+            }
         }
         _ => {
             let _desc = &op.op;
@@ -1534,6 +1662,33 @@ mod tests {
         // The unsupported op generates a comment which is stripped by quote!.
         // We just verify that the function doesn't panic and returns something.
         assert!(!s.is_empty() || s.is_empty());
+    }
+
+    #[test]
+    fn emit_ops_handles_emit_op() {
+        let op = ParserOp::emit_op(Some("infix".to_string()));
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let rule_map = BTreeMap::new();
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("emit_op"), "should generate emit_op call: {s}");
+        assert!(s.contains("infix"), "should include group name: {s}");
+    }
+
+    #[test]
+    fn emit_ops_handles_pratt_op() {
+        let mut op = ParserOp::default();
+        op.op = "pratt".to_string();
+        op.rule = Some("rule:Test.primary".to_string());
+        let ops = vec![op];
+        let map = BTreeMap::new();
+        let mut rule_map = BTreeMap::new();
+        rule_map.insert("rule:Test.primary".to_string(), "parse_primary".to_string());
+        let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
+        let s = result.to_string();
+        assert!(s.contains("pratt_parse"), "should generate pratt_parse call: {s}");
+        assert!(s.contains("parse_primary_impl"), "should reference the atom impl: {s}");
     }
 
     #[test]

@@ -87,7 +87,7 @@ factor = NUMBER | "(" expr ")"
 | `%skip <TERMINAL>` | Mark a terminal as skipped whitespace |
 | `%version <N>` | Grammar version number |
 | `%type LL(<k>)` | Declare parser type and lookahead |
-| `%op { name = [...] }` | Declare operator groups for `@op` annotations |
+| `%op { name = [...] }` | Declare operator groups with binding power and associativity for Pratt parsing |
 
 ### Annotations
 
@@ -101,6 +101,7 @@ factor = NUMBER | "(" expr ")"
 | `@field <rule> { ... }` | Override AST field declarations |
 | `@trivia <TERMINAL>` | Keep terminal in CST but exclude from AST by default |
 | `@list <rule> { separator, allowTrailing }` | Declare a list pattern |
+| `@pratt <rule>` | Lower the rule as a Pratt (precedence-climbing) parser |
 | `@since(<N>)` / `@deprecated(<N>)` | Version tracking on terminals |
 
 ### Expressions

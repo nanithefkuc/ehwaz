@@ -1,7 +1,7 @@
 use super::finalize::finalize;
 use super::ir::{
     AstField, AstList, AstNode, Expr, Import, ImportProvider, IrDocument, OpGroup as IrOpGroup,
-    RuleDef, SourceInfo, Span, Symbol, SymbolOrigin, TerminalDef,
+    OpMapping as IrOpMapping, RuleDef, SourceInfo, Span, Symbol, SymbolOrigin, TerminalDef,
 };
 use super::passes::run_to_fixpoint;
 use super::stdlib::find_std_terminal;
@@ -205,6 +205,8 @@ struct Context<'a> {
     pending_trivia: BTreeSet<String>,
     // @list rule -> (separator, allow_trailing)
     pending_lists: BTreeMap<String, (String, bool)>,
+    // @pratt targets collected before rules are registered.
+    pending_pratt: BTreeSet<String>,
 }
 
 impl<'a> Context<'a> {
@@ -226,6 +228,7 @@ impl<'a> Context<'a> {
             pending_fields: BTreeMap::new(),
             pending_trivia: BTreeSet::new(),
             pending_lists: BTreeMap::new(),
+            pending_pratt: BTreeSet::new(),
         }
     }
 
@@ -298,37 +301,63 @@ impl<'a> Context<'a> {
 
     /// Validate and store operator groups from `%op { ... }`.
     fn process_op_directive(&mut self, groups: &[SurfaceOpGroup]) -> Result<(), CanonicalizeError> {
-        let mut seen_names = BTreeSet::new();
         let mut ir_groups = Vec::new();
 
         for group in groups {
-            // Group names must be unique.
-            if !seen_names.insert(&group.name) {
+            // Validate associativity.
+            let assoc = group.associativity.as_str();
+            if assoc != "left" && assoc != "right" && assoc != "none" {
                 return Err(CanonicalizeError::InvalidDirectiveValue {
                     name: "op".to_string(),
-                    message: format!("duplicate operator group name '{}'", group.name),
+                    message: format!(
+                        "invalid associativity '{}' for operator group '{}'; expected 'left', 'right', or 'none'",
+                        assoc, group.name
+                    ),
                 });
             }
 
             // Token spellings must be unique within a group.
             let mut seen_spellings = BTreeSet::new();
             let mut mappings = BTreeMap::new();
-            for (spelling, op_name) in &group.mappings {
-                if !seen_spellings.insert(spelling) {
+            for mapping in &group.mappings {
+                if !seen_spellings.insert(&mapping.spelling) {
                     return Err(CanonicalizeError::InvalidDirectiveValue {
                         name: "op".to_string(),
                         message: format!(
                             "duplicate token spelling '{}' in operator group '{}'",
-                            spelling, group.name
+                            mapping.spelling, group.name
                         ),
                     });
                 }
-                mappings.insert(spelling.clone(), op_name.clone());
+                // Validate per-operator associativity override if present.
+                if let Some(op_assoc) = &mapping.associativity {
+                    let a = op_assoc.as_str();
+                    if a != "left" && a != "right" && a != "none" {
+                        return Err(CanonicalizeError::InvalidDirectiveValue {
+                            name: "op".to_string(),
+                            message: format!(
+                                "invalid associativity '{}' for operator '{}' in group '{}'; expected 'left', 'right', or 'none'",
+                                a, mapping.spelling, group.name
+                            ),
+                        });
+                    }
+                }
+                mappings.insert(
+                    mapping.spelling.clone(),
+                    IrOpMapping {
+                        op_name: mapping.op_name.clone(),
+                        binding_power: mapping.binding_power,
+                        associativity: mapping.associativity.clone(),
+                    },
+                );
             }
 
             ir_groups.push(IrOpGroup {
                 name: group.name.clone(),
                 mappings,
+                binding_power: group.binding_power,
+                associativity: group.associativity.clone(),
+                fixity: group.fixity.clone(),
             });
         }
 
@@ -428,6 +457,15 @@ impl<'a> Context<'a> {
                             self.pending_lists
                                 .insert(target.clone(), (separator, allow_trailing));
                         }
+                    } else {
+                        return Err(CanonicalizeError::UnsupportedAnnotation(
+                            annotation.name.clone(),
+                        ));
+                    }
+                }
+                "pratt" => {
+                    if let AnnotationArg::Pratt(target) = &annotation.arg {
+                        self.pending_pratt.insert(target.clone());
                     } else {
                         return Err(CanonicalizeError::UnsupportedAnnotation(
                             annotation.name.clone(),
@@ -796,6 +834,16 @@ impl<'a> Context<'a> {
             }
         }
         self.doc.ast.inlined_rules = std::mem::take(&mut self.pending_inlines);
+
+        // Validate @pratt targets now that we know the local rules.
+        for target in &self.pending_pratt {
+            if !self.local_rules.contains(target) {
+                return Err(CanonicalizeError::UndefinedSymbol {
+                    name: target.clone(),
+                });
+            }
+        }
+        self.doc.ast.pratt_rules = std::mem::take(&mut self.pending_pratt);
 
         // Validate @node and @field targets.
         for target in self.pending_nodes.keys() {
@@ -2029,31 +2077,38 @@ term = NUMBER
         let infix = &doc.ast.op_groups[0];
         assert_eq!(infix.name, "infix");
         assert_eq!(infix.mappings.len(), 2);
-        assert_eq!(infix.mappings.get("+").map(|s| s.as_str()), Some("Add"));
-        assert_eq!(infix.mappings.get("-").map(|s| s.as_str()), Some("Sub"));
+        assert_eq!(infix.mappings.get("+").map(|m| m.op_name.as_str()), Some("Add"));
+        assert_eq!(infix.mappings.get("-").map(|m| m.op_name.as_str()), Some("Sub"));
 
         let prefix = &doc.ast.op_groups[1];
         assert_eq!(prefix.name, "prefix");
         assert_eq!(prefix.mappings.len(), 1);
-        assert_eq!(prefix.mappings.get("!").map(|s| s.as_str()), Some("Not"));
+        assert_eq!(prefix.mappings.get("!").map(|m| m.op_name.as_str()), Some("Not"));
     }
 
     #[test]
-    fn op_directive_duplicate_group_name_is_error() {
+    fn op_directive_allows_duplicate_group_name() {
+        // Multiple groups with the same name (e.g. multiple "infix" groups at
+        // different precedence levels) are valid for Pratt parsing.
         let source = r#"
 %grammar Ops
 %start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
 %op {
-  infix { "+": Add }
-  infix { "-": Sub }
+  infix(1) { "+": Add }
+  infix(2) { "-": Sub }
 }
 expr = term (("+" | "-") term)*
 term = NUMBER
 "#;
-        let err = canonicalize(source).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("duplicate operator group name"));
-        assert!(msg.contains("infix"));
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(doc.ast.op_groups.len(), 2);
+        assert_eq!(doc.ast.op_groups[0].binding_power, 1);
+        assert_eq!(doc.ast.op_groups[1].binding_power, 2);
     }
 
     #[test]
@@ -2972,5 +3027,114 @@ NUMBER = /[0-9]+/
             .canonicalize(surface)
             .expect("canonicalize");
         assert!(doc.imports.iter().any(|i| i.kind == "file"));
+    }
+
+    #[test]
+    fn op_directive_stores_binding_power_and_associativity() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op {
+  infix(1, left) { "+": Add }
+  infix(2, left) { "*": Mul }
+  infix(3, right) { "^": Pow }
+}
+expr = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(doc.ast.op_groups.len(), 3);
+        assert_eq!(doc.ast.op_groups[0].binding_power, 1);
+        assert_eq!(doc.ast.op_groups[0].associativity, "left");
+        assert_eq!(doc.ast.op_groups[0].fixity, "infix");
+        assert_eq!(doc.ast.op_groups[1].binding_power, 2);
+        assert_eq!(doc.ast.op_groups[2].binding_power, 3);
+        assert_eq!(doc.ast.op_groups[2].associativity, "right");
+    }
+
+    #[test]
+    fn op_directive_per_operator_override() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op {
+  infix(1, left) { "+": Add, "^": Pow(3, right) }
+}
+expr = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+        let group = &doc.ast.op_groups[0];
+        assert_eq!(group.binding_power, 1);
+        let add = group.mappings.get("+").unwrap();
+        assert_eq!(add.op_name, "Add");
+        assert!(add.binding_power.is_none());
+        let pow = group.mappings.get("^").unwrap();
+        assert_eq!(pow.op_name, "Pow");
+        assert_eq!(pow.binding_power, Some(3));
+        assert_eq!(pow.associativity.as_deref(), Some("right"));
+    }
+
+    #[test]
+    fn pratt_annotation_stores_rule_name() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+@pratt expr
+expr = NUMBER
+"#;
+        let doc = canonicalize(source).unwrap();
+        assert!(doc.ast.pratt_rules.contains("expr"));
+        assert!(!doc.ast.pratt_rules.contains("term"));
+    }
+
+    #[test]
+    fn pratt_annotation_unknown_rule_is_error() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+@pratt nonexistent
+expr = NUMBER
+"#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("nonexistent"));
+    }
+
+    #[test]
+    fn op_directive_invalid_associativity_is_error() {
+        let source = r#"
+%grammar Ops
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix(1, sideways) { "+": Add } }
+expr = NUMBER
+"#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sideways"));
+        assert!(msg.contains("left") || msg.contains("right") || msg.contains("none"));
     }
 }

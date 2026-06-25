@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+{"kind":"expr","children":[{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"1"}]},{"kind":"term:PrattExpr._lit_plus","text":"+"},{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"2"}]},{"kind":"term:PrattExpr._lit_star","text":"*"},{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"3"}]}]}

@@ -1,6 +1,6 @@
 use super::surface::{
-    Annotation, AnnotationArg, Directive, DirectiveValue, Expr, GrammarFile, OpGroup, Rule,
-    Terminal,
+    Annotation, AnnotationArg, Directive, DirectiveValue, Expr, GrammarFile, OpGroup, OpMapping,
+    Rule, Terminal,
 };
 use crate::lexer::lexer::{LexError, Lexer};
 use crate::lexer::token::{Span, Token, TokenKind};
@@ -169,35 +169,103 @@ impl Parser {
 
     /// Parse operator groups inside `%op { ... }`.
     ///
-    /// Syntax: `group_name { "token": OpName, ... } ...`
+    /// Syntax:
+    ///   `group_name[(bp, assoc)] { "token": OpName[(bp, assoc)], ... } ...`
+    ///
+    /// The optional `(bp, assoc)` after the group name sets group-level defaults.
+    /// The optional `(bp, assoc)` after an op name overrides the group default.
     fn parse_op_groups(&mut self) -> Result<Vec<OpGroup>, ParseError> {
         let mut groups = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             let name_tok = self.consume_ident_text()?;
             let name = name_tok.text;
+            let (default_bp, default_assoc) = self.parse_op_header()?;
             self.consume(TokenKind::LBrace)?;
             let mappings = self.parse_op_mappings()?;
             self.consume(TokenKind::RBrace)?;
-            groups.push(OpGroup { name, mappings });
+            let fixity = name.clone();
+            groups.push(OpGroup {
+                name,
+                mappings,
+                binding_power: default_bp,
+                associativity: default_assoc,
+                fixity,
+            });
         }
         Ok(groups)
     }
 
+    /// Parse an optional group header `(bp, assoc)` or `(bp)`.
+    ///
+    /// Returns `(binding_power, associativity)`. Defaults to `(0, "left")`
+    /// when the header is absent.
+    fn parse_op_header(&mut self) -> Result<(u32, String), ParseError> {
+        if !self.at(TokenKind::LParen) {
+            return Ok((0, "left".to_string()));
+        }
+        self.advance(); // consume '('
+        let bp_tok = self.consume(TokenKind::Integer)?;
+        let bp: u32 = bp_tok
+            .text
+            .parse()
+            .map_err(|_| self.unexpected_token(bp_tok, "integer".to_string()))?;
+        // Optional ", assoc"
+        let assoc = if self.at(TokenKind::Comma) {
+            self.advance();
+            let a = self.consume_ident_text()?.text;
+            a
+        } else {
+            "left".to_string()
+        };
+        self.consume(TokenKind::RParen)?;
+        Ok((bp, assoc))
+    }
+
     /// Parse operator mappings inside a group block.
     ///
-    /// Syntax: `"token": OpName, "token2": OpName2, ...`
-    fn parse_op_mappings(&mut self) -> Result<Vec<(String, String)>, ParseError> {
+    /// Syntax: `"token": OpName[(bp, assoc)], "token2": OpName2[(bp, assoc)], ...`
+    fn parse_op_mappings(&mut self) -> Result<Vec<OpMapping>, ParseError> {
         let mut mappings = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             let token_tok = self.consume(TokenKind::String)?;
             self.consume(TokenKind::Colon)?;
             let name_tok = self.consume_ident_text()?;
-            mappings.push((token_tok.text, name_tok.text));
+            let spelling = token_tok.text;
+            let op_name = name_tok.text;
+            // Optional per-operator override: (bp, assoc) or (bp)
+            let (bp_override, assoc_override) = self.parse_op_override()?;
+            mappings.push(OpMapping {
+                spelling,
+                op_name,
+                binding_power: bp_override,
+                associativity: assoc_override,
+            });
             if self.at(TokenKind::Comma) {
                 self.advance();
             }
         }
         Ok(mappings)
+    }
+
+    /// Parse an optional per-operator override `(bp, assoc)` or `(bp)`.
+    fn parse_op_override(&mut self) -> Result<(Option<u32>, Option<String>), ParseError> {
+        if !self.at(TokenKind::LParen) {
+            return Ok((None, None));
+        }
+        self.advance(); // consume '('
+        let bp_tok = self.consume(TokenKind::Integer)?;
+        let bp: u32 = bp_tok
+            .text
+            .parse()
+            .map_err(|_| self.unexpected_token(bp_tok, "integer".to_string()))?;
+        let assoc = if self.at(TokenKind::Comma) {
+            self.advance();
+            Some(self.consume_ident_text()?.text)
+        } else {
+            None
+        };
+        self.consume(TokenKind::RParen)?;
+        Ok((Some(bp), assoc))
     }
 
     fn parse_annotation(&mut self) -> Result<Annotation, ParseError> {
@@ -251,6 +319,10 @@ impl Parser {
                 let spec = self.parse_field_spec()?;
                 self.consume(TokenKind::RBrace)?;
                 AnnotationArg::List { target, spec }
+            }
+            "pratt" => {
+                let target = self.consume_ident_text()?.text;
+                AnnotationArg::Pratt(target)
             }
             _ => {
                 // For MVP, unknown annotations are rejected later. The parser
@@ -757,8 +829,10 @@ term = NUMBER
                 assert_eq!(groups.len(), 2);
                 assert_eq!(groups[0].name, "infix");
                 assert_eq!(groups[0].mappings.len(), 2);
-                assert_eq!(groups[0].mappings[0], ("+".to_string(), "Add".to_string()));
-                assert_eq!(groups[0].mappings[1], ("-".to_string(), "Sub".to_string()));
+                assert_eq!(groups[0].mappings[0].spelling, "+");
+                assert_eq!(groups[0].mappings[0].op_name, "Add");
+                assert_eq!(groups[0].mappings[1].spelling, "-");
+                assert_eq!(groups[0].mappings[1].op_name, "Sub");
                 assert_eq!(groups[1].name, "prefix");
                 assert_eq!(groups[1].mappings.len(), 2);
             }
@@ -1305,6 +1379,118 @@ term = NUMBER
                 assert_eq!(groups[0].mappings.len(), 1);
             }
             _ => panic!("expected OpBlock"),
+        }
+    }
+
+    #[test]
+    fn parse_op_directive_with_binding_power() {
+        let source = r#"
+%grammar Ops
+%op {
+  infix(1, left) { "+": Add, "-": Sub }
+  infix(2, left) { "*": Mul, "/": Div }
+  infix(3, right) { "^": Pow }
+}
+"#;
+        let file = parse(source).unwrap();
+        let op_dir = file.directives.iter().find(|d| d.name == "op").unwrap();
+        match &op_dir.value {
+            DirectiveValue::OpBlock(groups) => {
+                assert_eq!(groups.len(), 3);
+                assert_eq!(groups[0].binding_power, 1);
+                assert_eq!(groups[0].associativity, "left");
+                assert_eq!(groups[1].binding_power, 2);
+                assert_eq!(groups[2].binding_power, 3);
+                assert_eq!(groups[2].associativity, "right");
+            }
+            _ => panic!("expected OpBlock"),
+        }
+    }
+
+    #[test]
+    fn parse_op_directive_with_bp_only_no_assoc() {
+        let source = r#"
+%grammar Ops
+%op { infix(2) { "+": Add } }
+"#;
+        let file = parse(source).unwrap();
+        let op_dir = file.directives.iter().find(|d| d.name == "op").unwrap();
+        match &op_dir.value {
+            DirectiveValue::OpBlock(groups) => {
+                assert_eq!(groups[0].binding_power, 2);
+                assert_eq!(groups[0].associativity, "left");
+            }
+            _ => panic!("expected OpBlock"),
+        }
+    }
+
+    #[test]
+    fn parse_op_directive_with_per_operator_override() {
+        let source = r#"
+%grammar Ops
+%op {
+  infix(1, left) {
+    "+": Add,
+    "^": Pow(3, right),
+  }
+}
+"#;
+        let file = parse(source).unwrap();
+        let op_dir = file.directives.iter().find(|d| d.name == "op").unwrap();
+        match &op_dir.value {
+            DirectiveValue::OpBlock(groups) => {
+                assert_eq!(groups[0].mappings.len(), 2);
+                assert_eq!(groups[0].mappings[0].binding_power, None);
+                assert_eq!(groups[0].mappings[1].binding_power, Some(3));
+                assert_eq!(groups[0].mappings[1].associativity.as_deref(), Some("right"));
+            }
+            _ => panic!("expected OpBlock"),
+        }
+    }
+
+    #[test]
+    fn parse_op_directive_per_operator_bp_only() {
+        let source = r#"
+%grammar Ops
+%op { infix(1) { "+": Add, "^": Pow(3) } }
+"#;
+        let file = parse(source).unwrap();
+        let op_dir = file.directives.iter().find(|d| d.name == "op").unwrap();
+        match &op_dir.value {
+            DirectiveValue::OpBlock(groups) => {
+                assert_eq!(groups[0].mappings[1].binding_power, Some(3));
+                assert!(groups[0].mappings[1].associativity.is_none());
+            }
+            _ => panic!("expected OpBlock"),
+        }
+    }
+
+    #[test]
+    fn parse_op_directive_backward_compat_bare_group() {
+        // Bare group without (bp, assoc) should default to bp=0, assoc="left".
+        let source = "%grammar Ops\n%op { infix { \"+\": Add } }\n";
+        let file = parse(source).unwrap();
+        let op_dir = file.directives.iter().find(|d| d.name == "op").unwrap();
+        match &op_dir.value {
+            DirectiveValue::OpBlock(groups) => {
+                assert_eq!(groups[0].binding_power, 0);
+                assert_eq!(groups[0].associativity, "left");
+                assert_eq!(groups[0].fixity, "infix");
+            }
+            _ => panic!("expected OpBlock"),
+        }
+    }
+
+    #[test]
+    fn parse_pratt_annotation() {
+        let source = "%grammar Test\n@pratt expr\nexpr = NUMBER\n";
+        let file = parse(source).unwrap();
+        assert_eq!(file.annotations.len(), 1);
+        let ann = &file.annotations[0];
+        assert_eq!(ann.name, "pratt");
+        match &ann.arg {
+            AnnotationArg::Pratt(target) => assert_eq!(target, "expr"),
+            _ => panic!("expected Pratt"),
         }
     }
 }

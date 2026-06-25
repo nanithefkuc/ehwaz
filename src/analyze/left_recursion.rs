@@ -13,12 +13,30 @@ impl LeftRecursionDetector {
     }
 
     /// Detect all left-recursive cycles among the given rules.
+    ///
+    /// Rules whose names appear in `skip` are excluded from the call graph;
+    /// this is used to suppress false positives for `@pratt`-marked rules,
+    /// which handle left recursion natively via precedence climbing.
     pub fn detect(&mut self, rules: &[RuleDef]) -> Vec<Vec<String>> {
+        self.detect_with_skip(rules, &BTreeSet::new())
+    }
+
+    /// Detect left-recursive cycles, excluding rules whose names are in `skip`.
+    pub fn detect_with_skip(
+        &mut self,
+        rules: &[RuleDef],
+        skip: &BTreeSet<String>,
+    ) -> Vec<Vec<String>> {
         let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for rule in rules {
+            // Pratt rules handle left recursion natively; skip them.
+            if skip.contains(&rule.name) {
+                graph.insert(rule.id.clone(), BTreeSet::new());
+                continue;
+            }
             let mut starts = BTreeSet::new();
-            collect_starts(&rule.expr, &mut starts);
+            collect_starts(&rule.expr, &mut starts, skip);
             graph.insert(rule.id.clone(), starts);
         }
 
@@ -32,17 +50,25 @@ impl LeftRecursionDetector {
 }
 
 /// Collect rule references that can appear at the beginning of `expr` without
-/// consuming any terminals.
-fn collect_starts(expr: &Expr, starts: &mut BTreeSet<String>) {
+/// consuming any terminals. References to rules whose names are in `skip`
+/// are not followed (treated as if they consume a terminal).
+fn collect_starts(expr: &Expr, starts: &mut BTreeSet<String>, skip: &BTreeSet<String>) {
     match expr.kind.as_str() {
         "rule" => {
             if let Some(ref_id) = &expr.ref_id {
+                // Skip references to pratt rules; they don't contribute to
+                // left-recursive cycles in the recursive-descent sense.
+                if let Some(rule_name) = ref_id.rsplit('.').next() {
+                    if skip.contains(rule_name) {
+                        return;
+                    }
+                }
                 starts.insert(ref_id.clone());
             }
         }
         "sequence" => {
             for item in &expr.items {
-                collect_starts(item, starts);
+                collect_starts(item, starts, skip);
                 if !is_nullable(item) {
                     break;
                 }
@@ -50,17 +76,17 @@ fn collect_starts(expr: &Expr, starts: &mut BTreeSet<String>) {
         }
         "alternative" => {
             for arm in &expr.arms {
-                collect_starts(arm, starts);
+                collect_starts(arm, starts, skip);
             }
         }
         "repeat" => {
             if let Some(body) = &expr.body {
-                collect_starts(body, starts);
+                collect_starts(body, starts, skip);
             }
         }
         "annotation" => {
             if let Some(body) = &expr.body {
-                collect_starts(body, starts);
+                collect_starts(body, starts, skip);
             }
         }
         _ => {}

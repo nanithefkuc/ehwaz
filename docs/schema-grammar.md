@@ -56,14 +56,31 @@ Declares the parser family and lookahead depth. `k` is the lookahead token count
 
 ### `%op { name = [...] }`
 
-Declares an operator group for use with the `@op` annotation syntax. Each group maps token spellings to operator names.
+Declares an operator group for use with the `@op` annotation syntax and Pratt parsing. Each group maps token spellings to operator names. Groups can carry binding power and associativity for precedence-climbing parsing.
 
 ```ehwaz
 %op {
-  infix = [ "+" "add", "-" "sub", "*" "mul", "/" "div" ]
-  prefix = [ "-" "neg", "!" "not" ]
+  infix(1, left)  { "+": Add, "-": Sub }
+  infix(2, left)  { "*": Mul, "/": Div }
+  infix(3, right) { "^": Pow }
+  prefix(4)       { "-": Neg, "!": Not }
 }
 ```
+
+The group header `<fixity>(<binding_power>, <associativity>)` is optional. When omitted, `binding_power` defaults to `0` and `associativity` defaults to `"left"`. `associativity` is one of `"left"`, `"right"`, or `"none"`.
+
+Per-operator overrides allow mixed precedences within one group:
+
+```ehwaz
+%op {
+  infix(1, left) {
+    "+": Add,
+    "^": Pow(3, right),  // overrides the group default
+  }
+}
+```
+
+Backward compatibility: bare groups without `(bp, assoc)` are accepted with defaults. Multiple groups can share the same name (e.g. multiple `infix` groups at different precedence levels).
 
 ## Annotations
 
@@ -137,6 +154,17 @@ Declares a list pattern for a rule that produces a repeated structure with a sep
 ```ehwaz
 @list params { separator: ",", allowTrailing: false }
 ```
+
+### `@pratt <rule>`
+
+Marks a rule for Pratt (precedence-climbing) lowering. Instead of generating recursive-descent code for the rule, the lowerer emits a `pratt` op that the backend expands into a precedence-climbing loop driven by the `%op` operator table. Left-recursion errors are suppressed for `@pratt` rules (Pratt parsing handles left-associative recursion natively).
+
+```ehwaz
+@pratt expr
+expr = primary (("+" | "-" | "*" | "/") primary)*
+```
+
+The rule's expression should have the shape `atom (op atom)*`. The atom is the first item of the sequence (a rule reference).
 
 ### `@since(<N>)` / `@deprecated(<N>)`
 

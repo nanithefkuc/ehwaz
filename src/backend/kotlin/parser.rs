@@ -61,6 +61,14 @@ pub fn generate_parser_section(
 
     let keep_lit = if keep_trivia { "true" } else { "false" };
 
+    // Pratt parsing support: generate `peekOpEntry` and `prattParse` methods
+    // when any rule is marked `@pratt`.
+    let pratt_code = if !ir.ast.pratt_rules.is_empty() {
+        generate_pratt_code_kotlin(ir, terminal_map)
+    } else {
+        String::new()
+    };
+
     let expect_code = if trivia_kinds.is_empty() {
         "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
 	         \x20       val current = tokens[position.toInt()]\n\
@@ -232,11 +240,12 @@ pub fn generate_parser_section(
          \x20       frame.add(Pair(fieldName, children))\n\
          \x20       return ParseResult.Ok(Unit)\n\
          \x20   }}\n\n\
-	         \x20   private fun emitOp(group: String) {{\n\
-	         \x20       val token = peek()\n\
-	         \x20       ops.add(Pair(group, token))\n\
-	         \x20   }}\n\n\
-	         {expect_code}\n\n\
+ 	         \x20   private fun emitOp(group: String) {{\n\
+ 	         \x20       val token = peek()\n\
+ 	         \x20       ops.add(Pair(group, token))\n\
+ 	         \x20   }}\n\n\
+	         {pratt_code}\n\n\
+ 	         {expect_code}\n\n\
          \x20   private fun parseError(message: String): ParseError {{\n\
          \x20       val token = peek()\n\
          \x20       return ParseError(message, Span(token.start, token.end))\n\
@@ -270,6 +279,73 @@ pub fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
             )
         })
         .collect()
+}
+
+/// Generate `peekOpEntry` and `prattParse` methods for Pratt parsing (Kotlin).
+fn generate_pratt_code_kotlin(
+    ir: &IrDocument,
+    terminal_map: &BTreeMap<String, String>,
+) -> String {
+    let mut out = String::new();
+
+    // Build operator table entries: (TokenKind variant, bp, assoc).
+    let mut op_entries: Vec<(String, u32, String)> = Vec::new();
+    for group in &ir.ast.op_groups {
+        for (spelling, mapping) in &group.mappings {
+            let bp = mapping.binding_power.unwrap_or(group.binding_power);
+            let assoc = mapping
+                .associativity
+                .clone()
+                .unwrap_or_else(|| group.associativity.clone());
+            let terminal_variant = ir
+                .lexicon
+                .terminals
+                .iter()
+                .find(|t| {
+                    t.value.as_deref() == Some(spelling.as_str())
+                        || t.name.as_deref() == Some(spelling.as_str())
+                })
+                .and_then(|t| terminal_map.get(&t.id))
+                .cloned();
+            if let Some(variant) = terminal_variant {
+                op_entries.push((variant, bp, assoc));
+            }
+        }
+    }
+
+    // peekOpEntry() -> Pair<Int, String>?
+    out.push_str("    private fun peekOpEntry(): Pair<Int, String>? {\n");
+    out.push_str("        return when (currentKind()) {\n");
+    for (variant, bp, assoc) in &op_entries {
+        out.push_str(&format!(
+            "            TokenKind.{variant} -> Pair({bp}, \"{assoc}\")\n"
+        ));
+    }
+    out.push_str("            else -> null\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+
+    // prattParse(minBp: Int, atom: () -> ParseResult<Unit>): ParseResult<Unit>
+    out.push_str("    private fun prattParse(minBp: Int, atom: () -> ParseResult<Unit>): ParseResult<Unit> {\n");
+    out.push_str("        atom().getOrElse { return ParseResult.Err(it) }\n");
+    out.push_str("        while (true) {\n");
+    out.push_str("            val entry = peekOpEntry()\n");
+    out.push_str("            if (entry == null || entry.first < minBp) break\n");
+    out.push_str("            val bp = entry.first\n");
+    out.push_str("            val assoc = entry.second\n");
+    out.push_str("            val opToken = peek()\n");
+    out.push_str("            bump()\n");
+    out.push_str("            val nextBp = if (assoc == \"left\") bp + 1 else bp\n");
+    out.push_str("            if (open.isNotEmpty()) {\n");
+    out.push_str("                val id = pushNode(CstNode(NodeKind.leafFromTokenKind(opToken.kind), CstNodeData.Leaf(opToken)))\n");
+    out.push_str("                pending.add(id)\n");
+    out.push_str("            }\n");
+    out.push_str("            prattParse(nextBp, atom).getOrElse { return ParseResult.Err(it) }\n");
+    out.push_str("        }\n");
+    out.push_str("        return ParseResult.Ok(Unit)\n");
+    out.push_str("    }\n");
+
+    out
 }
 
 /// Generate the top-level `parse()` entry point, or an empty string in lib mode.
@@ -454,6 +530,14 @@ fn emit_single_op(
         "error" => {
             let message = op.message.as_deref().unwrap_or("parse error");
             format!("        return ParseResult.Err(parseError(\"{message}\"))\n")
+        }
+        "pratt" => {
+            let atom_rule_id = op.rule.as_deref().unwrap_or("");
+            if let Some(method) = rule_method_map.get(atom_rule_id) {
+                format!("        prattParse(0) {{ {method}Impl() }}.getOrElse {{ return ParseResult.Err(it) }}\n")
+            } else {
+                "        return ParseResult.Err(parseError(\"unknown atom rule in pratt\"))\n".to_string()
+            }
         }
         _ => {
             format!("        /* unsupported op: {} */\n", op.op)

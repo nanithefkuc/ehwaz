@@ -102,6 +102,30 @@ fn lower_rule(
     decision_map: &BTreeMap<String, &Decision>,
     ir: &IrDocument,
 ) -> Vec<ParserOp> {
+    // Pratt-marked rules are lowered as a single `pratt` op that references
+    // the atom rule. The backend generates a precedence-climbing loop from
+    // the operator table in `ir.ast.op_groups`.
+    if ir.ast.pratt_rules.contains(&rule.name) {
+        if let Some(atom_rule_id) = extract_pratt_atom_rule(&rule.expr) {
+            let is_inlined = ir.ast.inlined_rules.contains(&rule.name);
+            let mut body = Vec::new();
+            if !is_inlined {
+                body.push(ParserOp::start_node(rule.name.clone()));
+            }
+            body.push(ParserOp {
+                op: "pratt".to_string(),
+                rule: Some(atom_rule_id),
+                ..Default::default()
+            });
+            if !is_inlined {
+                body.push(ParserOp::finish_node());
+            }
+            return body;
+        }
+        // Malformed pratt rule (no recognizable atom): fall through to normal
+        // lowering. The analyzer should have warned, but we don't panic here.
+    }
+
     let mut body_ops = lower_expr(&rule.expr, decision_map, ir);
     if body_ops.is_empty() {
         return Vec::new();
@@ -122,6 +146,40 @@ fn lower_rule(
         body.push(ParserOp::finish_node());
     }
     body
+}
+
+/// Extract the atom rule ID from a pratt rule's expression.
+///
+/// A pratt rule is expected to have the shape `atom (op atom)*`, i.e. a
+/// sequence (or bare rule reference) whose first item is a rule reference.
+/// Returns the referenced rule ID, or `None` if the shape doesn't match.
+fn extract_pratt_atom_rule(expr: &Expr) -> Option<String> {
+    match expr.kind.as_str() {
+        "rule" => expr.ref_id.clone(),
+        "sequence" => expr.items.first().and_then(|first| {
+            if first.kind == "rule" {
+                first.ref_id.clone()
+            } else {
+                None
+            }
+        }),
+        // Labels wrapping a rule reference: `atom:primary_expr`.
+        "annotation"
+            if expr
+                .annotation
+                .as_ref()
+                .is_some_and(|a| a.name == "label") =>
+        {
+            expr.body.as_ref().and_then(|body| {
+                if body.kind == "rule" {
+                    body.ref_id.clone()
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Recursively override any "error" or choice messages with the custom @expect message.
@@ -523,6 +581,7 @@ fn inline_trivial_rules(units: &mut Vec<ParserUnit>, ast: &mut Ast) {
             if contains_op(inner_ops, "choice")
                 || contains_op(inner_ops, "start_field")
                 || contains_op(inner_ops, "finish_field")
+                || contains_op(inner_ops, "pratt")
             {
                 continue;
             }
@@ -1121,5 +1180,75 @@ NUMBER = /[0-9]+/
             .filter(|op| op.op == "match_token")
             .count();
         assert_eq!(match_count, 4);
+    }
+
+    #[test]
+    fn pratt_rule_emits_pratt_op() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op {
+  infix(1, left) { "+": Add, "-": Sub }
+  infix(2, left) { "*": Mul, "/": Div }
+}
+
+@pratt expr
+expr = primary (("+" | "-" | "*" | "/") primary)*
+primary = NUMBER | "(" expr ")"
+"#;
+        let ir = lower(source);
+
+        // The expr rule should be lowered as [start_node, pratt, finish_node].
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        assert_eq!(expr_unit.body.len(), 3);
+        assert_eq!(expr_unit.body[0].op, "start_node");
+        assert_eq!(expr_unit.body[1].op, "pratt");
+        assert_eq!(expr_unit.body[2].op, "finish_node");
+
+        // The pratt op should reference the atom rule (primary).
+        let pratt_op = &expr_unit.body[1];
+        assert_eq!(
+            pratt_op.rule.as_deref(),
+            Some("rule:Test.primary"),
+            "pratt op should reference the atom rule"
+        );
+    }
+
+    #[test]
+    fn pratt_rule_not_inlined_by_l4() {
+        // The pratt rule should survive the L4 trivial-rule inlining pass
+        // even though it looks trivial (single inner op).
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix(1, left) { "+": Add } }
+
+@pratt expr
+expr = primary ("+" primary)*
+primary = NUMBER
+"#;
+        let ir = lower(source);
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr");
+        assert!(expr_unit.is_some(), "expr unit should not be inlined away");
     }
 }

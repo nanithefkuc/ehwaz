@@ -32,8 +32,11 @@ impl Analyzer {
         first_follow.compute(&ir.syntax.rules);
 
         // Detect left recursion.
+        // Pratt-marked rules are excluded: they handle left-associative
+        // recursion natively via precedence climbing, so any left-recursive
+        // cycle through them is a false positive.
         let mut lr_detector = LeftRecursionDetector::new();
-        let cycles = lr_detector.detect(&ir.syntax.rules);
+        let cycles = lr_detector.detect_with_skip(&ir.syntax.rules, &ir.ast.pratt_rules);
 
         // Build decisions, bumping k automatically if configured.
         let (mut effective_k, mut all_decisions, mut conflicts) = if !cycles.is_empty() {
