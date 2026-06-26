@@ -154,6 +154,7 @@ The **lowerer** transforms the analyzed IR into **Executable Parser IR** by gene
   - Labels → `start_field`/`finish_field` ops
   - Annotations → `start_node`/`finish_node` ops
   - Literals → `match_token`/`emit_token` ops
+- Rules marked `@pratt` are lowered to a single `pratt` op referencing the atom rule; the backend generates a precedence-climbing loop from the `%op` operator table
 - Error recovery: `error` ops with custom messages from `@expect`
 
 **Optimization passes (L1–L4):**

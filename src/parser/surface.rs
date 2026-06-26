@@ -72,6 +72,8 @@ pub enum AnnotationArg {
         target: String,
         spec: Vec<(String, String)>,
     },
+    /// `@pratt <rule>` — marks a rule for Pratt (precedence-climbing) lowering.
+    Pratt(String),
 }
 
 /// An operator group declared by `%op { ... }`.
@@ -79,8 +81,27 @@ pub enum AnnotationArg {
 pub struct OpGroup {
     /// The group name, e.g. "infix", "prefix", "postfix", or a custom name.
     pub name: String,
-    /// Token spelling → operator name mappings.
-    pub mappings: Vec<(String, String)>,
+    /// Token spelling → operator mapping.
+    pub mappings: Vec<OpMapping>,
+    /// Group-level default binding power (0 if unset).
+    pub binding_power: u32,
+    /// Group-level default associativity: "left", "right", or "none".
+    pub associativity: String,
+    /// Fixity: "infix", "prefix", or "postfix". Defaults to the group name.
+    pub fixity: String,
+}
+
+/// A single operator mapping within an `%op` group.
+#[derive(Debug, Clone)]
+pub struct OpMapping {
+    /// The token spelling, e.g. "+".
+    pub spelling: String,
+    /// The operator variant name, e.g. "Add".
+    pub op_name: String,
+    /// Per-operator binding power override (None = inherit group default).
+    pub binding_power: Option<u32>,
+    /// Per-operator associativity override (None = inherit group default).
+    pub associativity: Option<String>,
 }
 
 /// Directive value for `%op { ... }`.

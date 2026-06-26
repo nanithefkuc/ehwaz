@@ -416,8 +416,34 @@ impl Expr {
 pub struct OpGroup {
     /// The group name, e.g. "infix", "prefix", "postfix".
     pub name: String,
-    /// Token spelling → operator name mappings.
-    pub mappings: BTreeMap<String, String>,
+    /// Token spelling → operator mapping.
+    pub mappings: BTreeMap<String, OpMapping>,
+    /// Group-level default binding power (0 if unset).
+    #[serde(default)]
+    pub binding_power: u32,
+    /// Group-level default associativity: "left", "right", or "none".
+    #[serde(default = "default_associativity")]
+    pub associativity: String,
+    /// Fixity: "infix", "prefix", or "postfix". Defaults to the group name.
+    #[serde(default)]
+    pub fixity: String,
+}
+
+/// A single operator mapping within an `%op` group.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpMapping {
+    /// The operator variant name, e.g. "Add".
+    pub op_name: String,
+    /// Per-operator binding power override (None = inherit group default).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub binding_power: Option<u32>,
+    /// Per-operator associativity override (None = inherit group default).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub associativity: Option<String>,
+}
+
+fn default_associativity() -> String {
+    "left".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -435,6 +461,9 @@ pub struct Ast {
     /// List patterns declared via `@list`.
     #[serde(default)]
     pub lists: Vec<AstList>,
+    /// Rules marked `@pratt`; lowered as Pratt (precedence-climbing) loops.
+    #[serde(default)]
+    pub pratt_rules: BTreeSet<String>,
 }
 
 impl Ast {
@@ -447,6 +476,7 @@ impl Ast {
             op_groups: Vec::new(),
             inlined_rules: BTreeSet::new(),
             lists: Vec::new(),
+            pratt_rules: BTreeSet::new(),
         }
     }
 }
@@ -768,6 +798,7 @@ mod tests {
         assert!(doc.ast.nodes.is_empty());
         assert!(doc.ast.op_groups.is_empty());
         assert!(doc.ast.inlined_rules.is_empty());
+        assert!(doc.ast.pratt_rules.is_empty());
         assert!(doc.analysis.diagnostics.is_empty());
         assert!(doc.parser.units.is_empty());
         assert!(doc.dependencies.is_empty());
@@ -801,6 +832,7 @@ mod tests {
         assert!(ast.op_groups.is_empty());
         assert!(ast.inlined_rules.is_empty());
         assert!(ast.lists.is_empty());
+        assert!(ast.pratt_rules.is_empty());
     }
 
     #[test]

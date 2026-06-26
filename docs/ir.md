@@ -191,7 +191,7 @@ Expression nodes form a tree within each rule.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `name` | `String` | Annotation name: `"label"`, `"op"`, `"inline"`, `"list"`, `"node"`, `"field"`, `"expect"` |
+| `name` | `String` | Annotation name: `"label"`, `"op"`, `"inline"`, `"list"`, `"node"`, `"field"`, `"expect"`, `"pratt"` |
 | `args` | `[String]` | Annotation arguments |
 
 ## Section: `ast`
@@ -206,9 +206,10 @@ AST node, field, and event declarations.
 | `annotations_enabled` | `bool` | Whether annotations are processed |
 | `nodes` | `[AstNode]` | AST node type declarations |
 | `events` | `[AstEvent]` | AST construction events |
-| `op_groups` | `[OpGroup]` | Operator group declarations |
+| `op_groups` | `[OpGroup]` | Operator group declarations with binding power and associativity |
 | `inlined_rules` | `[String]` | Rules marked with `@inline` |
 | `lists` | `[AstList]` | List pattern declarations |
+| `pratt_rules` | `[String]` | Rules marked with `@pratt` (lowered as Pratt parsers) |
 
 ### `AstNode`
 
@@ -235,6 +236,24 @@ AST node, field, and event declarations.
 | `target_rule` | `String` | Rule ID |
 | `separator` | `String` | Separator token |
 | `allow_trailing` | `bool` | Whether trailing separator is allowed |
+
+### `OpGroup`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `name` | `String` | Group name (e.g. `"infix"`, `"prefix"`) |
+| `mappings` | `{String: OpMapping}` | Token spelling → operator mapping |
+| `binding_power` | `u32` | Group-level default binding power (0 if unset) |
+| `associativity` | `String` | Group-level default: `"left"`, `"right"`, `"none"` |
+| `fixity` | `String` | `"infix"`, `"prefix"`, or `"postfix"` |
+
+### `OpMapping`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `op_name` | `String` | Operator variant name (e.g. `"Add"`) |
+| `binding_power` | `u32?` | Per-operator override (None = inherit group default) |
+| `associativity` | `String?` | Per-operator override (None = inherit group default) |
 
 ### `AstEvent`
 
@@ -385,6 +404,7 @@ Executable parser operations populated by the lowerer.
 | `start_field` | Begin a named field |
 | `finish_field` | End a named field |
 | `emit_op` | Emit an operator binding |
+| `pratt` | Pratt (precedence-climbing) parse loop; `rule` field references the atom rule |
 
 ### `ParserOpArm`
 

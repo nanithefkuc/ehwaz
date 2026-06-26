@@ -375,6 +375,7 @@ define_fixture_tests!("arith-labeled", "rust");
 define_fixture_tests!("json", "rust");
 define_fixture_tests!("list", "rust");
 define_fixture_tests!("optional", "rust");
+define_fixture_tests!("pratt-expr", "rust");
 
 // Kotlin backend CST tests for all fixtures.
 define_fixture_tests!("arith", "kotlin");
@@ -382,6 +383,7 @@ define_fixture_tests!("arith-labeled", "kotlin");
 define_fixture_tests!("json", "kotlin");
 define_fixture_tests!("list", "kotlin");
 define_fixture_tests!("optional", "kotlin");
+define_fixture_tests!("pratt-expr", "kotlin");
 
 // Rust backend AST tests for labeled fixtures only.
 define_ast_fixture_tests!("arith-labeled", "rust");

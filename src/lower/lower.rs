@@ -1,6 +1,6 @@
 use crate::canonical::ir::{
-    Decision, Expr, IrDocument, ParserOp, ParserOpArm, ParserSection, ParserStrategy, ParserUnit,
-    RuleDef,
+    Ast, Decision, Expr, IrDocument, ParserOp, ParserOpArm, ParserSection, ParserStrategy,
+    ParserUnit, RuleDef,
 };
 use crate::util::fingerprint::fingerprint_str;
 use crate::util::uid::{self, generate_uid};
@@ -54,7 +54,11 @@ impl Lowerer {
         }
 
         if run_passes {
-            collapse_adjacent_cst_nodes(&mut units);
+            collapse_adjacent_cst_nodes(&mut units, &ir.ast);
+        }
+
+        if run_passes {
+            inline_trivial_rules(&mut units, &mut ir.ast);
         }
 
         for unit in &mut units {
@@ -98,6 +102,30 @@ fn lower_rule(
     decision_map: &BTreeMap<String, &Decision>,
     ir: &IrDocument,
 ) -> Vec<ParserOp> {
+    // Pratt-marked rules are lowered as a single `pratt` op that references
+    // the atom rule. The backend generates a precedence-climbing loop from
+    // the operator table in `ir.ast.op_groups`.
+    if ir.ast.pratt_rules.contains(&rule.name) {
+        if let Some(atom_rule_id) = extract_pratt_atom_rule(&rule.expr) {
+            let is_inlined = ir.ast.inlined_rules.contains(&rule.name);
+            let mut body = Vec::new();
+            if !is_inlined {
+                body.push(ParserOp::start_node(rule.name.clone()));
+            }
+            body.push(ParserOp {
+                op: "pratt".to_string(),
+                rule: Some(atom_rule_id),
+                ..Default::default()
+            });
+            if !is_inlined {
+                body.push(ParserOp::finish_node());
+            }
+            return body;
+        }
+        // Malformed pratt rule (no recognizable atom): fall through to normal
+        // lowering. The analyzer should have warned, but we don't panic here.
+    }
+
     let mut body_ops = lower_expr(&rule.expr, decision_map, ir);
     if body_ops.is_empty() {
         return Vec::new();
@@ -118,6 +146,40 @@ fn lower_rule(
         body.push(ParserOp::finish_node());
     }
     body
+}
+
+/// Extract the atom rule ID from a pratt rule's expression.
+///
+/// A pratt rule is expected to have the shape `atom (op atom)*`, i.e. a
+/// sequence (or bare rule reference) whose first item is a rule reference.
+/// Returns the referenced rule ID, or `None` if the shape doesn't match.
+fn extract_pratt_atom_rule(expr: &Expr) -> Option<String> {
+    match expr.kind.as_str() {
+        "rule" => expr.ref_id.clone(),
+        "sequence" => expr.items.first().and_then(|first| {
+            if first.kind == "rule" {
+                first.ref_id.clone()
+            } else {
+                None
+            }
+        }),
+        // Labels wrapping a rule reference: `atom:primary_expr`.
+        "annotation"
+            if expr
+                .annotation
+                .as_ref()
+                .is_some_and(|a| a.name == "label") =>
+        {
+            expr.body.as_ref().and_then(|body| {
+                if body.kind == "rule" {
+                    body.ref_id.clone()
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Recursively override any "error" or choice messages with the custom @expect message.
@@ -346,7 +408,7 @@ fn find_expr_by_id<'a>(exprs: &'a [Expr], id: &str) -> Option<&'a Expr> {
     exprs.iter().find(|e| e.id == id)
 }
 
-fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>) {
+fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>, ast: &Ast) {
     loop {
         let incoming_calls = build_incoming_call_counts(units);
         let mut collapse: Option<(usize, usize)> = None;
@@ -399,6 +461,15 @@ fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>) {
             let inner_ops = &callee.body[1..callee.body.len() - 1];
             if contains_op(inner_ops, "choice") {
                 continue;
+            }
+
+            // AST guard: a callee with an AST node carrying fields would lose
+            // those fields when its `start_node`/`finish_node` wrapper is
+            // replaced by the caller's, so skip it.
+            if let Some(node) = ast.nodes.iter().find(|n| &n.source_rule == callee_rule_id) {
+                if !node.fields.is_empty() {
+                    continue;
+                }
             }
 
             collapse = Some((caller_idx, callee_idx));
@@ -459,6 +530,167 @@ fn contains_op(ops: &[ParserOp], target: &str) -> bool {
     }
 
     false
+}
+
+/// L5: inline trivial wrapper rules into their sole caller.
+///
+/// A rule is eligible when:
+/// - it has exactly one incoming call site,
+/// - its body is `[start_node, <flat ops...>, finish_node]` (or just `<flat
+///   ops...>` when `@inline`d) where the flat ops contain no `choice`,
+///   `start_field`, or `finish_field`, and
+/// - it has no AST node with fields (those would be lost by inlining).
+///
+/// When inlined, the callee's `start_node`/`finish_node` are dropped and its
+/// inner ops are spliced into the caller at the call site. If the callee has an
+/// AST node without fields, its `source_rule` is rewritten to the caller's rule
+/// id so the AST shape is preserved.
+fn inline_trivial_rules(units: &mut Vec<ParserUnit>, ast: &mut Ast) {
+    loop {
+        let incoming_calls = build_incoming_call_counts(units);
+        let mut inline: Option<(usize, usize)> = None;
+
+        for (callee_idx, callee) in units.iter().enumerate() {
+            let callee_rule_id = callee.rule.clone();
+
+            if incoming_calls.get(&callee_rule_id).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+
+            let callee_short_name = callee_rule_id
+                .rsplit_once('.')
+                .map(|(_, n)| n)
+                .unwrap_or(&callee_rule_id);
+            let is_inlined = ast.inlined_rules.contains(callee_short_name);
+
+            // Determine the inner ops (between start_node/finish_node, or the
+            // whole body when @inline suppresses the wrapper).
+            let inner_ops: &[ParserOp] = if is_inlined {
+                callee.body.as_slice()
+            } else {
+                if callee.body.len() < 2 {
+                    continue;
+                }
+                if callee.body.first().is_none_or(|op| op.op != "start_node")
+                    || callee.body.last().is_none_or(|op| op.op != "finish_node")
+                {
+                    continue;
+                }
+                &callee.body[1..callee.body.len() - 1]
+            };
+            if contains_op(inner_ops, "choice")
+                || contains_op(inner_ops, "start_field")
+                || contains_op(inner_ops, "finish_field")
+                || contains_op(inner_ops, "pratt")
+            {
+                continue;
+            }
+
+            // AST guard: a callee with an AST node carrying fields would lose
+            // those fields when its `start_node`/`finish_node` wrapper is
+            // dropped, so skip it.
+            if let Some(node) = ast.nodes.iter().find(|n| n.source_rule == callee_rule_id) {
+                if !node.fields.is_empty() {
+                    continue;
+                }
+            }
+
+            // Find the sole caller. A caller is any unit whose body contains a
+            // `call(callee_rule_id)` op (recursively). The caller must differ
+            // from the callee (no self-inlining).
+            let caller_idx = units.iter().enumerate().find(|(idx, unit)| {
+                *idx != callee_idx && contains_call(&unit.body, &callee_rule_id)
+            });
+
+            let Some((caller_idx, _)) = caller_idx else {
+                continue;
+            };
+
+            // Don't inline away the sole remaining unit.
+            if units.len() == 1 {
+                continue;
+            }
+
+            inline = Some((caller_idx, callee_idx));
+            break;
+        }
+
+        let Some((caller_idx, callee_idx)) = inline else {
+            break;
+        };
+
+        let callee_rule_id = units[callee_idx].rule.clone();
+        let caller_rule_id = units[caller_idx].rule.clone();
+        let is_inlined = {
+            let short = callee_rule_id
+                .rsplit_once('.')
+                .map(|(_, n)| n)
+                .unwrap_or(&callee_rule_id);
+            ast.inlined_rules.contains(short)
+        };
+        let callee_body = units[callee_idx].body.clone();
+        let inner_ops: Vec<ParserOp> = if is_inlined {
+            callee_body
+        } else {
+            callee_body[1..callee_body.len() - 1].to_vec()
+        };
+
+        // Splice the callee's inner ops into the caller at the call site.
+        let caller_body = std::mem::take(&mut units[caller_idx].body);
+        units[caller_idx].body = splice_call(&caller_body, &callee_rule_id, &inner_ops);
+
+        // Preserve AST node identity: if the callee had a field-less AST node,
+        // repoint it at the caller's rule so `cst_to_ast` still produces it.
+        if let Some(node) = ast
+            .nodes
+            .iter_mut()
+            .find(|n| n.source_rule == callee_rule_id)
+        {
+            node.source_rule = caller_rule_id.clone();
+        }
+
+        units.remove(callee_idx);
+    }
+}
+
+/// Recursively check whether `ops` contains a `call(rule_id)` op.
+fn contains_call(ops: &[ParserOp], rule_id: &str) -> bool {
+    for op in ops {
+        if op.op == "call" && op.rule.as_deref() == Some(rule_id) {
+            return true;
+        }
+        for arm in &op.arms {
+            if contains_call(&arm.do_ops, rule_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Recursively replace the first `call(rule_id)` op with `inner_ops`, returning a
+/// new op vector. Returns `None` if no call site was found.
+fn splice_call(ops: &[ParserOp], rule_id: &str, inner_ops: &[ParserOp]) -> Vec<ParserOp> {
+    let mut out = Vec::new();
+    let mut spliced = false;
+    for op in ops {
+        if !spliced && op.op == "call" && op.rule.as_deref() == Some(rule_id) {
+            out.extend(inner_ops.iter().cloned());
+            spliced = true;
+            continue;
+        }
+        let mut rewritten = op.clone();
+        if !rewritten.arms.is_empty() {
+            for arm in &mut rewritten.arms {
+                if !spliced && contains_call(&arm.do_ops, rule_id) {
+                    arm.do_ops = splice_call(&arm.do_ops, rule_id, inner_ops);
+                    spliced = true;
+                }
+            }
+        }
+        out.push(rewritten);
+    }
+    out
 }
 
 fn fingerprint_ops(ops: &[ParserOp]) -> String {
@@ -810,5 +1042,213 @@ NUMBER = /[0-9]+/
             .find(|op| op.op == "error")
             .expect("error op for non-covering choice");
         assert_eq!(err_op.message.as_deref(), Some("custom message for stmt"));
+    }
+
+    #[test]
+    fn pass_l5_inlines_flat_sequence_callee_into_caller() {
+        // `inner` is a flat sequence (call + optional) with a single caller; it
+        // should be inlined into `outer`, dropping `inner`'s start/finish node.
+        let source = r#"
+%grammar Test
+%start outer
+
+outer = inner
+inner = NUMBER ("," NUMBER)?
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        // `inner` unit should be gone.
+        assert!(!ir.parser.units.iter().any(|u| u.rule == "rule:Test.inner"));
+
+        let outer = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.outer")
+            .expect("outer unit missing");
+        // outer should no longer call inner; it should directly contain the
+        // match_token + optional ops that came from inner's body.
+        assert!(!outer.body.iter().any(|op| op.op == "call"));
+        assert!(outer.body.iter().any(|op| op.op == "optional"));
+    }
+
+    #[test]
+    fn pass_l5_skips_callee_with_ast_fields() {
+        // `inner` has an AST node with a field; inlining would lose it, so the
+        // pass must skip.
+        let source = r#"
+%grammar Test
+%start outer
+
+outer = inner
+inner = value:NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        // `inner` survives because it has a labelled field.
+        assert!(ir.parser.units.iter().any(|u| u.rule == "rule:Test.inner"));
+        let outer = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.outer")
+            .expect("outer unit missing");
+        assert!(outer.body.iter().any(|op| op.op == "call"));
+    }
+
+    #[test]
+    fn pass_l5_inlines_expression_chain() {
+        // Mirrors the JavaScript fixture's `expr = assign_expr` chain (without
+        // the recursive tail, which would make `assign_expr` multi-call and thus
+        // ineligible). `expr` is a pure wrapper around `assign_expr`; `assign_expr`
+        // is a flat sequence (call + optional). After L5, `assign_expr` should be
+        // inlined into `expr`, and `expr`'s body should directly contain
+        // `assign_expr`'s ops.
+        let source = r#"
+%grammar Test
+%start expr
+
+expr = assign_expr
+assign_expr = logic_or_expr ("=")?
+logic_or_expr = NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        assert!(
+            !ir.parser
+                .units
+                .iter()
+                .any(|u| u.rule == "rule:Test.assign_expr")
+        );
+
+        let expr = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+        // expr should no longer call assign_expr; it should directly contain
+        // the optional tail from assign_expr and (after further inlining of
+        // logic_or_expr) a match_token for NUMBER.
+        assert!(
+            !expr
+                .body
+                .iter()
+                .any(|op| op.op == "call" && op.rule.as_deref() == Some("rule:Test.assign_expr"))
+        );
+        assert!(expr.body.iter().any(|op| op.op == "optional"));
+        assert!(expr.body.iter().any(|op| op.op == "match_token"));
+    }
+
+    #[test]
+    fn pass_l5_respects_inlined_callee() {
+        // An `@inline`d callee has no start_node/finish_node wrapper; L5 should
+        // splice its body directly.
+        let source = r#"
+%grammar Test
+%start outer
+
+@inline inner
+outer = inner "," NUMBER
+inner = NUMBER NUMBER
+
+NUMBER = /[0-9]+/
+"#;
+        let ir = lower(source);
+
+        // `inner` is inlined away.
+        assert!(!ir.parser.units.iter().any(|u| u.rule == "rule:Test.inner"));
+
+        let outer = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.outer")
+            .expect("outer unit missing");
+        // outer should contain four match_token ops (two from inner, one for
+        // ",", one for the trailing NUMBER) — no calls.
+        assert!(!outer.body.iter().any(|op| op.op == "call"));
+        let match_count = outer
+            .body
+            .iter()
+            .filter(|op| op.op == "match_token")
+            .count();
+        assert_eq!(match_count, 4);
+    }
+
+    #[test]
+    fn pratt_rule_emits_pratt_op() {
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op {
+  infix(1, left) { "+": Add, "-": Sub }
+  infix(2, left) { "*": Mul, "/": Div }
+}
+
+@pratt expr
+expr = primary (("+" | "-" | "*" | "/") primary)*
+primary = NUMBER | "(" expr ")"
+"#;
+        let ir = lower(source);
+
+        // The expr rule should be lowered as [start_node, pratt, finish_node].
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr")
+            .expect("expr unit missing");
+
+        assert_eq!(expr_unit.body.len(), 3);
+        assert_eq!(expr_unit.body[0].op, "start_node");
+        assert_eq!(expr_unit.body[1].op, "pratt");
+        assert_eq!(expr_unit.body[2].op, "finish_node");
+
+        // The pratt op should reference the atom rule (primary).
+        let pratt_op = &expr_unit.body[1];
+        assert_eq!(
+            pratt_op.rule.as_deref(),
+            Some("rule:Test.primary"),
+            "pratt op should reference the atom rule"
+        );
+    }
+
+    #[test]
+    fn pratt_rule_not_inlined_by_l4() {
+        // The pratt rule should survive the L4 trivial-rule inlining pass
+        // even though it looks trivial (single inner op).
+        let source = r#"
+%grammar Test
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+%op { infix(1, left) { "+": Add } }
+
+@pratt expr
+expr = primary ("+" primary)*
+primary = NUMBER
+"#;
+        let ir = lower(source);
+        let expr_unit = ir
+            .parser
+            .units
+            .iter()
+            .find(|u| u.rule == "rule:Test.expr");
+        assert!(expr_unit.is_some(), "expr unit should not be inlined away");
     }
 }

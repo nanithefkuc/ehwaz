@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::generate::format_rust_source;
-use super::token::{to_pascal_case, to_snake_case};
+use super::token::{make_unique_variant, to_pascal_case, to_snake_case};
 
 /// Region markers for the Rust AST section.
 pub const AST_REGION_START: &str = "// <ehwaz:region ast:start>";
@@ -18,11 +18,22 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
     let mut out = String::new();
 
     // Generate operator enums from %op groups.
-    for group in &ir.ast.op_groups {
-        let enum_name = to_pascal_case(&group.name) + "Op";
+    // Assign unique enum names: when multiple groups share the same name
+    // (e.g. multiple "infix" groups at different precedence levels), append
+    // a numeric suffix.
+    let mut used_enum_names: BTreeSet<String> = BTreeSet::new();
+    let enum_names: Vec<String> = ir
+        .ast
+        .op_groups
+        .iter()
+        .map(|group| make_unique_variant(&(to_pascal_case(&group.name) + "Op"), &mut used_enum_names))
+        .collect();
+
+    for (group, enum_name) in ir.ast.op_groups.iter().zip(enum_names.iter()) {
         writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]").unwrap();
         writeln!(out, "pub enum {enum_name} {{").unwrap();
-        for (_spelling, op_name) in &group.mappings {
+        for (_spelling, mapping) in &group.mappings {
+            let op_name = &mapping.op_name;
             writeln!(out, "    {op_name},").unwrap();
         }
         writeln!(out, "}}").unwrap();
@@ -36,7 +47,8 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
         )
         .unwrap();
         writeln!(out, "        match text {{").unwrap();
-        for (spelling, op_name) in &group.mappings {
+        for (spelling, mapping) in &group.mappings {
+            let op_name = &mapping.op_name;
             writeln!(
                 out,
                 "            \"{spelling}\" => Some({enum_name}::{op_name}),"
@@ -69,8 +81,7 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
         )
         .unwrap();
         writeln!(out, "    match group {{").unwrap();
-        for group in &ir.ast.op_groups {
-            let enum_name = to_pascal_case(&group.name) + "Op";
+        for (group, enum_name) in ir.ast.op_groups.iter().zip(enum_names.iter()) {
             writeln!(out, "        \"{group_name}\" => {enum_name}::from_token_text(text).map(ResolvedOp::{enum_name}),", group_name = group.name, enum_name = enum_name).unwrap();
         }
         writeln!(out, "        _ => None,").unwrap();
@@ -85,8 +96,7 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
         .unwrap();
         writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]").unwrap();
         writeln!(out, "pub enum ResolvedOp {{").unwrap();
-        for group in &ir.ast.op_groups {
-            let enum_name = to_pascal_case(&group.name) + "Op";
+        for enum_name in &enum_names {
             writeln!(out, "    {enum_name}({enum_name}),").unwrap();
         }
         writeln!(out, "}}").unwrap();
@@ -475,8 +485,30 @@ fn ast_element_type(element: &str, ir: &IrDocument, needs_lifetime: &BTreeSet<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canonical::ir::{AstField, AstNode, IrDocument, OpGroup};
+    use crate::canonical::ir::{AstField, AstNode, IrDocument, OpGroup, OpMapping};
     use std::collections::BTreeMap;
+
+    fn op_mapping(op_name: &str) -> OpMapping {
+        OpMapping {
+            op_name: op_name.to_string(),
+            binding_power: None,
+            associativity: None,
+        }
+    }
+
+    fn op_group(name: &str, entries: &[(&str, &str)]) -> OpGroup {
+        let mut mappings = BTreeMap::new();
+        for (spelling, op_name) in entries {
+            mappings.insert(spelling.to_string(), op_mapping(op_name));
+        }
+        OpGroup {
+            name: name.to_string(),
+            mappings,
+            binding_power: 0,
+            associativity: "left".to_string(),
+            fixity: name.to_string(),
+        }
+    }
 
     fn make_ir_with_ast_nodes(nodes: Vec<AstNode>) -> IrDocument {
         let mut ir = IrDocument::new("Test");
@@ -629,13 +661,7 @@ mod tests {
     #[test]
     fn generate_ast_section_includes_op_group_enum() {
         let mut ir = IrDocument::new("Test");
-        let mut mappings = BTreeMap::new();
-        mappings.insert("+".to_string(), "Add".to_string());
-        mappings.insert("-".to_string(), "Sub".to_string());
-        ir.ast.op_groups.push(OpGroup {
-            name: "infix".to_string(),
-            mappings,
-        });
+        ir.ast.op_groups.push(op_group("infix", &[("+", "Add"), ("-", "Sub")]));
 
         let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("pub enum InfixOp"));
@@ -647,12 +673,7 @@ mod tests {
     #[test]
     fn generate_ast_section_includes_resolve_op_function() {
         let mut ir = IrDocument::new("Test");
-        let mut mappings = BTreeMap::new();
-        mappings.insert("+".to_string(), "Add".to_string());
-        ir.ast.op_groups.push(OpGroup {
-            name: "infix".to_string(),
-            mappings,
-        });
+        ir.ast.op_groups.push(op_group("infix", &[("+", "Add")]));
 
         let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("pub fn resolve_op"));
@@ -780,18 +801,8 @@ mod tests {
     #[test]
     fn generate_ast_section_handles_multiple_op_groups() {
         let mut ir = IrDocument::new("Test");
-        let mut mappings1 = BTreeMap::new();
-        mappings1.insert("+".to_string(), "Add".to_string());
-        ir.ast.op_groups.push(OpGroup {
-            name: "infix".to_string(),
-            mappings: mappings1,
-        });
-        let mut mappings2 = BTreeMap::new();
-        mappings2.insert("!".to_string(), "Not".to_string());
-        ir.ast.op_groups.push(OpGroup {
-            name: "prefix".to_string(),
-            mappings: mappings2,
-        });
+        ir.ast.op_groups.push(op_group("infix", &[("+", "Add")]));
+        ir.ast.op_groups.push(op_group("prefix", &[("!", "Not")]));
 
         let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("InfixOp"));

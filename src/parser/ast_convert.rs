@@ -87,10 +87,10 @@ impl<'a> AstConverter<'a> {
         if let Some(group_name) = group_name {
             // Resolve against a specific group.
             let group = self.op_groups.get(group_name)?;
-            if let Some(variant) = group.mappings.get(token_text) {
+            if let Some(mapping) = group.mappings.get(token_text) {
                 return Some(AstValue::Op {
                     group: group.name.clone(),
-                    variant: variant.clone(),
+                    variant: mapping.op_name.clone(),
                     text: token_text.to_string(),
                 });
             }
@@ -99,10 +99,10 @@ impl<'a> AstConverter<'a> {
 
         // Bare @op: search all groups.
         for group in self.op_groups.values() {
-            if let Some(variant) = group.mappings.get(token_text) {
+            if let Some(mapping) = group.mappings.get(token_text) {
                 return Some(AstValue::Op {
                     group: group.name.clone(),
-                    variant: variant.clone(),
+                    variant: mapping.op_name.clone(),
                     text: token_text.to_string(),
                 });
             }
@@ -115,16 +115,33 @@ impl<'a> AstConverter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canonical::ir::{AstNode, IrDocument, OpGroup};
+    use crate::canonical::ir::{AstNode, IrDocument, OpGroup, OpMapping};
 
     fn make_ir_with_op_group() -> IrDocument {
         let mut doc = IrDocument::new("Test");
         let mut mappings = BTreeMap::new();
-        mappings.insert("+".to_string(), "Plus".to_string());
-        mappings.insert("-".to_string(), "Minus".to_string());
+        mappings.insert(
+            "+".to_string(),
+            OpMapping {
+                op_name: "Plus".to_string(),
+                binding_power: None,
+                associativity: None,
+            },
+        );
+        mappings.insert(
+            "-".to_string(),
+            OpMapping {
+                op_name: "Minus".to_string(),
+                binding_power: None,
+                associativity: None,
+            },
+        );
         doc.ast.op_groups.push(OpGroup {
             name: "infix".to_string(),
             mappings,
+            binding_power: 0,
+            associativity: "left".to_string(),
+            fixity: "infix".to_string(),
         });
         doc.ast.nodes.push(AstNode {
             id: "ast:Test:ExprNode".to_string(),
