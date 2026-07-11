@@ -44,6 +44,14 @@ impl RustBackend {
         let _ = self.keep_trivia; // controls trivia in generated AST (future: filter in cst_to_ast)
         let terminal_map = token::build_terminal_map(ir);
         let node_kind_map = token::build_node_kind_map(ir, &terminal_map);
+        // For LALR grammars, extend the node_kind_map with synthetic helper
+        // nonterminals so the NodeKind enum includes them. The LALR driver
+        // emits start_node for every reduction (including synthetic helpers).
+        let node_kind_map = if ir.parser.strategy.family == "lalr" {
+            parser::extend_node_kind_map_for_lalr(&node_kind_map, ir.lr.as_ref().expect("LALR strategy without lr table"))
+        } else {
+            node_kind_map
+        };
         let mut sections = Vec::new();
 
         let tokens_section = token::generate_tokens_section(ir, &terminal_map);

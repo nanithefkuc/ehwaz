@@ -1,0 +1,11 @@
+%grammar LalrArith
+%type LALR
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+expr   = term (("+" | "-") term)*
+term   = factor (("*" | "/") factor)*
+factor = NUMBER | "(" expr ")"

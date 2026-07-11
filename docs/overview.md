@@ -38,6 +38,12 @@ src/
 ├── lower/               # Lowerer: Analyzed IR → Executable Parser IR
 │   ├── lower.rs         # Lowering logic (passes L1-L4)
 │   └── ir.rs            # Re-exports canonical IR as executable IR
+├── lr/                  # LALR(1) construction (for %type LALR grammars)
+│   ├── bnf.rs           # EBNF → BNF flattening
+│   ├── items.rs         # LR(1) item-set construction (closure/goto)
+│   ├── lalr.rs          # LALR(1) state merging
+│   ├── precedence.rs    # %op-based conflict resolution
+│   └── table.rs         # Action/goto table construction + conflicts
 ├── dfa_compiler/        # DFA compiler for terminal regexes
 │   ├── compiler.rs      # Compile regex → dense DFA
 │   └── dense.rs         # DFA extraction and optimization
@@ -139,6 +145,8 @@ Passes that modify the AST trigger re-analysis (FIRST/FOLLOW recomputation). The
 
 **Auto-k bumping:** When `%type LL(k)` is declared, if conflicts are detected at the declared `k`, the analyzer automatically bumps `k` up to a maximum (default max_k = 2) and recomputes. This is reported in the `GrammarClass.effective_k` field.
 
+**LALR path (`%type LALR`):** When the parser family is `LALR`, the analyzer takes a separate path (`src/lr/`) instead of the LL(k) analysis above. It flattens EBNF to BNF, constructs LR(1) item sets, merges them to LALR(1), and builds action/goto tables (`LrTable`) attached to `ir.lr`. Left recursion is the natural form under LALR and produces no error. Shift/reduce conflicts are resolved using `%op` precedence (yacc-style: a production's precedence is its rightmost terminal's binding power); unresolved conflicts become `lr_shift_reduce_conflict` / `lr_reduce_reduce_conflict` diagnostics. `@pratt` is rejected under LALR.
+
 ### Stage 5: Lowering (`src/lower/`)
 
 The **lowerer** transforms the analyzed IR into **Executable Parser IR** by generating parser operations.
@@ -163,7 +171,7 @@ The **lowerer** transforms the analyzed IR into **Executable Parser IR** by gene
 - **L3 — Repeated Optional Collapse:** Converts repeated optional patterns to zero-or-more repeats
 - **L4 — Terminal Sequence Optimization:** Merges adjacent terminal consumption ops
 
-**Parser strategy:** The generated strategy is always `recursive_descent` with `lookahead_k` set to the effective k from analysis.
+**Parser strategy:** For LL grammars, the generated strategy is `recursive_descent` with `lookahead_k` set to the effective k from analysis. For LALR grammars, the strategy is `lalr` and the lowerer skips `ParserOp` lowering entirely (the `LrTable` in `ir.lr` is the source of truth); the backend emits a table-driven driver instead.
 
 ### Stage 6: Backend Code Generation (`src/backend/`)
 

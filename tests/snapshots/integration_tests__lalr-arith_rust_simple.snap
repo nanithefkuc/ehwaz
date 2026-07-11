@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+{"kind":"expr","children":[{"kind":"term","children":[{"kind":"factor","children":[{"kind":"term:LalrArith.NUMBER","text":"1"}]},{"kind":"LalrArith.term.__h0","children":[]}]},{"kind":"LalrArith.expr.__h0","children":[{"kind":"LalrArith.expr.__h0","children":[]},{"kind":"LalrArith.expr.__h1","children":[{"kind":"LalrArith.expr.__h2","children":[{"kind":"term:LalrArith._lit_plus","text":"+"}]},{"kind":"term","children":[{"kind":"factor","children":[{"kind":"term:LalrArith.NUMBER","text":"2"}]},{"kind":"LalrArith.term.__h0","children":[{"kind":"LalrArith.term.__h0","children":[]},{"kind":"LalrArith.term.__h1","children":[{"kind":"LalrArith.term.__h2","children":[{"kind":"term:LalrArith._lit_star","text":"*"}]},{"kind":"factor","children":[{"kind":"term:LalrArith.NUMBER","text":"3"}]}]}]}]}]}]}]}

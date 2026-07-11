@@ -1,12 +1,15 @@
 //! Build script for `ehwaz-bench`.
 //!
-//! Regenerates the benchmark parser from `tests/fixtures/javascript.ehwaz` (in the
-//! workspace root) whenever the grammar or any codegen-relevant source file changes.
-//! The generated parser is written to `OUT_DIR/generated_parser.rs` and `include!`d
-//! by `benches/parser.rs`.
+//! Regenerates benchmark parsers from fixtures in the workspace root
+//! whenever a grammar or codegen-relevant source file changes. Two parsers
+//! are generated:
 //!
-//! This guarantees the benchmark always measures current codegen rather than a stale
-//! checked-in snapshot, without introducing a cyclic dependency on the `ehwaz` crate.
+//! - `generated_parser.rs` — LL recursive-descent from `javascript.ehwaz`.
+//! - `generated_lalr_parser.rs` — LALR(1) table-driven from `javascript-lalr.ehwaz`.
+//!
+//! Both cover the same JavaScript-subset language, enabling direct LL vs
+//! LALR performance comparison. The generated parsers are written to
+//! `OUT_DIR` and `include!`d by `benches/parser.rs`.
 
 use std::env;
 use std::fs;
@@ -23,10 +26,12 @@ fn main() {
     let workspace_root =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("..");
 
-    let fixture_path = workspace_root.join("tests/fixtures/javascript.ehwaz");
+    let ll_fixture = workspace_root.join("tests/fixtures/javascript.ehwaz");
+    let lalr_fixture = workspace_root.join("tests/fixtures/javascript-lalr.ehwaz");
 
-    // Re-run if the fixture or any codegen-relevant source changes.
-    println!("cargo:rerun-if-changed={}", fixture_path.display());
+    // Re-run if the fixtures or any codegen-relevant source changes.
+    println!("cargo:rerun-if-changed={}", ll_fixture.display());
+    println!("cargo:rerun-if-changed={}", lalr_fixture.display());
     rerun_if_changed_dir(&workspace_root.join("src/backend/rust"));
     rerun_if_changed_dir(&workspace_root.join("src/canonical"));
     rerun_if_changed_dir(&workspace_root.join("src/analyze"));
@@ -34,8 +39,21 @@ fn main() {
     rerun_if_changed_dir(&workspace_root.join("src/parser"));
     rerun_if_changed_dir(&workspace_root.join("src/dfa_compiler"));
     rerun_if_changed_dir(&workspace_root.join("src/util"));
+    rerun_if_changed_dir(&workspace_root.join("src/lr"));
 
-    let source = fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
+    // Generate the LL (recursive-descent) parser.
+    generate_parser(&ll_fixture, "generated_parser.rs", &workspace_root);
+
+    // Generate the LALR(1) table-driven parser.
+    generate_parser(&lalr_fixture, "generated_lalr_parser.rs", &workspace_root);
+}
+
+fn generate_parser(
+    fixture_path: &std::path::Path,
+    out_name: &str,
+    workspace_root: &std::path::Path,
+) {
+    let source = fs::read_to_string(fixture_path).unwrap_or_else(|e| {
         panic!(
             "build.rs: failed to read benchmark fixture {}: {e}",
             fixture_path.display()
@@ -43,14 +61,14 @@ fn main() {
     });
 
     let mut surface_parser = SurfaceParser::new();
-    let surface = surface_parser
-        .parse(&source)
-        .unwrap_or_else(|e| panic!("build.rs: failed to parse benchmark fixture: {e:?}"));
+    let surface = surface_parser.parse(&source).unwrap_or_else(|e| {
+        panic!("build.rs: failed to parse benchmark fixture {fixture_path:?}: {e:?}")
+    });
 
-    let canonicalizer = Canonicalizer::new(&fixture_path, &source);
+    let canonicalizer = Canonicalizer::new(fixture_path, &source);
     let ir = canonicalizer
         .canonicalize(surface)
-        .unwrap_or_else(|e| panic!("build.rs: canonicalize failed: {e}"));
+        .unwrap_or_else(|e| panic!("build.rs: canonicalize failed for {fixture_path:?}: {e}"));
 
     let ir = Analyzer::new().analyze(ir);
     let ir = Lowerer::new().lower(ir);
@@ -58,9 +76,12 @@ fn main() {
     let generated = RustBackend::new(None, false, false).generate(&ir);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let out_path = out_dir.join("generated_parser.rs");
+    let out_path = out_dir.join(out_name);
     fs::write(&out_path, &generated.source)
         .unwrap_or_else(|e| panic!("build.rs: failed to write {}: {e}", out_path.display()));
+
+    // Suppress unused warning for workspace_root when not in test mode.
+    let _ = workspace_root;
 }
 
 fn rerun_if_changed_dir(dir: &std::path::Path) {

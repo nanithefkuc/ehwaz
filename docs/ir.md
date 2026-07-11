@@ -357,7 +357,7 @@ Executable parser operations populated by the lowerer.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `family` | `String` | `"recursive_descent"` |
+| `family` | `String` | `"recursive_descent"` (LL) or `"lalr"` (LALR) |
 | `lookahead_k` | `u32` | Effective lookahead |
 
 ### `ParserUnit`
@@ -412,6 +412,42 @@ Executable parser operations populated by the lowerer.
 |-------|------|-------------|
 | `when` | `[String]` | Lookahead token IDs that trigger this arm |
 | `do_ops` | `[ParserOp]` | Operations to execute |
+
+## Section: `lr`
+
+LALR(1) parse tables. Populated only for `%type LALR` grammars; absent for
+LL grammars. The Rust backend emits a table-driven shift/reduce driver from
+these tables; the generated `parse()` method walks `ACTION`/`GOTO` using a
+state stack, building one CST node per production on reduce.
+
+### `LrTable`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `productions` | `[LrProduction]` | Flat production list; index is the production id |
+| `terminals` | `[String]` | Terminal IDs in action-table column order (EOF is implicit last) |
+| `nonterminals` | `[String]` | Nonterminal IDs in goto-table column order (augmented start first) |
+| `action` | `[[LrAction]]` | Action table indexed `[state][terminal_index]` |
+| `goto` | `[[Option<u32>?]]` | Goto table indexed `[state][nonterminal_index]` |
+
+### `LrProduction`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `lhs` | `String` | Nonterminal produced (rule ID) |
+| `rhs_len` | `u32` | Number of RHS symbols (for state-stack pop on reduce) |
+| `node` | `String?` | CST node kind to emit on reduce (`null` = no node) |
+
+### `LrAction`
+
+Tagged union (`"kind"` discriminator):
+
+| Variant | Tag | Description |
+|---------|-----|-------------|
+| `Error` | `"error"` | No action (parse error) |
+| `Shift` | `"shift"` | Shift to `state` |
+| `Reduce` | `"reduce"` | Reduce by `production` |
+| `Accept` | `"accept"` | Accept the input |
 
 ## Section: `dependencies`
 

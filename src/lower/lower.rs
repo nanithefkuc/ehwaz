@@ -1,6 +1,6 @@
 use crate::canonical::ir::{
-    Ast, Decision, Expr, IrDocument, ParserOp, ParserOpArm, ParserSection, ParserStrategy,
-    ParserUnit, RuleDef,
+    Ast, Decision, Expr, IrDocument, ParserFamily, ParserOp, ParserOpArm, ParserSection,
+    ParserStrategy, ParserUnit, RuleDef,
 };
 use crate::util::fingerprint::fingerprint_str;
 use crate::util::uid::{self, generate_uid};
@@ -24,6 +24,27 @@ impl Lowerer {
     }
 
     fn lower_internal(&self, mut ir: IrDocument, run_passes: bool) -> IrDocument {
+        // LALR(1) grammars: the LR tables in `ir.lr` are the source of truth
+        // for the generated parser. The lowerer skips recursive-descent
+        // `ParserOp` lowering (and the LL-specific L1..L4 passes) entirely;
+        // it just records the strategy so the backend knows to emit a
+        // table-driven driver instead of `emit_ops`. The actual tables were
+        // built by `src/lr` during analysis and are left untouched here.
+        if ir.grammar.parser_type.family == ParserFamily::Lalr {
+            ir.parser = ParserSection {
+                uid: Some(generate_uid(
+                    uid::UID_PREFIX_LEXER,
+                    &format!("lexer:{}", ir.grammar.name),
+                )),
+                strategy: ParserStrategy {
+                    family: "lalr".to_string(),
+                    lookahead_k: 1,
+                },
+                units: Vec::new(),
+            };
+            return ir;
+        }
+
         let decision_map = build_decision_map(&ir.analysis.decisions);
 
         let mut units = Vec::new();

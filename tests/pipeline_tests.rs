@@ -318,3 +318,77 @@ fn pipeline_run_with_lib_and_entry_succeeds() {
     // Pipeline doesn't validate args; it just runs.
     ehwaz::pipeline::run(&args).expect("pipeline run");
 }
+
+#[test]
+fn pipeline_lalr_grammar_emits_lr_table_in_ir() {
+    // A `%type LALR` grammar should produce an `ir.json` with a non-empty
+    // `lr` section (action/goto tables), and no error diagnostics. The
+    // generated parser.rs will not yet be a table-driven driver (Stage 4),
+    // so we only assert on the IR here.
+    let temp = TempDir::new().expect("temp dir");
+    let grammar = write_grammar(
+        temp.path(),
+        "lalr-arith.ehwaz",
+        "%grammar LalrArith\n%type LALR\n%start expr\n%skip WHITESPACE\n\
+         @import std.NUMBER\n@import std.WHITESPACE\n\
+         expr = term ((\"+\" | \"-\") term)*\n\
+         term = factor ((\"*\" | \"/\") factor)*\n\
+         factor = NUMBER | \"(\" expr \")\"\n",
+    );
+    let out_dir = temp.path().join("out");
+    let args = make_args(grammar, out_dir.clone(), "rust", false, None);
+
+    // The pipeline still runs the lowerer + Rust backend (Stage 3/4 are not
+    // done yet), which emit an empty `ParserSection` and a stub parser.rs.
+    // The analyzer's LALR path is what we're verifying here, so we assert on
+    // the IR JSON.
+    ehwaz::pipeline::run(&args).expect("pipeline run");
+
+    let ir_json = fs::read_to_string(out_dir.join("ir.json")).expect("read ir.json");
+    assert!(
+        ir_json.contains("\"lr\""),
+        "LALR grammar should populate the `lr` field in ir.json"
+    );
+    assert!(
+        ir_json.contains("\"action\""),
+        "lr table should have an action table"
+    );
+    assert!(
+        ir_json.contains("\"goto\""),
+        "lr table should have a goto table"
+    );
+    assert!(
+        ir_json.contains("\"productions\""),
+        "lr table should have a productions list"
+    );
+    // Grammar class family should be LALR.
+    assert!(
+        ir_json.contains("\"family\": \"LALR\""),
+        "grammar_class.family should be LALR"
+    );
+}
+
+#[test]
+fn pipeline_lalr_grammar_with_unresolvable_conflict_reports_error() {
+    // The classic dangling-else grammar is shift/reduce ambiguous under LALR
+    // without %op precedence (Stage 5); the pipeline should fail with an
+    // lr_*_conflict diagnostic.
+    let temp = TempDir::new().expect("temp dir");
+    let grammar = write_grammar(
+        temp.path(),
+        "dangling-else.ehwaz",
+        "%grammar DanglingElse\n%type LALR\n%start s\n\
+         s = \"if\" e \"then\" s | \"if\" e \"then\" s \"else\" s | \"x\"\n\
+         e = \"e\"\n",
+    );
+    let out_dir = temp.path().join("out");
+    let args = make_args(grammar, out_dir, "rust", false, None);
+
+    let result = ehwaz::pipeline::run(&args);
+    assert!(result.is_err(), "dangling-else should fail with a conflict");
+    let msg = format!("{}", result.unwrap_err());
+    assert!(
+        msg.contains("lr_shift_reduce_conflict"),
+        "expected an shift/reduce conflict diagnostic, got: {msg}"
+    );
+}

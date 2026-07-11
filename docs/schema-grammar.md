@@ -45,14 +45,24 @@ Declares the grammar version as an integer. Used for version tracking with `@sin
 %version 1
 ```
 
-### `%type LL(<k>)`
+### `%type <FAMILY>(<k>)`
 
-Declares the parser family and lookahead depth. `k` is the lookahead token count. The analyzer will auto-bump `k` up to a configured maximum if needed to resolve conflicts.
+Declares the parser family and (for LL) the lookahead depth.
+
+**`LL(<k>)`** — recursive-descent LL(k). `k` is the lookahead token count. The analyzer will auto-bump `k` up to a configured maximum if needed to resolve conflicts.
 
 ```ehwaz
 %type LL(1)
 %type LL(2)
 ```
+
+**`LALR`** — LALR(1) table-driven. The grammar is flattened to BNF, LR(1) item sets are constructed and merged to LALR(1), and action/goto tables are emitted. Left recursion is the natural form under LALR and produces no error. `k` is inherently 1; `%type LALR(2)` is rejected.
+
+```ehwaz
+%type LALR
+```
+
+Operator precedence for LALR is resolved via `%op` groups (yacc-style: a production's precedence is its rightmost terminal's binding power; shift/reduce conflicts on equal precedence resolve by associativity). `@pratt` is rejected under `%type LALR` since LALR handles precedence natively.
 
 ### `%op { name = [...] }`
 
