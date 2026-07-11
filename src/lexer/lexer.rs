@@ -456,10 +456,8 @@ impl<'a> Lexer<'a> {
         self.advance();
         match kind {
             TokenKind::LBrace => self.brace_depth += 1,
-            TokenKind::RBrace => {
-                if self.brace_depth > 0 {
-                    self.brace_depth -= 1;
-                }
+            TokenKind::RBrace if self.brace_depth > 0 => {
+                self.brace_depth -= 1;
             }
             _ => {}
         }
