@@ -5,7 +5,6 @@ pub mod cli;
 pub mod dfa_compiler;
 pub mod lexer;
 pub mod lower;
-pub mod lr;
 pub mod parser;
 pub mod pipeline;
 pub mod util;

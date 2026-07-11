@@ -18,23 +18,21 @@ pub fn generate_cst_section() -> String {
      /// Index of a node within a [Cst] arena.\n\
      @JvmInline\n\
      value class NodeId(val value: UInt)\n\n\
-     /// Payload of a [CstNode]: either a branch with a child-index range or a leaf token.\n\
-     sealed class CstNodeData {\n\
-     \x20   data class Branch(val childrenStart: UInt, val childrenLen: UInt) : CstNodeData()\n\
-     \x20   data class Leaf(val token: Token) : CstNodeData()\n\
-     }\n\n\
      /// A single CST node.\n\
      ///\n\
-     /// `kind` is a small [NodeKind] discriminator; `data` distinguishes branches\n\
-     /// (with a child-index range into the owning [Cst]'s flat arena) from leaves.\n\
+     /// Child links are stored as a `(childrenStart, childrenLen)` range into the\n\
+     /// owning [Cst]'s flat child-index arena rather than as an owned list.\n\
      class CstNode(\n\
-     \x20   val kind: NodeKind,\n\
-     \x20   val data: CstNodeData,\n\
+     \x20   val kind: String,\n\
+     \x20   val token: Token?,\n\
      ) {\n\
-     \x20   fun childCount(): Int = when (data) {\n\
-     \x20       is CstNodeData.Branch -> data.childrenLen.toInt()\n\
-     \x20       is CstNodeData.Leaf -> 0\n\
+     \x20   internal var childrenStart: UInt = 0u\n\
+     \x20   internal var childrenLen: UInt = 0u\n\
+     \x20   internal fun setChildrenRange(start: UInt, len: UInt) {\n\
+     \x20       childrenStart = start\n\
+     \x20       childrenLen = len\n\
      \x20   }\n\
+     \x20   fun childCount(): Int = childrenLen.toInt()\n\
      }\n\n\
      /// A parsed concrete syntax tree backed by flat arenas.\n\
      ///\n\
@@ -44,22 +42,15 @@ pub fn generate_cst_section() -> String {
      \x20   private val nodes: List<CstNode>,\n\
      \x20   private val childIndices: List<UInt>,\n\
      \x20   val root: NodeId,\n\
-     \x20   val fields: Map<UInt, Map<String, List<UInt>>> = emptyMap(),\n\
-     \x20   val ops: List<Pair<String, Token>> = emptyList(),\n\
      ) {\n\
      \x20   fun node(id: NodeId): CstNode = nodes[id.value.toInt()]\n\n\
-     \x20   fun kind(id: NodeId): NodeKind = nodes[id.value.toInt()].kind\n\n\
+     \x20   fun kind(id: NodeId): String = nodes[id.value.toInt()].kind\n\n\
      \x20   fun children(id: NodeId): List<NodeId> {\n\
      \x20       val node = nodes[id.value.toInt()]\n\
-     \x20       return when (val d = node.data) {\n\
-     \x20           is CstNodeData.Branch -> {\n\
-     \x20               val start = d.childrenStart.toInt()\n\
-     \x20               val end = start + d.childrenLen.toInt()\n\
-     \x20               childIndices.subList(start, end).map { NodeId(it) }\n\
-     \x20           }\n\
-     \x20           is CstNodeData.Leaf -> emptyList()\n\
-     \x20       }\n\
+     \x20       val start = node.childrenStart.toInt()\n\
+     \x20       val end = start + node.childrenLen.toInt()\n\
+     \x20       return childIndices.subList(start, end).map { NodeId(it) }\n\
      \x20   }\n\
-     \x20   fun nodeFields(id: NodeId): Map<String, List<UInt>>? = fields[id.value]\n     }"
+     }"
         .to_string()
 }

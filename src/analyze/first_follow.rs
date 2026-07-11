@@ -357,12 +357,10 @@ mod tests {
         let mut ff = FirstFollow::new();
         ff.compute(&[RuleDef {
             id: "rule:Test.x".to_string(),
-            uid: None,
             name: "x".to_string(),
             expr: terminal("A"),
             annotations: Vec::new(),
             fingerprint: String::new(),
-            expect_message: None,
         }]);
 
         let expr = rule("rule:Test.x");

@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-{"kind":"list","children":[{"kind":"term:List._lit_lbracket","text":"["},{"kind":"term:List._lit_rbracket","text":"]"}]}

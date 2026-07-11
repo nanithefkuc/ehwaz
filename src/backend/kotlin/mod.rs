@@ -1,4 +1,3 @@
-pub mod ast;
 pub mod cst;
 pub mod generate;
 pub mod lexer;

@@ -222,12 +222,10 @@ mod tests {
         });
         doc.syntax.rules.push(RuleDef {
             id: "rule:Test.expr".to_string(),
-            uid: None,
             name: "expr".to_string(),
             expr: Expr::terminal("expr:Test.expr.t1", "term:Test.NUMBER"),
             fingerprint: String::new(),
             annotations: Vec::new(),
-            expect_message: None,
         });
 
         finalize(&mut doc);
@@ -252,12 +250,10 @@ mod tests {
         );
         doc.syntax.rules.push(RuleDef {
             id: "rule:Test.new".to_string(),
-            uid: None,
             name: "new".to_string(),
             expr: Expr::empty("expr:Test.new.e1"),
             fingerprint: String::new(),
             annotations: Vec::new(),
-            expect_message: None,
         });
 
         finalize(&mut doc);
