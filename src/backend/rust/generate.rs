@@ -48,7 +48,10 @@ impl RustBackend {
         // nonterminals so the NodeKind enum includes them. The LALR driver
         // emits start_node for every reduction (including synthetic helpers).
         let node_kind_map = if ir.parser.strategy.family == "lalr" {
-            parser::extend_node_kind_map_for_lalr(&node_kind_map, ir.lr.as_ref().expect("LALR strategy without lr table"))
+            parser::extend_node_kind_map_for_lalr(
+                &node_kind_map,
+                ir.lr.as_ref().expect("LALR strategy without lr table"),
+            )
         } else {
             node_kind_map
         };
@@ -164,6 +167,20 @@ mod tests {
             .unwrap();
         let ir = Analyzer::new().analyze(ir);
         Lowerer::new().lower(ir)
+    }
+
+    #[test]
+    fn generated_parser_sanitizes_keywords_and_collisions() {
+        let source = "%grammar Hygiene; %start match; match = type:IDENT class:IDENT foo_bar:IDENT foo__bar:IDENT EOF; IDENT = /[a-z]+/; EOF = \"end\";";
+        let ir = lower(source);
+        let generated = RustBackend::new(None, false, false).generate(&ir);
+
+        syn::parse_file(&generated.source).expect("generated Rust must parse");
+        assert!(generated.source.contains("pub struct MatchNode"));
+        assert!(generated.source.contains("pub type_: String"));
+        assert!(generated.source.contains("pub foo_bar: String"));
+        assert!(generated.source.contains("pub foo_bar2: String"));
+        assert!(generated.source.contains("Eof2,"));
     }
 
     #[test]

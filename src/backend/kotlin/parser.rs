@@ -1,4 +1,5 @@
 use crate::backend::kotlin::token::{to_pascal_case, to_snake_case};
+use crate::backend::symbols::{Language, NameCase, SymbolAllocator};
 use crate::canonical::ir::{IrDocument, LrAction, LrTable, ParserOp, ParserOpArm};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -740,14 +741,14 @@ fn emit_lalr_parse_method_kotlin(
 
 /// Build a mapping from rule IR IDs to camelCase Kotlin method names.
 pub fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
+    let mut symbols = SymbolAllocator::new(Language::Kotlin);
     ir.parser
         .units
         .iter()
-        .map(|u| {
-            (
-                u.rule.clone(),
-                format!("parse{}", to_pascal_case(&snake_case_rule_name(&u.rule))),
-            )
+        .map(|unit| {
+            let rule = unit.rule.split('.').next_back().unwrap_or(&unit.rule);
+            let method = symbols.allocate(&format!("parse {rule}"), NameCase::Camel, "parseRule");
+            (unit.rule.clone(), method)
         })
         .collect()
 }

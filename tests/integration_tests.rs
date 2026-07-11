@@ -296,6 +296,28 @@ define_fixture_test!("lalr-prec-expr", "rust", false);
 define_fixture_test!("lalr-prec-expr", "kotlin", false);
 
 #[test]
+fn generated_rust_compiles_hostile_identifiers() {
+    let output = run_fixture("identifier-hygiene", "rust", true);
+    assert!(output.contains("alpha"));
+    assert!(output.contains("beta"));
+    assert!(output.contains("gamma"));
+    assert!(output.contains("delta"));
+}
+
+#[test]
+fn generated_kotlin_compiles_hostile_identifiers() {
+    if !kotlin_available() {
+        eprintln!("skipping Kotlin test: kotlinc not found");
+        return;
+    }
+    let output = run_fixture("identifier-hygiene", "kotlin", true);
+    assert!(output.contains("alpha"));
+    assert!(output.contains("beta"));
+    assert!(output.contains("gamma"));
+    assert!(output.contains("delta"));
+}
+
+#[test]
 fn rust_cst_node_size_below_threshold() {
     let temp = generate_parser("language", "rust");
     let parser_path = temp.path().join("generated/parser.rs");

@@ -40,7 +40,10 @@ impl KotlinBackend {
         // For LALR grammars, extend the node_kind_map with synthetic helper
         // nonterminals so the NodeKind enum includes them.
         let node_kind_map = if ir.parser.strategy.family == "lalr" {
-            parser::extend_node_kind_map_for_lalr(&node_kind_map, ir.lr.as_ref().expect("LALR strategy without lr table"))
+            parser::extend_node_kind_map_for_lalr(
+                &node_kind_map,
+                ir.lr.as_ref().expect("LALR strategy without lr table"),
+            )
         } else {
             node_kind_map
         };
@@ -157,6 +160,21 @@ mod tests {
             .unwrap();
         let ir = Analyzer::new().analyze(ir);
         Lowerer::new().lower(ir)
+    }
+
+    #[test]
+    fn generated_parser_sanitizes_keywords_and_collisions() {
+        let source = "%grammar Hygiene; %start match; match = type:IDENT class:IDENT foo_bar:IDENT foo__bar:IDENT EOF; IDENT = /[a-z]+/; EOF = \"end\";";
+        let ir = lower(source);
+        let generated =
+            KotlinBackend::new(None, false, "com.ehwaz.test".to_string(), false).generate(&ir);
+
+        assert!(generated.source.contains("data class MatchNode"));
+        assert!(generated.source.contains("val type: String"));
+        assert!(generated.source.contains("val class_: String"));
+        assert!(generated.source.contains("val fooBar: String"));
+        assert!(generated.source.contains("val fooBar2: String"));
+        assert!(generated.source.contains("Eof2("));
     }
 
     #[test]

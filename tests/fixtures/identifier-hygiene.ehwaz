@@ -1,0 +1,8 @@
+%grammar IdentifierHygiene
+%start match
+
+match = type:IDENT class:IDENT foo_bar:IDENT foo__bar:IDENT
+
+IDENT = /[a-z]+/
+WS = /[ \t\r\n]+/
+%skip WS

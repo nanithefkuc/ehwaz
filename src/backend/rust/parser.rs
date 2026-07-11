@@ -1,3 +1,4 @@
+use crate::backend::symbols::{Language, NameCase, SymbolAllocator};
 use crate::canonical::ir::{IrDocument, LrAction, LrTable, ParserOp, ParserOpArm};
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -5,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::generate::format_rust_source;
+#[cfg(test)]
 use super::token::to_snake_case;
 
 /// Region markers for the Rust parser section.
@@ -1441,18 +1443,19 @@ fn emit_expect_method(s: &mut String, trivia_kinds: &[String]) {
 }
 
 fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
+    let mut symbols = SymbolAllocator::new(Language::Rust);
     ir.parser
         .units
         .iter()
-        .map(|u| {
-            (
-                u.rule.clone(),
-                format!("parse_{}", snake_case_rule_name(&u.rule)),
-            )
+        .map(|unit| {
+            let rule = unit.rule.split('.').next_back().unwrap_or(&unit.rule);
+            let method = symbols.allocate(&format!("parse {rule}"), NameCase::Snake, "parse_rule");
+            (unit.rule.clone(), method)
         })
         .collect()
 }
 
+#[cfg(test)]
 fn snake_case_rule_name(rule_id: &str) -> String {
     let raw = rule_id.split('.').next_back().unwrap_or(rule_id);
     to_snake_case(raw)

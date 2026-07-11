@@ -1,4 +1,7 @@
-use crate::canonical::ir::{IrDocument, TerminalDef};
+use crate::backend::symbols::{Language, NameCase, SymbolAllocator};
+use crate::canonical::ir::IrDocument;
+#[cfg(test)]
+use crate::canonical::ir::TerminalDef;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::generate::format_rust_source;
@@ -124,12 +127,16 @@ pub fn generate_node_kind_section(
 /// Build a mapping from terminal IR IDs to their Rust enum variant names.
 pub fn build_terminal_map(ir: &IrDocument) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let mut used = BTreeSet::new();
+    let mut symbols = SymbolAllocator::new(Language::Rust);
+    symbols.allocate("Eof", NameCase::Pascal, "Eof");
 
     for terminal in &ir.lexicon.terminals {
-        let base_name = terminal_variant_name(terminal);
-        let unique = make_unique_variant(&base_name, &mut used);
-        map.insert(terminal.id.clone(), unique);
+        let source = terminal
+            .name
+            .as_deref()
+            .unwrap_or_else(|| terminal.id.split('.').next_back().unwrap_or("anonymous"));
+        let name = symbols.allocate(source, NameCase::Pascal, "Token");
+        map.insert(terminal.id.clone(), name);
     }
 
     map
@@ -145,24 +152,27 @@ pub fn build_node_kind_map(
     terminal_map: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let mut used = BTreeSet::new();
+    let mut symbols = SymbolAllocator::new(Language::Rust);
 
     for rule in &ir.syntax.rules {
-        let base = to_pascal_case(&rule.name);
-        let unique = make_unique_variant(&base, &mut used);
-        map.insert(rule.name.clone(), unique);
+        let name = symbols.allocate(&rule.name, NameCase::Pascal, "Rule");
+        map.insert(rule.name.clone(), name);
     }
 
     for (term_id, token_variant) in terminal_map {
-        let base = format!("Leaf{token_variant}");
-        let unique = make_unique_variant(&base, &mut used);
-        map.insert(format!("leaf:{term_id}"), unique);
+        let name = symbols.allocate(
+            &format!("leaf {token_variant}"),
+            NameCase::Pascal,
+            "LeafToken",
+        );
+        map.insert(format!("leaf:{term_id}"), name);
     }
 
     map
 }
 
 /// Derive a PascalCase variant name from a terminal's human-readable name or ID.
+#[cfg(test)]
 pub(crate) fn terminal_variant_name(terminal: &TerminalDef) -> String {
     if let Some(name) = &terminal.name {
         to_pascal_case(name)

@@ -1,9 +1,10 @@
+use crate::backend::symbols::{Language, NameCase, SymbolAllocator, string_literal};
 use crate::canonical::ir::{AstField, AstNode, IrDocument};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::generate::format_rust_source;
-use super::token::{make_unique_variant, to_pascal_case, to_snake_case};
+use super::token::{to_pascal_case, to_snake_case};
 
 /// Region markers for the Rust AST section.
 pub const AST_REGION_START: &str = "// <ehwaz:region ast:start>";
@@ -15,25 +16,109 @@ pub const AST_REGION_END: &str = "// <ehwaz:region ast:end>";
 /// variant names; it is used to emit `match kind { NodeKind::Variant => ... }` arms
 /// in the CST→AST converter instead of string comparisons.
 pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, String>) -> String {
+    let mut allocated_ir = ir.clone();
+    let mut type_symbols = SymbolAllocator::new(Language::Rust);
+    for reserved in [
+        "AstNode",
+        "ResolvedOp",
+        "TokenKind",
+        "NodeKind",
+        "Span",
+        "Token",
+        "Lexer",
+        "Parser",
+        "ParseError",
+        "ParseResult",
+        "NodeId",
+        "CstNodeData",
+        "CstNode",
+        "Cst",
+    ] {
+        type_symbols.allocate(reserved, NameCase::Pascal, "GeneratedType");
+    }
+    for node in &mut allocated_ir.ast.nodes {
+        node.name = type_symbols.allocate(&node.name, NameCase::Pascal, "Node");
+    }
+    for group in &mut allocated_ir.ast.op_groups {
+        for mapping in group.mappings.values_mut() {
+            mapping.op_name = SymbolAllocator::new(Language::Rust).allocate(
+                &mapping.op_name,
+                NameCase::Pascal,
+                "Operator",
+            );
+        }
+    }
+
+    let mut field_sources = BTreeMap::new();
+    for node in &mut allocated_ir.ast.nodes {
+        let mut fields = SymbolAllocator::new(Language::Rust);
+        for field in &mut node.fields {
+            let source = field.name.clone();
+            field.name = fields.allocate(&source, NameCase::Snake, "field");
+            field_sources.insert((node.id.clone(), field.name.clone()), source);
+        }
+    }
+
+    generate_allocated_ast_section(&allocated_ir, node_kind_map, &field_sources)
+}
+
+fn generate_allocated_ast_section(
+    ir: &IrDocument,
+    node_kind_map: &BTreeMap<String, String>,
+    field_sources: &BTreeMap<(String, String), String>,
+) -> String {
     let mut out = String::new();
 
     // Generate operator enums from %op groups.
     // Assign unique enum names: when multiple groups share the same name
     // (e.g. multiple "infix" groups at different precedence levels), append
     // a numeric suffix.
-    let mut used_enum_names: BTreeSet<String> = BTreeSet::new();
+    let mut enum_symbols = SymbolAllocator::new(Language::Rust);
+    for reserved in [
+        "AstNode",
+        "ResolvedOp",
+        "TokenKind",
+        "NodeKind",
+        "Span",
+        "Token",
+        "Lexer",
+        "Parser",
+        "ParseError",
+        "ParseResult",
+        "NodeId",
+        "CstNodeData",
+        "CstNode",
+        "Cst",
+    ] {
+        enum_symbols.allocate(reserved, NameCase::Pascal, "GeneratedType");
+    }
+    for node in &ir.ast.nodes {
+        enum_symbols.allocate(&node.name, NameCase::Pascal, "Node");
+    }
     let enum_names: Vec<String> = ir
         .ast
         .op_groups
         .iter()
-        .map(|group| make_unique_variant(&(to_pascal_case(&group.name) + "Op"), &mut used_enum_names))
+        .map(|group| {
+            enum_symbols.allocate(
+                &format!("{} op", group.name),
+                NameCase::Pascal,
+                "OperatorGroup",
+            )
+        })
         .collect();
 
     for (group, enum_name) in ir.ast.op_groups.iter().zip(enum_names.iter()) {
         writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]").unwrap();
         writeln!(out, "pub enum {enum_name} {{").unwrap();
-        for (_spelling, mapping) in &group.mappings {
-            let op_name = &mapping.op_name;
+        let mut variants = SymbolAllocator::new(Language::Rust);
+        let mut op_names: BTreeMap<&str, String> = BTreeMap::new();
+        for mapping in group.mappings.values() {
+            op_names.entry(&mapping.op_name).or_insert_with(|| {
+                variants.allocate(&mapping.op_name, NameCase::Pascal, "Operator")
+            });
+        }
+        for op_name in op_names.values() {
             writeln!(out, "    {op_name},").unwrap();
         }
         writeln!(out, "}}").unwrap();
@@ -48,10 +133,11 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
         .unwrap();
         writeln!(out, "        match text {{").unwrap();
         for (spelling, mapping) in &group.mappings {
-            let op_name = &mapping.op_name;
             writeln!(
                 out,
-                "            \"{spelling}\" => Some({enum_name}::{op_name}),"
+                "            {} => Some({enum_name}::{}),",
+                string_literal(Language::Rust, spelling),
+                op_names[&mapping.op_name.as_str()]
             )
             .unwrap();
         }
@@ -82,7 +168,12 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
         .unwrap();
         writeln!(out, "    match group {{").unwrap();
         for (group, enum_name) in ir.ast.op_groups.iter().zip(enum_names.iter()) {
-            writeln!(out, "        \"{group_name}\" => {enum_name}::from_token_text(text).map(ResolvedOp::{enum_name}),", group_name = group.name, enum_name = enum_name).unwrap();
+            writeln!(
+                out,
+                "        {} => {enum_name}::from_token_text(text).map(ResolvedOp::{enum_name}),",
+                string_literal(Language::Rust, &group.name),
+            )
+            .unwrap();
         }
         writeln!(out, "        _ => None,").unwrap();
         writeln!(out, "    }}").unwrap();
@@ -192,6 +283,7 @@ pub fn generate_ast_section(ir: &IrDocument, node_kind_map: &BTreeMap<String, St
         &effective_nodes,
         &needs_lifetime,
         node_kind_map,
+        field_sources,
     );
 
     format_rust_source(&out)
@@ -203,6 +295,7 @@ fn generate_ast_conversion_fn(
     effective_nodes: &[AstNode],
     needs_lifetime: &BTreeSet<String>,
     node_kind_map: &BTreeMap<String, String>,
+    field_sources: &BTreeMap<(String, String), String>,
 ) {
     // Determine if any node needs a lifetime — if so, the whole enum and
     // conversion functions are generic over 'a.
@@ -297,13 +390,18 @@ fn generate_ast_conversion_fn(
 
         for field in &node.fields {
             let field_name = &field.name;
+            let source_field_name = field_sources
+                .get(&(node.id.clone(), field.name.clone()))
+                .map(String::as_str)
+                .unwrap_or(field_name);
+            let source_field_literal = string_literal(Language::Rust, source_field_name);
             let field_type = ast_field_type(field, ir, needs_lifetime);
             match field.kind.as_str() {
                 "one" => {
                     writeln!(out, "            let {field_name}: {field_type} = fields").unwrap();
                     writeln!(
                         out,
-                        "                .and_then(|f| f.get(\"{field_name}\"))"
+                        "                .and_then(|f| f.get({source_field_literal}))"
                     )
                     .unwrap();
                     writeln!(out, "                .and_then(|ids| ids.first())").unwrap();
@@ -325,7 +423,7 @@ fn generate_ast_conversion_fn(
                     writeln!(out, "            let {field_name}: {field_type} = fields").unwrap();
                     writeln!(
                         out,
-                        "                .and_then(|f| f.get(\"{field_name}\"))"
+                        "                .and_then(|f| f.get({source_field_literal}))"
                     )
                     .unwrap();
                     writeln!(out, "                .and_then(|ids| ids.first())").unwrap();
@@ -342,7 +440,7 @@ fn generate_ast_conversion_fn(
                     writeln!(out, "            let {field_name}: {field_type} = fields").unwrap();
                     writeln!(
                         out,
-                        "                .and_then(|f| f.get(\"{field_name}\"))"
+                        "                .and_then(|f| f.get({source_field_literal}))"
                     )
                     .unwrap();
                     writeln!(out, "                .map(|ids| {{").unwrap();
@@ -357,7 +455,7 @@ fn generate_ast_conversion_fn(
                     writeln!(out, "            let {field_name}: {field_type} = fields").unwrap();
                     writeln!(
                         out,
-                        "                .and_then(|f| f.get(\"{field_name}\"))"
+                        "                .and_then(|f| f.get({source_field_literal}))"
                     )
                     .unwrap();
                     writeln!(out, "                .and_then(|ids| ids.first())").unwrap();
@@ -661,7 +759,9 @@ mod tests {
     #[test]
     fn generate_ast_section_includes_op_group_enum() {
         let mut ir = IrDocument::new("Test");
-        ir.ast.op_groups.push(op_group("infix", &[("+", "Add"), ("-", "Sub")]));
+        ir.ast
+            .op_groups
+            .push(op_group("infix", &[("+", "Add"), ("-", "Sub")]));
 
         let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("pub enum InfixOp"));

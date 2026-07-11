@@ -1,6 +1,6 @@
 # Ehwaz state review and roadmap
 
-Reviewed on 2026-07-11 against `main` after the LALR merge.
+Reviewed on 2026-07-11 against `v1/main` after the LALR merge.
 
 ## Executive assessment
 
