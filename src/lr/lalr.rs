@@ -176,7 +176,7 @@ mod tests {
         let lr1 = items::build(&g);
         let merged = merge(lr1);
         // Every goto target must be a valid merged state index.
-        for (_, &target) in merged.goto.iter() {
+        for &target in merged.goto.values() {
             assert!(target < merged.states.len());
         }
     }
