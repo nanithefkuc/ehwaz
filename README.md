@@ -50,7 +50,7 @@ fn main() {
 }
 ```
 
-`Parser::from_source` can fail during lexing; `Parser::parse` can fail with a `ParseError` containing a message and byte span. Keep the input string alive as long as the Rust parser/CST because generated tokens borrow it.
+`Parser::from_source` can fail during lexing; `Parser::parse` can fail with a `ParseError` containing a stable code, message, and byte span. LALR unexpected-token errors also expose the found token, expected token kinds, and parser context (state plus relevant grammar rules). Keep the input string alive as long as the Rust parser/CST because generated tokens borrow it.
 
 ## A complete grammar
 

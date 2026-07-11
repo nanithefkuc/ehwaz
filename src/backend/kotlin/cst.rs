@@ -4,7 +4,18 @@ pub const CST_REGION_END: &str = "// <ehwaz:region cst:end>";
 
 /// Generate the Kotlin CST section: `ParseError`, `ParseResult`, `CstNode`, `Cst`.
 pub fn generate_cst_section() -> String {
-    "data class ParseError(val message: String, val span: Span)\n\n\
+    "data class ParseErrorContext(\n\
+     \x20   val lalrState: UInt,\n\
+     \x20   val rules: List<String>,\n\
+     )\n\n\
+     data class ParseError(\n\
+     \x20   val message: String,\n\
+     \x20   val span: Span,\n\
+     \x20   val code: String = \"EHWAZ_PARSE_ERROR\",\n\
+     \x20   val found: TokenKind? = null,\n\
+     \x20   val expected: List<TokenKind> = emptyList(),\n\
+     \x20   val context: ParseErrorContext? = null,\n\
+     )\n\n\
      sealed class ParseResult<out T> {\n\
      \x20   data class Ok<out T>(val value: T) : ParseResult<T>()\n\
      \x20   data class Err(val error: ParseError) : ParseResult<Nothing>()\n\
@@ -60,6 +71,7 @@ pub fn generate_cst_section() -> String {
      \x20           is CstNodeData.Leaf -> emptyList()\n\
      \x20       }\n\
      \x20   }\n\
-     \x20   fun nodeFields(id: NodeId): Map<String, List<UInt>>? = fields[id.value]\n     }"
-        .to_string()
+     \x20   fun nodeFields(id: NodeId): Map<String, List<UInt>>? = fields[id.value]\n\
+     }"
+    .to_string()
 }

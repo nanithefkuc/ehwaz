@@ -9,10 +9,20 @@ pub const CST_REGION_END: &str = "// <ehwaz:region cst:end>";
 /// Generate the Rust CST section (ParseError, NodeId, CstNode, Cst).
 pub fn generate_cst_section() -> String {
     let mut s = String::new();
+    writeln!(s, "#[derive(Debug, Clone, PartialEq, Eq)]").unwrap();
+    writeln!(s, "pub struct ParseErrorContext {{").unwrap();
+    writeln!(s, "    pub lalr_state: usize,").unwrap();
+    writeln!(s, "    pub rules: Vec<&'static str>,").unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s).unwrap();
     writeln!(s, "#[derive(Debug, Clone)]").unwrap();
     writeln!(s, "pub struct ParseError {{").unwrap();
+    writeln!(s, "    pub code: &'static str,").unwrap();
     writeln!(s, "    pub message: String,").unwrap();
     writeln!(s, "    pub span: Span,").unwrap();
+    writeln!(s, "    pub found: Option<TokenKind>,").unwrap();
+    writeln!(s, "    pub expected: Vec<TokenKind>,").unwrap();
+    writeln!(s, "    pub context: Option<ParseErrorContext>,").unwrap();
     writeln!(s, "}}").unwrap();
     writeln!(s, "impl ParseError {{").unwrap();
     writeln!(
@@ -20,7 +30,21 @@ pub fn generate_cst_section() -> String {
         "    fn new(message: String, start: usize, end: usize) -> Self {{"
     )
     .unwrap();
-    writeln!(s, "        Self {{ message, span: Span {{ start, end }} }}").unwrap();
+    writeln!(s, "        Self {{").unwrap();
+    writeln!(s, "            code: \"EHWAZ_PARSE_ERROR\",").unwrap();
+    writeln!(s, "            message,").unwrap();
+    writeln!(s, "            span: Span {{ start, end }},").unwrap();
+    writeln!(s, "            found: None,").unwrap();
+    writeln!(s, "            expected: Vec::new(),").unwrap();
+    writeln!(s, "            context: None,").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s, "    fn unexpected_token(found: TokenKind, expected: Vec<TokenKind>, context: ParseErrorContext, start: usize, end: usize) -> Self {{").unwrap();
+    writeln!(s, "        let labels = expected.iter().map(|kind| format!(\"'{{}}'\", kind.as_str())).collect::<Vec<_>>();").unwrap();
+    writeln!(s, "        let expectation = match labels.as_slice() {{ [] => \"a valid token\".to_string(), [only] => only.clone(), _ => format!(\"one of {{}}\", labels.join(\", \")) }};").unwrap();
+    writeln!(s, "        let rule_context = if context.rules.is_empty() {{ String::new() }} else {{ format!(\" while parsing {{}}\", context.rules.join(\" or \")) }};").unwrap();
+    writeln!(s, "        let message = format!(\"expected {{}}, found '{{}}'{{}} (LALR state {{}})\", expectation, found.as_str(), rule_context, context.lalr_state);").unwrap();
+    writeln!(s, "        Self {{ code: \"EHWAZ_PARSE_UNEXPECTED_TOKEN\", message, span: Span {{ start, end }}, found: Some(found), expected, context: Some(context) }}").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s, "}}").unwrap();
     writeln!(s).unwrap();

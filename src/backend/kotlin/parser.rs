@@ -1,5 +1,5 @@
 use crate::backend::kotlin::token::{to_pascal_case, to_snake_case};
-use crate::backend::symbols::{Language, NameCase, SymbolAllocator};
+use crate::backend::symbols::{Language, NameCase, SymbolAllocator, string_literal};
 use crate::canonical::ir::{IrDocument, LrAction, LrTable, ParserOp, ParserOpArm};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -616,6 +616,24 @@ fn emit_lalr_static_tables_kotlin(
         })
         .collect();
     let expected_arr = format!("listOf({})", expected_rows.join(", "));
+    let context_rows = (0..table.action.len())
+        .map(|state| {
+            let rules = table
+                .state_contexts
+                .get(state)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            format!(
+                "listOf({})",
+                rules
+                    .iter()
+                    .map(|rule| string_literal(Language::Kotlin, rule))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>();
+    let context_arr = format!("listOf({})", context_rows.join(", "));
 
     // GOTO: Option<u32> per (state, nonterminal).
     let goto_rows: Vec<String> = table
@@ -641,6 +659,7 @@ fn emit_lalr_static_tables_kotlin(
          \x20   private val PROD_LHS_NT = {lhs_arr}\n\
          \x20   private val ACTION = {action_arr}\n\
          \x20   private val EXPECTED = {expected_arr}\n\
+         \x20   private val CONTEXT = {context_arr}\n\
          \x20   private val GOTO = {goto_arr}\n\n"
     ));
 
@@ -691,15 +710,22 @@ fn emit_lalr_parse_method_kotlin(
          \x20           when {{\n\
          \x20               action == 0 -> {{\n\
          \x20                   val token = peek()\n\
-         \x20                   val expected = EXPECTED[state].map {{ \"'${{it.asStr()}}'\" }}\n\
-         \x20                   val expectation = when (expected.size) {{\n\
+         \x20                   val expected = EXPECTED[state]\n\
+         \x20                   val labels = expected.map {{ \"'${{it.asStr()}}'\" }}\n\
+         \x20                   val expectation = when (labels.size) {{\n\
          \x20                       0 -> \"a valid token\"\n\
-         \x20                       1 -> expected[0]\n\
-         \x20                       else -> \"one of ${{expected.joinToString(\", \")}}\"\n\
+         \x20                       1 -> labels[0]\n\
+         \x20                       else -> \"one of ${{labels.joinToString(\", \")}}\"\n\
          \x20                   }}\n\
+         \x20                   val context = ParseErrorContext(state.toUInt(), CONTEXT[state])\n\
+         \x20                   val ruleContext = if (context.rules.isEmpty()) \"\" else \" while parsing ${{context.rules.joinToString(\" or \")}}\"\n\
          \x20                   return ParseResult.Err(ParseError(\n\
-         \x20                       \"expected $expectation, found '${{token.kind.asStr()}}'\",\n\
+         \x20                       \"expected $expectation, found '${{token.kind.asStr()}}'$ruleContext (LALR state $state)\",\n\
          \x20                       Span(token.start, token.end),\n\
+         \x20                       code = \"EHWAZ_PARSE_UNEXPECTED_TOKEN\",\n\
+         \x20                       found = token.kind,\n\
+         \x20                       expected = expected,\n\
+         \x20                       context = context,\n\
          \x20                   ))\n\
          \x20               }}\n\
          \x20               action == 3000 -> break\n\
@@ -1523,8 +1549,9 @@ mod tests {
             generate_parser_section(&ir, &map, &node_kind_map, &None, false, &rule_map, false);
 
         assert!(section.contains("private val EXPECTED"));
-        assert!(section.contains("expected $expectation, found '${token.kind.asStr()}'"));
-        assert!(section.contains("one of ${expected.joinToString(\", \")}"));
+        assert!(section.contains("private val CONTEXT"));
+        assert!(section.contains("code = \"EHWAZ_PARSE_UNEXPECTED_TOKEN\""));
+        assert!(section.contains("one of ${labels.joinToString(\", \")}"));
         assert!(section.contains("getOrNull(term)?.toInt() ?: 0"));
     }
 

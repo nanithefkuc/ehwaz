@@ -1057,6 +1057,24 @@ fn emit_lalr_static_tables(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let context_rows = (0..table.action.len())
+        .map(|state| {
+            let rules = table
+                .state_contexts
+                .get(state)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            format!(
+                "&[{}]",
+                rules
+                    .iter()
+                    .map(|rule| format!("{:?}", rule))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>();
+    let context_arr = format!("&[{}]", context_rows.join(", "));
 
     // GOTO: Option<u32> per (state, nonterminal).
     let goto_rows: Vec<String> = table
@@ -1111,6 +1129,11 @@ fn emit_lalr_static_tables(
     .unwrap();
     writeln!(
         s,
+        "const CONTEXT_{grammar_name}: &[&[&str]] = {context_arr};"
+    )
+    .unwrap();
+    writeln!(
+        s,
         "const GOTO_{grammar_name}: &[&[Option<u32>]] = {goto_arr};"
     )
     .unwrap();
@@ -1143,6 +1166,7 @@ fn emit_lalr_parse_method(
     let prod_lhs_nt = format!("PROD_LHS_NT_{grammar_name}");
     let action = format!("ACTION_{grammar_name}");
     let expected = format!("EXPECTED_{grammar_name}");
+    let context = format!("CONTEXT_{grammar_name}");
     let goto = format!("GOTO_{grammar_name}");
 
     // TokenKind → terminal-index match expression. Skip terminals (filtered
@@ -1203,46 +1227,29 @@ fn emit_lalr_parse_method(
         .unwrap();
         writeln!(s, "            if action == 0 {{").unwrap();
         writeln!(s, "                let token = *self.peek();").unwrap();
+        writeln!(s, "                let context = ParseErrorContext {{").unwrap();
+        writeln!(s, "                    lalr_state: state as usize,").unwrap();
         writeln!(
             s,
-            "                let expected = {expected}[state as usize]"
-        )
-        .unwrap();
-        writeln!(s, "                    .iter()").unwrap();
-        writeln!(
-            s,
-            "                    .map(|kind| format!(\"'{{}}'\", kind.as_str()))"
-        )
-        .unwrap();
-        writeln!(s, "                    .collect::<Vec<_>>();").unwrap();
-        writeln!(
-            s,
-            "                let expectation = match expected.as_slice() {{"
-        )
-        .unwrap();
-        writeln!(
-            s,
-            "                    [] => \"a valid token\".to_string(),"
-        )
-        .unwrap();
-        writeln!(s, "                    [only] => only.clone(),").unwrap();
-        writeln!(
-            s,
-            "                    _ => format!(\"one of {{}}\", expected.join(\", \")),"
+            "                    rules: {context}[state as usize].to_vec(),"
         )
         .unwrap();
         writeln!(s, "                }};").unwrap();
-        writeln!(s, "                let message = format!(").unwrap();
-        writeln!(s, "                    \"expected {{}}, found '{{}}'\",").unwrap();
-        writeln!(s, "                    expectation,").unwrap();
-        writeln!(s, "                    token.kind.as_str(),").unwrap();
-        writeln!(s, "                );").unwrap();
-        writeln!(s, "                return Err(ParseError::new(").unwrap();
         writeln!(
             s,
-            "                    message, token.span.start, token.span.end));"
+            "                return Err(ParseError::unexpected_token("
         )
         .unwrap();
+        writeln!(s, "                    token.kind,").unwrap();
+        writeln!(
+            s,
+            "                    {expected}[state as usize].to_vec(),"
+        )
+        .unwrap();
+        writeln!(s, "                    context,").unwrap();
+        writeln!(s, "                    token.span.start,").unwrap();
+        writeln!(s, "                    token.span.end,").unwrap();
+        writeln!(s, "                ));").unwrap();
         writeln!(s, "            }} else if action == 3000 {{").unwrap();
         writeln!(s, "                break;").unwrap();
         writeln!(s, "            }} else if action >= 2000 {{").unwrap();
@@ -2318,8 +2325,8 @@ mod tests {
         let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
         assert!(section.contains("EXPECTED_TEST"));
-        assert!(section.contains("expected {}, found '{}'"));
-        assert!(section.contains("one of {}"));
+        assert!(section.contains("CONTEXT_TEST"));
+        assert!(section.contains("ParseError::unexpected_token"));
         assert!(section.contains("get(term).copied().unwrap_or(0)"));
     }
 

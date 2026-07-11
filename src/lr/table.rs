@@ -19,6 +19,7 @@ use super::bnf::{BnfGrammar, Origin};
 use super::lalr::MergedStates;
 use super::precedence::PrecedenceTable;
 use crate::canonical::ir::{Diagnostic, LrAction, LrProduction, LrTable};
+use std::collections::BTreeSet;
 
 /// Output of table construction.
 pub struct TableResult {
@@ -137,6 +138,25 @@ pub fn build(
         })
         .collect();
 
+    let state_contexts = states
+        .states
+        .iter()
+        .map(|state| {
+            state
+                .items
+                .keys()
+                .filter_map(|(production, _)| grammar.productions.get(*production))
+                .filter_map(|production| match &production.origin {
+                    Some(Origin::Rule { rule_name, .. })
+                    | Some(Origin::Labeled { rule_name, .. }) => Some(rule_name.clone()),
+                    Some(Origin::Synthetic) | None => None,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .collect();
+
     TableResult {
         table: LrTable {
             productions,
@@ -144,6 +164,7 @@ pub fn build(
             nonterminals: grammar.nonterminals.clone(),
             action,
             goto,
+            state_contexts,
         },
         conflicts,
     }
@@ -342,6 +363,14 @@ mod tests {
         // The action table is non-empty.
         assert!(!r.table.action.is_empty());
         assert!(!r.table.goto.is_empty());
+        assert_eq!(r.table.state_contexts.len(), r.table.action.len());
+        assert!(
+            r.table
+                .state_contexts
+                .iter()
+                .any(|rules| rules.iter().any(|rule| rule == "A")),
+            "at least one state should retain its source-rule context"
+        );
     }
 
     #[test]

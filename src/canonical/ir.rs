@@ -836,6 +836,11 @@ pub struct LrTable {
     pub action: Vec<Vec<LrAction>>,
     /// Goto table indexed `[state][nonterminal_index]`.
     pub goto: Vec<Vec<Option<u32>>>,
+    /// User-authored grammar rules relevant to each parser state. This is kept
+    /// out of the action table so runtimes can attach useful context to syntax
+    /// errors without retaining the full LR item sets.
+    #[serde(default)]
+    pub state_contexts: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
