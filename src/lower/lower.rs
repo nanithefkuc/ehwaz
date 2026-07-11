@@ -185,12 +185,7 @@ fn extract_pratt_atom_rule(expr: &Expr) -> Option<String> {
             }
         }),
         // Labels wrapping a rule reference: `atom:primary_expr`.
-        "annotation"
-            if expr
-                .annotation
-                .as_ref()
-                .is_some_and(|a| a.name == "label") =>
-        {
+        "annotation" if expr.annotation.as_ref().is_some_and(|a| a.name == "label") => {
             expr.body.as_ref().and_then(|body| {
                 if body.kind == "rule" {
                     body.ref_id.clone()
@@ -993,7 +988,7 @@ term = NUMBER
             .expect("expr unit missing");
 
         let emit_op = find_op(&expr_unit.body, "emit_op").expect("emit_op missing in expr body");
-        assert_eq!(emit_op.field.as_deref(), Some("infix"));
+        assert_eq!(emit_op.field.as_deref(), Some("op-group:Test.infix.1"));
     }
 
     #[test]
@@ -1265,11 +1260,7 @@ expr = primary ("+" primary)*
 primary = NUMBER
 "#;
         let ir = lower(source);
-        let expr_unit = ir
-            .parser
-            .units
-            .iter()
-            .find(|u| u.rule == "rule:Test.expr");
+        let expr_unit = ir.parser.units.iter().find(|u| u.rule == "rule:Test.expr");
         assert!(expr_unit.is_some(), "expr unit should not be inlined away");
     }
 }

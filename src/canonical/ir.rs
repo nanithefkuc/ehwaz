@@ -439,6 +439,8 @@ impl Expr {
 /// An operator group declared via `%op { ... }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpGroup {
+    /// Stable identity used by operator resolution, distinct from display name/fixity.
+    pub id: String,
     /// The group name, e.g. "infix", "prefix", "postfix".
     pub name: String,
     /// Token spelling → operator mapping.

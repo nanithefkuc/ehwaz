@@ -140,7 +140,7 @@ fn generate_allocated_ast_section(
             let variant_name = format!("Resolved{enum_name}");
             out.push_str(&format!(
                 "        {group_name} -> {enum_name}.fromTokenText(text)?.let {{ ResolvedOp.{variant_name}(it) }}\n",
-                group_name = string_literal(Language::Kotlin, &group.name),
+                group_name = string_literal(Language::Kotlin, &group.id),
                 enum_name = enum_name,
                 variant_name = variant_name
             ));
@@ -421,6 +421,7 @@ mod tests {
             mappings.insert(spelling.to_string(), op_mapping(op_name));
         }
         OpGroup {
+            id: format!("op-group:Test.{name}.1"),
             name: name.to_string(),
             mappings,
             binding_power: 0,
@@ -721,5 +722,21 @@ mod tests {
         let section = generate_ast_section(&ir, &BTreeMap::new());
         assert!(section.contains("InfixOp"));
         assert!(section.contains("PrefixOp"));
+        assert!(section.contains("\"op-group:Test.infix.1\" ->"));
+        assert!(section.contains("\"op-group:Test.prefix.1\" ->"));
+    }
+
+    #[test]
+    fn repeated_fixity_groups_resolve_by_unique_ids() {
+        let mut ir = IrDocument::new("Test");
+        let first = op_group("infix", &[("+", "Add")]);
+        let mut second = op_group("infix", &[("*", "Mul")]);
+        second.id = "op-group:Test.infix.2".to_string();
+        ir.ast.op_groups.extend([first, second]);
+
+        let section = generate_ast_section(&ir, &BTreeMap::new());
+        assert!(section.contains("\"op-group:Test.infix.1\" -> InfixOp."));
+        assert!(section.contains("\"op-group:Test.infix.2\" -> InfixOp2."));
+        assert!(!section.contains("        \"infix\" ->"));
     }
 }

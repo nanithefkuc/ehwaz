@@ -333,6 +333,75 @@ fn generated_kotlin_compiles_hostile_identifiers() {
 }
 
 #[test]
+fn generated_operator_groups_resolve_every_precedence_level() {
+    let generated = generate_parser("pratt-expr", "rust");
+    let parser_path = generated.path().join("generated/parser.rs");
+    let harness = generated.path().join("operator_rust");
+    fs::create_dir_all(harness.join("src")).expect("create operator harness");
+    fs::write(
+        harness.join("Cargo.toml"),
+        "[package]\nname = \"operator-resolution\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write operator Cargo.toml");
+    fs::write(
+        harness.join("src/main.rs"),
+        format!(
+            "include!(r#\"{}\"#);\nfn main() {{\n    assert_eq!(resolve_op(\"op-group:PrattExpr.infix.1\", \"+\"), Some(ResolvedOp::InfixOp(InfixOp::Add)));\n    assert_eq!(resolve_op(\"op-group:PrattExpr.infix.2\", \"*\"), Some(ResolvedOp::InfixOp2(InfixOp2::Mul)));\n    assert_eq!(resolve_op(\"op-group:PrattExpr.infix.3\", \"^\"), Some(ResolvedOp::InfixOp3(InfixOp3::Pow)));\n}}\n",
+            parser_path.display()
+        ),
+    )
+    .expect("write operator Rust harness");
+    let rust = Command::new("cargo")
+        .args(["run", "--quiet"])
+        .current_dir(&harness)
+        .output()
+        .expect("run operator Rust harness");
+    assert_success(&rust, "Rust operator resolution failed");
+    assert!(
+        !String::from_utf8_lossy(&rust.stderr).contains("unreachable pattern"),
+        "generated Rust operator resolver contains unreachable arms"
+    );
+
+    if kotlin_available() {
+        let generated = generate_parser("pratt-expr", "kotlin");
+        let harness = generated.path().join("operator_kotlin");
+        fs::create_dir_all(&harness).expect("create Kotlin operator harness");
+        fs::copy(
+            generated.path().join("generated/Parser.kt"),
+            harness.join("Parser.kt"),
+        )
+        .expect("copy Kotlin parser");
+        fs::write(
+            harness.join("Main.kt"),
+            "import com.ehwaz.generated.*\nfun main() {\n    check(resolveOp(\"op-group:PrattExpr.infix.1\", \"+\") == ResolvedOp.ResolvedInfixOp(InfixOp.Add))\n    check(resolveOp(\"op-group:PrattExpr.infix.2\", \"*\") == ResolvedOp.ResolvedInfixOp2(InfixOp2.Mul))\n    check(resolveOp(\"op-group:PrattExpr.infix.3\", \"^\") == ResolvedOp.ResolvedInfixOp3(InfixOp3.Pow))\n}\n",
+        )
+        .expect("write Kotlin operator harness");
+        let compile = Command::new("kotlinc")
+            .args([
+                "-include-runtime",
+                "-d",
+                "operators.jar",
+                "Parser.kt",
+                "Main.kt",
+            ])
+            .current_dir(&harness)
+            .output()
+            .expect("compile Kotlin operator harness");
+        assert_success(&compile, "Kotlin operator resolution compilation failed");
+        assert!(
+            !String::from_utf8_lossy(&compile.stderr).contains("duplicate branch condition"),
+            "generated Kotlin operator resolver contains duplicate branches"
+        );
+        let kotlin = Command::new("kotlin")
+            .args(["-classpath", "operators.jar", "MainKt"])
+            .current_dir(&harness)
+            .output()
+            .expect("run Kotlin operator harness");
+        assert_success(&kotlin, "Kotlin operator resolution failed");
+    }
+}
+
+#[test]
 fn rust_cst_node_size_below_threshold() {
     let temp = generate_parser("language", "rust");
     let parser_path = temp.path().join("generated/parser.rs");

@@ -28,7 +28,7 @@ pub enum AstValue {
     },
     /// An operator enum variant.
     Op {
-        /// The operator group name, e.g. "infix".
+        /// The stable operator group ID, e.g. "op-group:Arith.infix.1".
         group: String,
         /// The operator variant name, e.g. "Plus".
         variant: String,
@@ -51,7 +51,7 @@ pub enum AstValue {
 /// Context for CST→AST conversion, carrying IR metadata needed for
 /// resolving field types and operator groups.
 pub struct AstConverter<'a> {
-    /// Operator group lookup by group name.
+    /// Operator group lookup by stable group ID.
     pub op_groups: BTreeMap<&'a str, &'a OpGroup>,
     /// AST node lookup by source rule ID.
     pub ast_nodes: BTreeMap<&'a str, &'a AstNode>,
@@ -63,7 +63,7 @@ impl<'a> AstConverter<'a> {
             .ast
             .op_groups
             .iter()
-            .map(|g| (g.name.as_str(), g))
+            .map(|g| (g.id.as_str(), g))
             .collect();
 
         let ast_nodes: BTreeMap<&str, &AstNode> = ir
@@ -83,13 +83,13 @@ impl<'a> AstConverter<'a> {
     ///
     /// Returns the operator enum variant if the token text matches a
     /// spelling in any operator group.
-    pub fn resolve_op(&self, token_text: &str, group_name: Option<&str>) -> Option<AstValue> {
-        if let Some(group_name) = group_name {
-            // Resolve against a specific group.
-            let group = self.op_groups.get(group_name)?;
+    pub fn resolve_op(&self, token_text: &str, group_id: Option<&str>) -> Option<AstValue> {
+        if let Some(group_id) = group_id {
+            // Resolve against a specific stable group identity.
+            let group = self.op_groups.get(group_id)?;
             if let Some(mapping) = group.mappings.get(token_text) {
                 return Some(AstValue::Op {
-                    group: group.name.clone(),
+                    group: group.id.clone(),
                     variant: mapping.op_name.clone(),
                     text: token_text.to_string(),
                 });
@@ -101,7 +101,7 @@ impl<'a> AstConverter<'a> {
         for group in self.op_groups.values() {
             if let Some(mapping) = group.mappings.get(token_text) {
                 return Some(AstValue::Op {
-                    group: group.name.clone(),
+                    group: group.id.clone(),
                     variant: mapping.op_name.clone(),
                     text: token_text.to_string(),
                 });
@@ -137,6 +137,7 @@ mod tests {
             },
         );
         doc.ast.op_groups.push(OpGroup {
+            id: "op-group:Test.infix.1".to_string(),
             name: "infix".to_string(),
             mappings,
             binding_power: 0,
@@ -228,7 +229,7 @@ mod tests {
         let converter = AstConverter::new(&doc);
 
         assert_eq!(converter.op_groups.len(), 1);
-        assert!(converter.op_groups.contains_key("infix"));
+        assert!(converter.op_groups.contains_key("op-group:Test.infix.1"));
         assert_eq!(converter.ast_nodes.len(), 1);
         assert!(converter.ast_nodes.contains_key("rule:Test.expr"));
     }
@@ -253,7 +254,7 @@ mod tests {
                 variant,
                 text,
             } => {
-                assert_eq!(group, "infix");
+                assert_eq!(group, "op-group:Test.infix.1");
                 assert_eq!(variant, "Plus");
                 assert_eq!(text, "+");
             }
@@ -274,7 +275,7 @@ mod tests {
         let converter = AstConverter::new(&doc);
 
         let resolved = converter
-            .resolve_op("-", Some("infix"))
+            .resolve_op("-", Some("op-group:Test.infix.1"))
             .expect("should resolve");
         match resolved {
             AstValue::Op { variant, .. } => assert_eq!(variant, "Minus"),
@@ -293,6 +294,10 @@ mod tests {
     fn resolve_op_with_group_name_returns_none_for_unknown_spelling() {
         let doc = make_ir_with_op_group();
         let converter = AstConverter::new(&doc);
-        assert!(converter.resolve_op("?", Some("infix")).is_none());
+        assert!(
+            converter
+                .resolve_op("?", Some("op-group:Test.infix.1"))
+                .is_none()
+        );
     }
 }

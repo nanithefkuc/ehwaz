@@ -241,7 +241,8 @@ AST node, field, and event declarations.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `name` | `String` | Group name (e.g. `"infix"`, `"prefix"`) |
+| `id` | `String` | Stable group identity used by operator resolution (for example `"op-group:Expr.infix.1"`) |
+| `name` | `String` | Display name; repeated fixity names such as `"infix"` are allowed |
 | `mappings` | `{String: OpMapping}` | Token spelling → operator mapping |
 | `binding_power` | `u32` | Group-level default binding power (0 if unset) |
 | `associativity` | `String` | Group-level default: `"left"`, `"right"`, `"none"` |

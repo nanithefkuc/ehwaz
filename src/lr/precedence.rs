@@ -20,8 +20,8 @@
 //! `TerminalDef` carries the spelling in `terminal.value` (for anonymous
 //! literal terminals) or `terminal.name` (for named terminals).
 
-use super::bnf::{BnfGrammar, Production};
 use super::LrSymbol;
+use super::bnf::{BnfGrammar, Production};
 use crate::canonical::ir::{IrDocument, LrAction, TerminalDef};
 use std::collections::BTreeMap;
 
@@ -174,6 +174,7 @@ mod tests {
 
     fn make_op_group(bp: u32, assoc: &str) -> OpGroup {
         OpGroup {
+            id: format!("op-group:Test.infix.{bp}"),
             name: "infix".to_string(),
             mappings: BTreeMap::new(),
             binding_power: bp,
@@ -185,20 +186,30 @@ mod tests {
     #[test]
     fn precedence_table_resolves_terminal_spelling() {
         let mut ir = IrDocument::new("Test");
-        ir.lexicon.terminals.push(make_terminal("term:Test.plus", "+"));
-        ir.lexicon.terminals.push(make_terminal("term:Test.star", "*"));
+        ir.lexicon
+            .terminals
+            .push(make_terminal("term:Test.plus", "+"));
+        ir.lexicon
+            .terminals
+            .push(make_terminal("term:Test.star", "*"));
 
         let mut group = make_op_group(1, "left");
-        group.mappings.insert("+".to_string(), OpMapping {
-            op_name: "Add".to_string(),
-            binding_power: None,
-            associativity: None,
-        });
-        group.mappings.insert("*".to_string(), OpMapping {
-            op_name: "Mul".to_string(),
-            binding_power: Some(2),
-            associativity: None,
-        });
+        group.mappings.insert(
+            "+".to_string(),
+            OpMapping {
+                op_name: "Add".to_string(),
+                binding_power: None,
+                associativity: None,
+            },
+        );
+        group.mappings.insert(
+            "*".to_string(),
+            OpMapping {
+                op_name: "Mul".to_string(),
+                binding_power: Some(2),
+                associativity: None,
+            },
+        );
         ir.ast.op_groups.push(group);
 
         let table = PrecedenceTable::from_ir(&ir);
@@ -215,7 +226,9 @@ mod tests {
         // reduce by a production whose rightmost terminal is "+". Equal bp,
         // left-assoc → reduce.
         let mut ir = IrDocument::new("Test");
-        ir.lexicon.terminals.push(make_terminal("term:Test.plus", "+"));
+        ir.lexicon
+            .terminals
+            .push(make_terminal("term:Test.plus", "+"));
         let mut group = make_op_group(1, "left");
         group.mappings.insert("+".to_string(), OpMapping::default());
         ir.ast.op_groups.push(group);
@@ -229,12 +242,16 @@ mod tests {
         let mut grammar = super::super::bnf::BnfGrammar::default();
         grammar.productions.push(super::super::bnf::Production {
             lhs: "rule:Test.expr".to_string(),
-            rhs: vec![LrSymbol::nonterminal("rule:Test.x"), LrSymbol::terminal("term:Test.plus")],
+            rhs: vec![
+                LrSymbol::nonterminal("rule:Test.x"),
+                LrSymbol::terminal("term:Test.plus"),
+            ],
             origin: None,
         });
         grammar.terminals.push("term:Test.plus".to_string());
 
-        let resolved = table.resolve_shift_reduce(shift.clone(), reduce.clone(), &grammar, 0, &terminal);
+        let resolved =
+            table.resolve_shift_reduce(shift.clone(), reduce.clone(), &grammar, 0, &terminal);
         assert_eq!(resolved, Some(reduce));
     }
 
@@ -243,14 +260,21 @@ mod tests {
         // Production has bp=1 (rightmost terminal "+"), shift terminal "*"
         // has bp=2. Shift wins.
         let mut ir = IrDocument::new("Test");
-        ir.lexicon.terminals.push(make_terminal("term:Test.plus", "+"));
-        ir.lexicon.terminals.push(make_terminal("term:Test.star", "*"));
+        ir.lexicon
+            .terminals
+            .push(make_terminal("term:Test.plus", "+"));
+        ir.lexicon
+            .terminals
+            .push(make_terminal("term:Test.star", "*"));
         let mut group = make_op_group(1, "left");
         group.mappings.insert("+".to_string(), OpMapping::default());
-        group.mappings.insert("*".to_string(), OpMapping {
-            binding_power: Some(2),
-            ..Default::default()
-        });
+        group.mappings.insert(
+            "*".to_string(),
+            OpMapping {
+                binding_power: Some(2),
+                ..Default::default()
+            },
+        );
         ir.ast.op_groups.push(group);
 
         let table = PrecedenceTable::from_ir(&ir);
@@ -261,13 +285,17 @@ mod tests {
         let mut grammar = super::super::bnf::BnfGrammar::default();
         grammar.productions.push(super::super::bnf::Production {
             lhs: "rule:Test.expr".to_string(),
-            rhs: vec![LrSymbol::nonterminal("rule:Test.x"), LrSymbol::terminal("term:Test.plus")],
+            rhs: vec![
+                LrSymbol::nonterminal("rule:Test.x"),
+                LrSymbol::terminal("term:Test.plus"),
+            ],
             origin: None,
         });
         grammar.terminals.push("term:Test.plus".to_string());
         grammar.terminals.push("term:Test.star".to_string());
 
-        let resolved = table.resolve_shift_reduce(shift.clone(), reduce.clone(), &grammar, 0, &star_terminal);
+        let resolved =
+            table.resolve_shift_reduce(shift.clone(), reduce.clone(), &grammar, 0, &star_terminal);
         assert_eq!(resolved, Some(shift));
     }
 

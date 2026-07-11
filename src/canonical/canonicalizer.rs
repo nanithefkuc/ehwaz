@@ -375,7 +375,16 @@ impl<'a> Context<'a> {
                 );
             }
 
+            let ordinal = ir_groups
+                .iter()
+                .filter(|existing: &&IrOpGroup| existing.name == group.name)
+                .count()
+                + 1;
             ir_groups.push(IrOpGroup {
+                id: format!(
+                    "op-group:{}.{}.{}",
+                    self.doc.grammar.name, group.name, ordinal
+                ),
                 name: group.name.clone(),
                 mappings,
                 binding_power: group.binding_power,
@@ -1045,24 +1054,40 @@ impl<'a> Context<'a> {
             SurfaceExprKind::OpAnnotation(group, body) => {
                 let normalized_body =
                     self.normalize_expr(body, rule_name, &format!("{suffix}.op_body"))?;
-                // Validate that the group name (if provided) references a declared group.
-                if let Some(group_name) = group {
-                    let known = self.doc.ast.op_groups.iter().any(|g| &g.name == group_name);
-                    if !known {
-                        return Err(CanonicalizeError::InvalidDirectiveValue {
-                            name: "op".to_string(),
-                            message: format!(
-                                "operator group '{}' referenced by @op({}) is not declared in %op",
-                                group_name, group_name
-                            ),
-                        });
+                // Resolve a display name to one stable group identity. Repeated
+                // fixity names are legal, but cannot be referenced ambiguously.
+                let args = if let Some(group_name) = group {
+                    let matching: Vec<_> = self
+                        .doc
+                        .ast
+                        .op_groups
+                        .iter()
+                        .filter(|candidate| candidate.name == *group_name)
+                        .collect();
+                    match matching.as_slice() {
+                        [] => {
+                            return Err(CanonicalizeError::InvalidDirectiveValue {
+                                name: "op".to_string(),
+                                message: format!(
+                                    "operator group '{}' referenced by @op({}) is not declared in %op",
+                                    group_name, group_name
+                                ),
+                            });
+                        }
+                        [resolved] => vec![resolved.id.clone()],
+                        _ => {
+                            return Err(CanonicalizeError::InvalidDirectiveValue {
+                                name: "op".to_string(),
+                                message: format!(
+                                    "operator group name '{}' is ambiguous across {} declarations; use bare @op so token spelling selects the group",
+                                    group_name,
+                                    matching.len()
+                                ),
+                            });
+                        }
                     }
-                }
-                // Encode @op as an annotation expr node with name "op".
-                // args[0] = group name (empty string for bare @op).
-                let args = match group {
-                    Some(g) => vec![g.clone()],
-                    None => vec![],
+                } else {
+                    vec![]
                 };
                 Ok(Expr::annotation(id, "op", args, normalized_body))
             }
@@ -2140,6 +2165,8 @@ term = NUMBER
         assert_eq!(doc.ast.op_groups.len(), 2);
         assert_eq!(doc.ast.op_groups[0].binding_power, 1);
         assert_eq!(doc.ast.op_groups[1].binding_power, 2);
+        assert_eq!(doc.ast.op_groups[0].id, "op-group:Ops.infix.1");
+        assert_eq!(doc.ast.op_groups[1].id, "op-group:Ops.infix.2");
     }
 
     #[test]
@@ -2233,7 +2260,7 @@ term = NUMBER
     }
 
     #[test]
-    fn op_annotation_with_group_encodes_group_name_in_args() {
+    fn op_annotation_with_group_encodes_stable_group_id_in_args() {
         let source = r#"
 %grammar Ops
 %start expr
@@ -2279,7 +2306,7 @@ term = NUMBER
             None
         }
         let args = find_op_args(&expr_rule.expr).expect("op annotation not found");
-        assert_eq!(args, vec!["infix"]);
+        assert_eq!(args, vec!["op-group:Ops.infix.1"]);
     }
 
     #[test]
