@@ -132,6 +132,8 @@ expr = expr "+" expr
 
 `%op` resolves shift/reduce conflicts using the rightmost terminal in a production and the declared associativity. Unresolved shift/reduce or reduce/reduce conflicts stop generation with diagnostics. `@pratt` cannot be combined with `%type LALR`.
 
+LALR parsers keep `parse()` fail-fast and also provide opt-in recovery. Rust callers use `parse_recovering(RecoveryOptions::default())`; Kotlin callers use `parseRecovering()`. Both return a `ParseReport` containing the recovered CST and structured errors. Recovery discards unexpected tokens until parsing can resume and may insert a zero-width expected token for incomplete input at EOF. `RecoveryOptions.max_errors` / `maxErrors` bounds cascading diagnostics.
+
 ## CLI
 
 ```text

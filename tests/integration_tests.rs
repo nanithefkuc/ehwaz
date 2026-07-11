@@ -407,6 +407,121 @@ fn generated_operator_groups_resolve_every_precedence_level() {
 }
 
 #[test]
+fn generated_lalr_parsers_recover_and_report_errors() {
+    let generated = generate_parser("lalr-prec-expr", "rust");
+    let parser_path = generated.path().join("generated/parser.rs");
+    let harness = generated.path().join("recovery_rust");
+    fs::create_dir_all(harness.join("src")).expect("create Rust recovery harness");
+    fs::write(
+        harness.join("Cargo.toml"),
+        "[package]\nname = \"lalr-recovery\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write recovery Cargo.toml");
+    fs::write(
+        harness.join("src/main.rs"),
+        format!(
+            r##"mod generated {{ include!(r#"{}"#); }}
+fn main() {{
+    let mut strict = generated::Parser::from_source("1 + * 2").unwrap();
+    let strict_error = strict.parse().expect_err("strict parsing must remain fail-fast");
+    assert_eq!(strict_error.code, "EHWAZ_PARSE_UNEXPECTED_TOKEN");
+    assert!(strict_error.found.is_some());
+
+    let mut recovering = generated::Parser::from_source("1 + * 2").unwrap();
+    let report = recovering.parse_recovering(generated::RecoveryOptions::default()).unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].span, strict_error.span);
+    let _ = report.cst.node(report.cst.root());
+
+    let mut multiple = generated::Parser::from_source("1 + * / 2").unwrap();
+    let report = multiple.parse_recovering(generated::RecoveryOptions::default()).unwrap();
+    assert_eq!(report.errors.len(), 2);
+
+    let mut capped = generated::Parser::from_source("1 + * / 2").unwrap();
+    assert!(capped.parse_recovering(generated::RecoveryOptions {{ max_errors: 1 }}).is_err());
+
+    let mut incomplete = generated::Parser::from_source("1 +").unwrap();
+    let report = incomplete.parse_recovering(generated::RecoveryOptions::default()).unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].found, Some(generated::TokenKind::Eof));
+    let _ = report.cst.node(report.cst.root());
+}}
+"##,
+            parser_path.display()
+        ),
+    )
+    .expect("write Rust recovery harness");
+    let rust = Command::new("cargo")
+        .args(["run", "--quiet"])
+        .current_dir(&harness)
+        .output()
+        .expect("run Rust recovery harness");
+    assert_success(&rust, "Rust LALR recovery harness failed");
+
+    if kotlin_available() {
+        let generated = generate_parser("lalr-prec-expr", "kotlin");
+        let harness = generated.path().join("recovery_kotlin");
+        fs::create_dir_all(&harness).expect("create Kotlin recovery harness");
+        fs::copy(
+            generated.path().join("generated/Parser.kt"),
+            harness.join("Parser.kt"),
+        )
+        .expect("copy Kotlin parser");
+        fs::write(
+            harness.join("Main.kt"),
+            r#"import com.ehwaz.generated.*
+fun main() {
+    val strict = Parser.fromSource("1 + * 2").getOrElse { error(it.message) }
+    val strictResult = strict.parse()
+    check(strictResult is ParseResult.Err)
+    val strictError = strictResult.error
+    check(strictError.code == "EHWAZ_PARSE_UNEXPECTED_TOKEN")
+    check(strictError.found != null)
+
+    val recovering = Parser.fromSource("1 + * 2").getOrElse { error(it.message) }
+    val report = recovering.parseRecovering().getOrElse { error(it.message) }
+    check(report.errors.size == 1)
+    check(report.errors[0].span == strictError.span)
+    report.cst.node(report.cst.root)
+
+    val multiple = Parser.fromSource("1 + * / 2").getOrElse { error(it.message) }
+    val multipleReport = multiple.parseRecovering().getOrElse { error(it.message) }
+    check(multipleReport.errors.size == 2)
+
+    val capped = Parser.fromSource("1 + * / 2").getOrElse { error(it.message) }
+    check(capped.parseRecovering(RecoveryOptions(maxErrors = 1)) is ParseResult.Err)
+
+    val incomplete = Parser.fromSource("1 +").getOrElse { error(it.message) }
+    val eofReport = incomplete.parseRecovering().getOrElse { error(it.message) }
+    check(eofReport.errors.size == 1)
+    check(eofReport.errors[0].found == TokenKind.Eof)
+    eofReport.cst.node(eofReport.cst.root)
+}
+"#,
+        )
+        .expect("write Kotlin recovery harness");
+        let compile = Command::new("kotlinc")
+            .args([
+                "-include-runtime",
+                "-d",
+                "recovery.jar",
+                "Parser.kt",
+                "Main.kt",
+            ])
+            .current_dir(&harness)
+            .output()
+            .expect("compile Kotlin recovery harness");
+        assert_success(&compile, "Kotlin LALR recovery compilation failed");
+        let kotlin = Command::new("kotlin")
+            .args(["-classpath", "recovery.jar", "MainKt"])
+            .current_dir(&harness)
+            .output()
+            .expect("run Kotlin recovery harness");
+        assert_success(&kotlin, "Kotlin LALR recovery harness failed");
+    }
+}
+
+#[test]
 fn rust_cst_node_size_below_threshold() {
     let temp = generate_parser("language", "rust");
     let parser_path = temp.path().join("generated/parser.rs");

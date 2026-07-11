@@ -72,6 +72,8 @@ pub fn generate_cst_section() -> String {
      \x20       }\n\
      \x20   }\n\
      \x20   fun nodeFields(id: NodeId): Map<String, List<UInt>>? = fields[id.value]\n\
-     }"
-    .to_string()
+     }\n\n\
+     data class RecoveryOptions(val maxErrors: Int = 16)\n\n\
+     data class ParseReport(val cst: Cst, val errors: List<ParseError>)"
+        .to_string()
 }

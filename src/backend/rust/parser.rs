@@ -1207,13 +1207,23 @@ fn emit_lalr_parse_method(
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
 
-    // The parse() entry point. In lib mode, no parse() is emitted.
+    // Keep parse() fail-fast and expose recovery as an explicit opt-in API.
     if !lib_mode {
         writeln!(s, "    pub fn parse(&mut self) -> ParseResult<Cst<'a>> {{").unwrap();
+        writeln!(s, "        Ok(self.parse_impl(None)?.cst)").unwrap();
+        writeln!(s, "    }}").unwrap();
+        writeln!(s).unwrap();
+        writeln!(s, "    pub fn parse_recovering(&mut self, options: RecoveryOptions) -> ParseResult<ParseReport<'a>> {{").unwrap();
+        writeln!(s, "        self.parse_impl(Some(options))").unwrap();
+        writeln!(s, "    }}").unwrap();
+        writeln!(s).unwrap();
+        writeln!(s, "    fn parse_impl(&mut self, recovery: Option<RecoveryOptions>) -> ParseResult<ParseReport<'a>> {{").unwrap();
         writeln!(s, "        self.reset_cst();").unwrap();
         writeln!(s, "        let mut state_stack: Vec<u32> = vec![0];").unwrap();
+        writeln!(s, "        let mut errors = Vec::new();").unwrap();
+        writeln!(s, "        let mut synthetic: Option<Token<'a>> = None;").unwrap();
         writeln!(s, "        loop {{").unwrap();
-        writeln!(s, "            let kind = self.peek_kind();").unwrap();
+        writeln!(s, "            let kind = synthetic.as_ref().map(|token| token.kind).unwrap_or_else(|| self.peek_kind());").unwrap();
         writeln!(s, "            let term = Self::terminal_index(kind);").unwrap();
         writeln!(
             s,
@@ -1226,38 +1236,58 @@ fn emit_lalr_parse_method(
         )
         .unwrap();
         writeln!(s, "            if action == 0 {{").unwrap();
-        writeln!(s, "                let token = *self.peek();").unwrap();
-        writeln!(s, "                let context = ParseErrorContext {{").unwrap();
-        writeln!(s, "                    lalr_state: state as usize,").unwrap();
         writeln!(
             s,
-            "                    rules: {context}[state as usize].to_vec(),"
+            "                let token = synthetic.unwrap_or(*self.peek());"
+        )
+        .unwrap();
+        writeln!(s, "                let context = ParseErrorContext {{ lalr_state: state as usize, rules: {context}[state as usize].to_vec() }};").unwrap();
+        writeln!(s, "                let error = ParseError::unexpected_token(token.kind, {expected}[state as usize].to_vec(), context, token.span.start, token.span.end);").unwrap();
+        writeln!(
+            s,
+            "                let Some(options) = recovery else {{ return Err(error); }};"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                if errors.len() >= options.max_errors.max(1) {{ return Err(error); }}"
+        )
+        .unwrap();
+        writeln!(s, "                errors.push(error);").unwrap();
+        writeln!(s, "                if synthetic.take().is_some() {{").unwrap();
+        writeln!(
+            s,
+            "                    let cst = self.take_root(NodeKind::{entry_node_variant})?;"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                    return Ok(ParseReport {{ cst, errors }});"
+        )
+        .unwrap();
+        writeln!(s, "                }}").unwrap();
+        writeln!(
+            s,
+            "                if token.kind != TokenKind::Eof {{ self.bump(); continue; }}"
+        )
+        .unwrap();
+        writeln!(s, "                let Some(&inserted_kind) = {expected}[state as usize].iter().rev().find(|&&kind| kind != TokenKind::Eof) else {{").unwrap();
+        writeln!(
+            s,
+            "                    let cst = self.take_root(NodeKind::{entry_node_variant})?;"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                    return Ok(ParseReport {{ cst, errors }});"
         )
         .unwrap();
         writeln!(s, "                }};").unwrap();
-        writeln!(
-            s,
-            "                return Err(ParseError::unexpected_token("
-        )
-        .unwrap();
-        writeln!(s, "                    token.kind,").unwrap();
-        writeln!(
-            s,
-            "                    {expected}[state as usize].to_vec(),"
-        )
-        .unwrap();
-        writeln!(s, "                    context,").unwrap();
-        writeln!(s, "                    token.span.start,").unwrap();
-        writeln!(s, "                    token.span.end,").unwrap();
-        writeln!(s, "                ));").unwrap();
+        writeln!(s, "                synthetic = Some(Token {{ kind: inserted_kind, text: &token.text[..0], span: Span {{ start: token.span.start, end: token.span.start }} }});").unwrap();
+        writeln!(s, "                continue;").unwrap();
         writeln!(s, "            }} else if action == 3000 {{").unwrap();
         writeln!(s, "                break;").unwrap();
         writeln!(s, "            }} else if action >= 2000 {{").unwrap();
-        writeln!(
-            s,
-            "                // Reduce by production (action - 2000)."
-        )
-        .unwrap();
         writeln!(s, "                let prod = (action - 2000) as usize;").unwrap();
         writeln!(
             s,
@@ -1265,10 +1295,6 @@ fn emit_lalr_parse_method(
         )
         .unwrap();
         writeln!(s, "                let node_idx = {prod_kind_idx}[prod];").unwrap();
-        // Every reduction pushes exactly one value to `pending`: pop `rhs_len`
-        // values, build a branch node from them, push the new node. The
-        // augmented start (prod 0) is the accept production — handled above
-        // as action==3000, so all reductions here build a node.
         writeln!(
             s,
             "                let mark = self.pending.len().saturating_sub(rhs_len);"
@@ -1289,28 +1315,27 @@ fn emit_lalr_parse_method(
         writeln!(s, "                let lhs_state = *state_stack.last().expect(\"state stack empty after reduce\");").unwrap();
         writeln!(
             s,
-            "                let goto_state = Self::goto_for(lhs_state, prod);"
+            "                state_stack.push(Self::goto_for(lhs_state, prod));"
         )
         .unwrap();
-        writeln!(s, "                state_stack.push(goto_state);").unwrap();
         writeln!(s, "            }} else {{").unwrap();
-        writeln!(s, "                // Shift to state (action - 1000).").unwrap();
         writeln!(s, "                let next_state = action - 1000;").unwrap();
-        writeln!(s, "                let token = self.bump();").unwrap();
-        // Always attach the shifted token as a CST leaf. (The recursive-descent
-        // driver gates this on `!self.open.is_empty()`, but the LALR driver
-        // may shift before any reduce opens a node; leaves are collected by
-        // the enclosing `start_node`/`finish_node` on reduce.)
         writeln!(
             s,
-            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(token.kind), token));"
+            "                let token = synthetic.take().unwrap_or_else(|| self.bump());"
         )
         .unwrap();
+        writeln!(s, "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(token.kind), token));").unwrap();
         writeln!(s, "                self.pending.push(id);").unwrap();
         writeln!(s, "                state_stack.push(next_state);").unwrap();
         writeln!(s, "            }}").unwrap();
         writeln!(s, "        }}").unwrap();
-        writeln!(s, "        self.take_root(NodeKind::{entry_node_variant})").unwrap();
+        writeln!(
+            s,
+            "        let cst = self.take_root(NodeKind::{entry_node_variant})?;"
+        )
+        .unwrap();
+        writeln!(s, "        Ok(ParseReport {{ cst, errors }})").unwrap();
         writeln!(s, "    }}").unwrap();
     }
 }
@@ -2327,6 +2352,8 @@ mod tests {
         assert!(section.contains("EXPECTED_TEST"));
         assert!(section.contains("CONTEXT_TEST"));
         assert!(section.contains("ParseError::unexpected_token"));
+        assert!(section.contains("pub fn parse_recovering"));
+        assert!(section.contains("fn parse_impl"));
         assert!(section.contains("get(term).copied().unwrap_or(0)"));
     }
 

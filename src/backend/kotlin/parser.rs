@@ -700,16 +700,25 @@ fn emit_lalr_parse_method_kotlin(
 ) -> String {
     format!(
         "    fun parse(): ParseResult<Cst> {{\n\
+         \x20       return when (val result = parseImpl(null)) {{\n\
+         \x20           is ParseResult.Ok -> ParseResult.Ok(result.value.cst)\n\
+         \x20           is ParseResult.Err -> result\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   fun parseRecovering(options: RecoveryOptions = RecoveryOptions()): ParseResult<ParseReport> = parseImpl(options)\n\n\
+         \x20   private fun parseImpl(recovery: RecoveryOptions?): ParseResult<ParseReport> {{\n\
          \x20       resetCst()\n\
          \x20       val stateStack = mutableListOf(0)\n\
+         \x20       val errors = mutableListOf<ParseError>()\n\
+         \x20       var synthetic: Token? = null\n\
          \x20       while (true) {{\n\
-         \x20           val kind = peekKind()\n\
+         \x20           val kind = synthetic?.kind ?: peekKind()\n\
          \x20           val term = terminalIndex(kind)\n\
          \x20           val state = stateStack.last()\n\
          \x20           val action = ACTION[state].getOrNull(term)?.toInt() ?: 0\n\
          \x20           when {{\n\
          \x20               action == 0 -> {{\n\
-         \x20                   val token = peek()\n\
+         \x20                   val token = synthetic ?: peek()\n\
          \x20                   val expected = EXPECTED[state]\n\
          \x20                   val labels = expected.map {{ \"'${{it.asStr()}}'\" }}\n\
          \x20                   val expectation = when (labels.size) {{\n\
@@ -719,14 +728,22 @@ fn emit_lalr_parse_method_kotlin(
          \x20                   }}\n\
          \x20                   val context = ParseErrorContext(state.toUInt(), CONTEXT[state])\n\
          \x20                   val ruleContext = if (context.rules.isEmpty()) \"\" else \" while parsing ${{context.rules.joinToString(\" or \")}}\"\n\
-         \x20                   return ParseResult.Err(ParseError(\n\
+         \x20                   val parseError = ParseError(\n\
          \x20                       \"expected $expectation, found '${{token.kind.asStr()}}'$ruleContext (LALR state $state)\",\n\
          \x20                       Span(token.start, token.end),\n\
-         \x20                       code = \"EHWAZ_PARSE_UNEXPECTED_TOKEN\",\n\
-         \x20                       found = token.kind,\n\
-         \x20                       expected = expected,\n\
-         \x20                       context = context,\n\
-         \x20                   ))\n\
+         \x20                       code = \"EHWAZ_PARSE_UNEXPECTED_TOKEN\", found = token.kind, expected = expected, context = context,\n\
+         \x20                   )\n\
+         \x20                   if (recovery == null) return ParseResult.Err(parseError)\n\
+         \x20                   if (errors.size >= recovery.maxErrors.coerceAtLeast(1)) return ParseResult.Err(parseError)\n\
+         \x20                   errors.add(parseError)\n\
+         \x20                   if (synthetic != null) {{\n\
+         \x20                       synthetic = null\n\
+         \x20                       return takeRoot(NodeKind.{entry_node_variant}).mapReport(errors)\n\
+         \x20                   }}\n\
+         \x20                   if (token.kind != TokenKind.Eof) {{ bump(); continue }}\n\
+         \x20                   val insertedKind = expected.lastOrNull {{ it != TokenKind.Eof }}\n\
+         \x20                       ?: return takeRoot(NodeKind.{entry_node_variant}).mapReport(errors)\n\
+         \x20                   synthetic = Token(insertedKind, token.start, token.start)\n\
          \x20               }}\n\
          \x20               action == 3000 -> break\n\
          \x20               action >= 2000 -> {{\n\
@@ -739,22 +756,24 @@ fn emit_lalr_parse_method_kotlin(
          \x20                       fieldFrames.add(mutableListOf())\n\
          \x20                   }}\n\
          \x20                   for (i in 0 until rhsLen) stateStack.removeAt(stateStack.size - 1)\n\
-         \x20                   if (nodeIdx != -1) {{\n\
-         \x20                       finishNode().getOrElse {{ return ParseResult.Err(it) }}\n\
-         \x20                   }}\n\
-         \x20                   val lhsState = stateStack.last()\n\
-         \x20                   stateStack.add(gotoFor(lhsState, prod))\n\
+         \x20                   if (nodeIdx != -1) finishNode().getOrElse {{ return ParseResult.Err(it) }}\n\
+         \x20                   stateStack.add(gotoFor(stateStack.last(), prod))\n\
          \x20               }}\n\
          \x20               else -> {{\n\
          \x20                   val nextState = action - 1000\n\
-         \x20                   val token = bump()\n\
+         \x20                   val token = synthetic ?: bump()\n\
+         \x20                   synthetic = null\n\
          \x20                   val id = pushNode(CstNode(NodeKind.leafFromTokenKind(token.kind), CstNodeData.Leaf(token)))\n\
          \x20                   pending.add(id)\n\
          \x20                   stateStack.add(nextState)\n\
          \x20               }}\n\
          \x20           }}\n\
          \x20       }}\n\
-         \x20       return takeRoot(NodeKind.{entry_node_variant})\n\
+         \x20       return takeRoot(NodeKind.{entry_node_variant}).mapReport(errors)\n\
+         \x20   }}\n\n\
+         \x20   private fun ParseResult<Cst>.mapReport(errors: List<ParseError>): ParseResult<ParseReport> = when (this) {{\n\
+         \x20       is ParseResult.Ok -> ParseResult.Ok(ParseReport(value, errors.toList()))\n\
+         \x20       is ParseResult.Err -> this\n\
          \x20   }}\n"
     )
 }
@@ -1552,6 +1571,8 @@ mod tests {
         assert!(section.contains("private val CONTEXT"));
         assert!(section.contains("code = \"EHWAZ_PARSE_UNEXPECTED_TOKEN\""));
         assert!(section.contains("one of ${labels.joinToString(\", \")}"));
+        assert!(section.contains("fun parseRecovering"));
+        assert!(section.contains("private fun parseImpl"));
         assert!(section.contains("getOrNull(term)?.toInt() ?: 0"));
     }
 

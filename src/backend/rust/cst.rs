@@ -50,6 +50,18 @@ pub fn generate_cst_section() -> String {
     writeln!(s).unwrap();
     writeln!(s, "pub type ParseResult<T> = Result<T, ParseError>;").unwrap();
     writeln!(s).unwrap();
+    writeln!(s, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]").unwrap();
+    writeln!(s, "pub struct RecoveryOptions {{").unwrap();
+    writeln!(s, "    pub max_errors: usize,").unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s, "impl Default for RecoveryOptions {{").unwrap();
+    writeln!(
+        s,
+        "    fn default() -> Self {{ Self {{ max_errors: 16 }} }}"
+    )
+    .unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s).unwrap();
     writeln!(s, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
     writeln!(s, "pub struct NodeId(pub u32);").unwrap();
     writeln!(s).unwrap();
@@ -106,6 +118,12 @@ pub fn generate_cst_section() -> String {
     writeln!(s, "    pub fields: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, Vec<u32>>>,").unwrap();
     writeln!(s, "    pub ops: Vec<(&'static str, Token<'a>)>,").unwrap();
     writeln!(s, "}}").unwrap();
+    writeln!(s, "#[derive(Debug)]").unwrap();
+    writeln!(s, "pub struct ParseReport<'a> {{").unwrap();
+    writeln!(s, "    pub cst: Cst<'a>,").unwrap();
+    writeln!(s, "    pub errors: Vec<ParseError>,").unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s).unwrap();
     writeln!(s, "impl<'a> Cst<'a> {{").unwrap();
     writeln!(s, "    pub fn root(&self) -> NodeId {{ self.root }}").unwrap();
     writeln!(
