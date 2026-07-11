@@ -376,6 +376,10 @@ define_fixture_tests!("json", "rust");
 define_fixture_tests!("list", "rust");
 define_fixture_tests!("optional", "rust");
 define_fixture_tests!("pratt-expr", "rust");
+define_fixture_tests!("lalr-arith", "rust");
+define_fixture_tests!("lalr-prec-expr", "rust");
+define_fixture_tests!("lalr-arith", "kotlin");
+define_fixture_tests!("lalr-prec-expr", "kotlin");
 
 // Kotlin backend CST tests for all fixtures.
 define_fixture_tests!("arith", "kotlin");

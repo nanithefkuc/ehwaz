@@ -1,12 +1,35 @@
 use crate::backend::kotlin::token::{to_pascal_case, to_snake_case};
-use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
+use crate::canonical::ir::{IrDocument, LrAction, LrTable, ParserOp, ParserOpArm};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Region markers for the Kotlin parser section.
 pub const PARSER_REGION_START: &str = "// <ehwaz:region parser:start>";
 pub const PARSER_REGION_END: &str = "// <ehwaz:region parser:end>";
 
+/// Extend a node_kind_map with entries for synthetic helper nonterminals
+/// introduced by BNF flattening. Shared logic with the Rust backend.
+pub(crate) fn extend_node_kind_map_for_lalr(
+    base: &BTreeMap<String, String>,
+    table: &LrTable,
+) -> BTreeMap<String, String> {
+    let mut map = base.clone();
+    let mut used: BTreeSet<String> = map.values().cloned().collect();
+    for prod in &table.productions {
+        if let Some(node) = &prod.node {
+            if !map.contains_key(node) {
+                let pascal = to_pascal_case(node);
+                let unique = crate::backend::kotlin::token::make_unique_variant(&pascal, &mut used);
+                map.insert(node.clone(), unique);
+            }
+        }
+    }
+    map
+}
+
 /// Generate the Kotlin parser section: `class Parser` with wrapper/impl methods.
+///
+/// For `%type LALR` grammars, this delegates to [`generate_lalr_parser_section`]
+/// which emits a table-driven driver instead of recursive-descent methods.
 pub fn generate_parser_section(
     ir: &IrDocument,
     terminal_map: &BTreeMap<String, String>,
@@ -16,6 +39,22 @@ pub fn generate_parser_section(
     rule_method_map: &BTreeMap<String, String>,
     keep_trivia: bool,
 ) -> String {
+    if ir.parser.strategy.family == "lalr" {
+        let table = ir
+            .lr
+            .as_ref()
+            .expect("LALR strategy set but `ir.lr` is None; the analyzer should have populated it");
+        return generate_lalr_parser_section(
+            ir,
+            table,
+            terminal_map,
+            node_kind_map,
+            entry_override,
+            lib_mode,
+            keep_trivia,
+        );
+    }
+
     let lookahead_k = ir.parser.strategy.lookahead_k as usize;
 
     let trivia_kinds: Vec<String> = ir
@@ -267,6 +306,438 @@ pub fn generate_parser_section(
     )
 }
 
+/// Generate the Kotlin parser section for a LALR(1) grammar.
+///
+/// Emits the same `Parser` class and CST machinery as the recursive-descent
+/// path, but with a table-driven `parse()` method using static `ACTION`/`GOTO`
+/// arrays sourced from [`LrTable`]. Mirrors the Rust backend's LALR driver.
+#[allow(clippy::too_many_arguments)]
+fn generate_lalr_parser_section(
+    ir: &IrDocument,
+    table: &LrTable,
+    terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
+    entry_override: &Option<String>,
+    lib_mode: bool,
+    keep_trivia: bool,
+) -> String {
+    let keep_lit = if keep_trivia { "true" } else { "false" };
+
+    let trivia_kinds: Vec<String> = ir
+        .lexicon
+        .terminals
+        .iter()
+        .filter(|t| t.trivia)
+        .filter_map(|t| terminal_map.get(&t.id).cloned())
+        .collect();
+
+    let trivia_code = if trivia_kinds.is_empty() {
+        "    private fun isTrivia(kind: TokenKind): Boolean = false\n    private fun skipTrivia() {}\n".to_string()
+    } else {
+        let joined = trivia_kinds
+            .iter()
+            .map(|k| format!("TokenKind.{}", k))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!(
+            "    private fun isTrivia(kind: TokenKind): Boolean = when (kind) {{\n        {} -> true\n        else -> false\n    }}\n    private fun skipTrivia() {{\n        while (position.toInt() < tokens.size && isTrivia(tokens[position.toInt()].kind)) {{\n            val t = bump()\n            if (open.isNotEmpty()) {{\n                val id = pushNode(CstNode(NodeKind.leafFromTokenKind(t.kind), CstNodeData.Leaf(t)))\n                pending.add(id)\n            }}\n        }}\n    }}\n",
+            joined
+        )
+    };
+
+    let accessor_code = if trivia_kinds.is_empty() {
+        "    private fun currentKind(): TokenKind = tokens[position.toInt()].kind\n\n\
+         \x20   private fun peek(): Token { return tokens[position.toInt()] }\n\n\
+         \x20   private fun peekKind(): TokenKind = currentKind()\n\n\
+         \x20   private fun isEof(): Boolean = currentKind() == TokenKind.Eof\n"
+    } else {
+        "    private fun peek(): Token { skipTrivia(); return tokens[position.toInt()] }\n\n\
+         \x20   private fun peekKind(): TokenKind = peek().kind\n\n\
+         \x20   private fun isEof(): Boolean = peekKind() == TokenKind.Eof\n"
+    };
+
+    let expect_code = if trivia_kinds.is_empty() {
+        "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
+         \x20       val current = tokens[position.toInt()]\n\
+         \x20       return if (current.kind == expected) {\n\
+         \x20           position++\n\
+         \x20           if (open.isNotEmpty()) {\n\
+         \x20               val id = pushNode(CstNode(NodeKind.leafFromTokenKind(current.kind), CstNodeData.Leaf(current)))\n\
+         \x20               pending.add(id)\n\
+         \x20           }\n\
+         \x20           ParseResult.Ok(current)\n\
+         \x20       } else {\n\
+         \x20           ParseResult.Err(ParseError(\n\
+         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
+         \x20               Span(current.start, current.end),\n\
+         \x20           ))\n\
+         \x20       }\n\
+         \x20   }\n"
+    } else {
+        "    private fun expect(expected: TokenKind): ParseResult<Token> {\n\
+         \x20       val current = peek()\n\
+         \x20       return if (current.kind == expected) {\n\
+         \x20           val consumed = bump()\n\
+         \x20           if (open.isNotEmpty()) {\n\
+         \x20               val id = pushNode(CstNode(NodeKind.leafFromTokenKind(consumed.kind), CstNodeData.Leaf(consumed)))\n\
+         \x20               pending.add(id)\n\
+         \x20           }\n\
+         \x20           ParseResult.Ok(consumed)\n\
+         \x20       } else {\n\
+         \x20           ParseResult.Err(ParseError(\n\
+         \x20               \"expected '${{expected.asStr()}}', found '${{current.kind.asStr()}}'\",\n\
+         \x20               Span(current.start, current.end),\n\
+         \x20           ))\n\
+         \x20       }\n\
+         \x20   }\n"
+    };
+
+    // Entry rule for the parse() method.
+    let entry_rule_id = entry_override
+        .as_deref()
+        .map(|entry| {
+            if entry.starts_with("rule:") {
+                entry.to_string()
+            } else {
+                format!("rule:{}.{}", ir.grammar.name, entry)
+            }
+        })
+        .or_else(|| ir.grammar.start_rule.clone());
+    let entry_rule_name = entry_rule_id
+        .as_deref()
+        .and_then(|id| id.rsplit_once('.').map(|(_, n)| n))
+        .map(str::to_string);
+    let entry_node_variant = entry_rule_name
+        .as_deref()
+        .and_then(|n| node_kind_map.get(n))
+        .cloned()
+        .unwrap_or_else(|| "Node".to_string());
+
+    // Build static tables.
+    let static_tables = emit_lalr_static_tables_kotlin(table, terminal_map, node_kind_map);
+    let parse_method = if !lib_mode {
+        emit_lalr_parse_method_kotlin(table, terminal_map, node_kind_map, &entry_node_variant)
+    } else {
+        String::new()
+    };
+
+    format!(
+        "class Parser(val input: String, private val tokens: List<Token>) {{\n\
+         \x20   private var position: UInt = 0u\n\
+         \x20   private val nodes = mutableListOf<CstNode>()\n\
+         \x20   private val childIndices = mutableListOf<UInt>()\n\
+         \x20   private val pending = mutableListOf<UInt>()\n\
+         \x20   private val open = mutableListOf<Pair<NodeKind, UInt>>()\n\
+         \x20   private val fieldStack = mutableListOf<Pair<String, UInt>>()\n\
+         \x20   private val fieldFrames = mutableListOf<MutableList<Pair<String, List<UInt>>>>()\n\
+         \x20   private val nodeFields = mutableMapOf<UInt, MutableMap<String, MutableList<UInt>>>()\n\
+         \x20   private val ops = mutableListOf<Pair<String, Token>>()\n\n\
+         \x20   companion object {{\n\
+         \x20       const val KEEP_TRIVIA: Boolean = {keep_lit}\n\
+         \x20       fun fromSource(input: String): ParseResult<Parser> {{\n\
+         \x20           val lexer = Lexer(input)\n\
+         \x20           val tokens = lexer.tokenize().getOrElse {{ return ParseResult.Err(it) }}\n\
+         \x20           return ParseResult.Ok(Parser(input, tokens))\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   private fun resetCst() {{\n\
+         \x20       nodes.clear()\n\
+         \x20       childIndices.clear()\n\
+         \x20       pending.clear()\n\
+         \x20       open.clear()\n\
+         \x20       fieldStack.clear()\n\
+         \x20       fieldFrames.clear()\n\
+         \x20       nodeFields.clear()\n\
+         \x20       ops.clear()\n\
+         \x20   }}\n\n\
+         {trivia_code}\n\n\
+         {accessor_code}\n\n\
+         \x20   private fun bump(): Token {{\n\
+         \x20       val token = tokens[position.toInt()]\n\
+         \x20       position++\n\
+         \x20       return token\n\
+         \x20   }}\n\n\
+         \x20   private fun pushNode(node: CstNode): UInt {{\n\
+         \x20       val id = nodes.size.toUInt()\n\
+         \x20       nodes.add(node)\n\
+         \x20       return id\n\
+         \x20   }}\n\n\
+         \x20   private fun startNode(kind: NodeKind) {{\n\
+         \x20       open.add(Pair(kind, pending.size.toUInt()))\n\
+         \x20       fieldFrames.add(mutableListOf())\n\
+         \x20   }}\n\n\
+         \x20   private fun finishNode(): ParseResult<Unit> {{\n\
+         \x20       val (kind, mark) = open.removeAt(open.size - 1)\n\
+         \x20       val markInt = mark.toInt()\n\
+         \x20       val childrenStart = childIndices.size.toUInt()\n\
+         \x20       childIndices.addAll(pending.subList(markInt, pending.size))\n\
+         \x20       val childrenLen = (pending.size - markInt).toUInt()\n\
+         \x20       while (pending.size > markInt) pending.removeAt(pending.size - 1)\n\
+         \x20       val frame = fieldFrames.removeAt(fieldFrames.size - 1)\n\
+         \x20       val node = CstNode(kind, CstNodeData.Branch(childrenStart, childrenLen))\n\
+         \x20       val id = pushNode(node)\n\
+         \x20       if (frame.isNotEmpty()) {{\n\
+         \x20           val nf = mutableMapOf<String, MutableList<UInt>>()\n\
+         \x20           for ((fname, cids) in frame) {{\n\
+         \x20               nf.getOrPut(fname) {{ mutableListOf() }}.addAll(cids)\n\
+         \x20           }}\n\
+         \x20           nodeFields[id] = nf\n\
+         \x20       }}\n\
+         \x20       pending.add(id)\n\
+         \x20       return ParseResult.Ok(Unit)\n\
+         \x20   }}\n\n\
+         \x20   private fun emitToken(tokenId: String) {{}}\n\n\
+         \x20   private fun startField(field: String) {{\n\
+         \x20       fieldStack.add(Pair(field, pending.size.toUInt()))\n\
+         \x20   }}\n\n\
+         \x20   private fun finishField(): ParseResult<Unit> {{\n\
+         \x20       if (fieldStack.isEmpty()) {{\n\
+         \x20           return ParseResult.Err(parseError(\"internal parser error: finish_field with empty stack\"))\n\
+         \x20       }}\n\
+         \x20       val (fieldName, mark) = fieldStack.removeAt(fieldStack.size - 1)\n\
+         \x20       val markInt = mark.toInt()\n\
+         \x20       val children = pending.subList(markInt, pending.size).toList()\n\
+         \x20       val frame = fieldFrames.lastOrNull() ?: return ParseResult.Err(parseError(\"field frame missing; finishField without startNode\"))\n\
+         \x20       frame.add(Pair(fieldName, children))\n\
+         \x20       return ParseResult.Ok(Unit)\n\
+         \x20   }}\n\n\
+         \x20   private fun emitOp(group: String) {{\n\
+         \x20       val token = peek()\n\
+         \x20       ops.add(Pair(group, token))\n\
+         \x20   }}\n\n\
+         {expect_code}\n\n\
+         \x20   private fun parseError(message: String): ParseError {{\n\
+         \x20       val token = peek()\n\
+         \x20       return ParseError(message, Span(token.start, token.end))\n\
+         \x20   }}\n\n\
+         \x20   private fun takeRoot(fallbackKind: NodeKind): ParseResult<Cst> {{\n\
+         \x20       val root = if (pending.isNotEmpty()) {{\n\
+         \x20           NodeId(pending.last())\n\
+         \x20       }} else {{\n\
+         \x20           val node = CstNode(fallbackKind, CstNodeData.Branch(0u, 0u))\n\
+         \x20           NodeId(pushNode(node))\n\
+         \x20       }}\n\
+         \x20       val cst = Cst(nodes.toList(), childIndices.toList(), root, nodeFields.mapValues {{ (_, v) -> v.mapValues {{ (_, list) -> list.toList() }} }}, ops.toList())\n\
+         \x20       return ParseResult.Ok(cst)\n\
+         \x20   }}\n\n\
+         {static_tables}\n\
+         {parse_method}\
+         }}"
+    )
+}
+
+/// Emit the static ACTION/GOTO/PRODUCTIONS tables as Kotlin companion-object
+/// `val`s.
+fn emit_lalr_static_tables_kotlin(
+    table: &LrTable,
+    terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
+) -> String {
+    let mut s = String::new();
+
+    // PROD_NODE_KINDS: NodeKind variants per production.
+    let mut prod_kinds: Vec<String> = Vec::new();
+    let mut prod_kind_indices: Vec<String> = Vec::new();
+    for prod in &table.productions {
+        let idx: i64 = if let Some(node) = &prod.node {
+            let variant = node_kind_map
+                .get(node)
+                .cloned()
+                .unwrap_or_else(|| "Node".to_string());
+            let idx = prod_kinds.len() as i64;
+            prod_kinds.push(format!("NodeKind.{}", variant));
+            idx
+        } else {
+            -1
+        };
+        prod_kind_indices.push(idx.to_string());
+    }
+    let prod_kinds_arr = if prod_kinds.is_empty() {
+        "listOf<NodeKind>()".to_string()
+    } else {
+        format!("listOf({})", prod_kinds.join(", "))
+    };
+    let prod_kind_idx_arr = format!("listOf({})", prod_kind_indices.join(", "));
+    let prod_rhs_lens: Vec<String> = table
+        .productions
+        .iter()
+        .map(|p| format!("{}u", p.rhs_len))
+        .collect();
+    let prod_rhs_lens_arr = format!("listOf({})", prod_rhs_lens.join(", "));
+
+    // PROD_LHS_NT: lhs nonterminal index per production.
+    let lhs_nt_indices: Vec<String> = table
+        .productions
+        .iter()
+        .map(|p| {
+            table
+                .nonterminals
+                .iter()
+                .position(|nt| nt == &p.lhs)
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "0".to_string())
+        })
+        .collect();
+    let lhs_arr = format!("listOf({})", lhs_nt_indices.join(", "));
+
+    // ACTION: encoded as u32 per (state, terminal). 0=Error, 1000+state=Shift,
+    // 2000+prod=Reduce, 3000=Accept.
+    let n_term = table.terminals.len() + 1;
+    let action_rows: Vec<String> = table
+        .action
+        .iter()
+        .map(|row| {
+            let entries: Vec<String> = (0..n_term)
+                .map(|col| match row.get(col) {
+                    Some(LrAction::Shift { state }) => format!("{}u", 1000 + state),
+                    Some(LrAction::Reduce { production }) => format!("{}u", 2000 + production),
+                    Some(LrAction::Accept) => "3000u".to_string(),
+                    Some(LrAction::Error) | None => "0u".to_string(),
+                })
+                .collect();
+            format!("listOf({})", entries.join(", "))
+        })
+        .collect();
+    let action_arr = format!("listOf({})", action_rows.join(", "));
+
+    // Expected terminals per state are derived from non-error ACTION entries.
+    let expected_rows: Vec<String> = table
+        .action
+        .iter()
+        .map(|row| {
+            let entries: Vec<String> = (0..n_term)
+                .filter(|&col| !matches!(row.get(col), Some(LrAction::Error) | None))
+                .filter_map(|col| {
+                    if col == table.terminals.len() {
+                        Some("TokenKind.Eof".to_string())
+                    } else {
+                        terminal_map
+                            .get(&table.terminals[col])
+                            .map(|variant| format!("TokenKind.{variant}"))
+                    }
+                })
+                .collect();
+            format!("listOf({})", entries.join(", "))
+        })
+        .collect();
+    let expected_arr = format!("listOf({})", expected_rows.join(", "));
+
+    // GOTO: Option<u32> per (state, nonterminal).
+    let goto_rows: Vec<String> = table
+        .goto
+        .iter()
+        .map(|row| {
+            let entries: Vec<String> = row
+                .iter()
+                .map(|g| match g {
+                    Some(state) => format!("{}u", state),
+                    None => "null".to_string(),
+                })
+                .collect();
+            format!("listOf({})", entries.join(", "))
+        })
+        .collect();
+    let goto_arr = format!("listOf({})", goto_rows.join(", "));
+
+    s.push_str(&format!(
+        "    private val PROD_NODE_KINDS = {prod_kinds_arr}\n\
+         \x20   private val PROD_NODE_KIND_IDX = {prod_kind_idx_arr}\n\
+         \x20   private val PROD_RHS_LEN = {prod_rhs_lens_arr}\n\
+         \x20   private val PROD_LHS_NT = {lhs_arr}\n\
+         \x20   private val ACTION = {action_arr}\n\
+         \x20   private val EXPECTED = {expected_arr}\n\
+         \x20   private val GOTO = {goto_arr}\n\n"
+    ));
+
+    // terminalIndex helper.
+    let mut arms: Vec<String> = Vec::new();
+    for (i, term_id) in table.terminals.iter().enumerate() {
+        if let Some(variant) = terminal_map.get(term_id) {
+            arms.push(format!("TokenKind.{} -> {}", variant, i));
+        }
+    }
+    arms.push(format!("TokenKind.Eof -> {}", table.terminals.len()));
+    arms.push("else -> Int.MAX_VALUE".to_string());
+    let arms_str = arms.join("\n            ");
+    s.push_str(&format!(
+        "    private fun terminalIndex(kind: TokenKind): Int {{\n\
+         \x20       return when (kind) {{\n            {arms_str}\n\
+         \x20       }}\n\
+         \x20   }}\n\n"
+    ));
+
+    // gotoFor helper.
+    s.push_str(&format!(
+        "    private fun gotoFor(state: Int, prod: Int): Int {{\n\
+         \x20       val nt = PROD_LHS_NT[prod]\n\
+         \x20       return (GOTO[state][nt] ?: error(\"goto entry missing for reduced nonterminal\")).toInt()\n\
+         \x20   }}\n\n"
+    ));
+
+    s
+}
+
+/// Emit the table-driven `parse()` method.
+fn emit_lalr_parse_method_kotlin(
+    _table: &LrTable,
+    _terminal_map: &BTreeMap<String, String>,
+    _node_kind_map: &BTreeMap<String, String>,
+    entry_node_variant: &str,
+) -> String {
+    format!(
+        "    fun parse(): ParseResult<Cst> {{\n\
+         \x20       resetCst()\n\
+         \x20       val stateStack = mutableListOf(0)\n\
+         \x20       while (true) {{\n\
+         \x20           val kind = peekKind()\n\
+         \x20           val term = terminalIndex(kind)\n\
+         \x20           val state = stateStack.last()\n\
+         \x20           val action = ACTION[state].getOrNull(term)?.toInt() ?: 0\n\
+         \x20           when {{\n\
+         \x20               action == 0 -> {{\n\
+         \x20                   val token = peek()\n\
+         \x20                   val expected = EXPECTED[state].map {{ \"'${{it.asStr()}}'\" }}\n\
+         \x20                   val expectation = when (expected.size) {{\n\
+         \x20                       0 -> \"a valid token\"\n\
+         \x20                       1 -> expected[0]\n\
+         \x20                       else -> \"one of ${{expected.joinToString(\", \")}}\"\n\
+         \x20                   }}\n\
+         \x20                   return ParseResult.Err(ParseError(\n\
+         \x20                       \"expected $expectation, found '${{token.kind.asStr()}}'\",\n\
+         \x20                       Span(token.start, token.end),\n\
+         \x20                   ))\n\
+         \x20               }}\n\
+         \x20               action == 3000 -> break\n\
+         \x20               action >= 2000 -> {{\n\
+         \x20                   val prod = action - 2000\n\
+         \x20                   val rhsLen = PROD_RHS_LEN[prod].toInt()\n\
+         \x20                   val nodeIdx = PROD_NODE_KIND_IDX[prod]\n\
+         \x20                   if (nodeIdx != -1) {{\n\
+         \x20                       val mark = (pending.size - rhsLen).coerceAtLeast(0)\n\
+         \x20                       open.add(Pair(PROD_NODE_KINDS[nodeIdx], mark.toUInt()))\n\
+         \x20                       fieldFrames.add(mutableListOf())\n\
+         \x20                   }}\n\
+         \x20                   for (i in 0 until rhsLen) stateStack.removeAt(stateStack.size - 1)\n\
+         \x20                   if (nodeIdx != -1) {{\n\
+         \x20                       finishNode().getOrElse {{ return ParseResult.Err(it) }}\n\
+         \x20                   }}\n\
+         \x20                   val lhsState = stateStack.last()\n\
+         \x20                   stateStack.add(gotoFor(lhsState, prod))\n\
+         \x20               }}\n\
+         \x20               else -> {{\n\
+         \x20                   val nextState = action - 1000\n\
+         \x20                   val token = bump()\n\
+         \x20                   val id = pushNode(CstNode(NodeKind.leafFromTokenKind(token.kind), CstNodeData.Leaf(token)))\n\
+         \x20                   pending.add(id)\n\
+         \x20                   stateStack.add(nextState)\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       return takeRoot(NodeKind.{entry_node_variant})\n\
+         \x20   }}\n"
+    )
+}
+
 /// Build a mapping from rule IR IDs to camelCase Kotlin method names.
 pub fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
     ir.parser
@@ -282,10 +753,7 @@ pub fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
 }
 
 /// Generate `peekOpEntry` and `prattParse` methods for Pratt parsing (Kotlin).
-fn generate_pratt_code_kotlin(
-    ir: &IrDocument,
-    terminal_map: &BTreeMap<String, String>,
-) -> String {
+fn generate_pratt_code_kotlin(ir: &IrDocument, terminal_map: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
 
     // Build operator table entries: (TokenKind variant, bp, assoc).
@@ -534,9 +1002,12 @@ fn emit_single_op(
         "pratt" => {
             let atom_rule_id = op.rule.as_deref().unwrap_or("");
             if let Some(method) = rule_method_map.get(atom_rule_id) {
-                format!("        prattParse(0) {{ {method}Impl() }}.getOrElse {{ return ParseResult.Err(it) }}\n")
+                format!(
+                    "        prattParse(0) {{ {method}Impl() }}.getOrElse {{ return ParseResult.Err(it) }}\n"
+                )
             } else {
-                "        return ParseResult.Err(parseError(\"unknown atom rule in pratt\"))\n".to_string()
+                "        return ParseResult.Err(parseError(\"unknown atom rule in pratt\"))\n"
+                    .to_string()
             }
         }
         _ => {
@@ -1069,6 +1540,21 @@ mod tests {
             generate_parser_section(&ir, &map, &node_kind_map, &None, false, &rule_map, false);
 
         assert!(section.contains("fun parse(): ParseResult<Cst>"));
+    }
+
+    #[test]
+    fn generate_lalr_parser_reports_expected_and_found_tokens() {
+        let ir = lower("%grammar Test; %type LALR; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let rule_map = build_rule_method_map(&ir);
+        let node_kind_map = make_node_kind_map(&ir, &map);
+        let section =
+            generate_parser_section(&ir, &map, &node_kind_map, &None, false, &rule_map, false);
+
+        assert!(section.contains("private val EXPECTED"));
+        assert!(section.contains("expected $expectation, found '${token.kind.asStr()}'"));
+        assert!(section.contains("one of ${expected.joinToString(\", \")}"));
+        assert!(section.contains("getOrNull(term)?.toInt() ?: 0"));
     }
 
     #[test]

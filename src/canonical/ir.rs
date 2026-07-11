@@ -15,6 +15,11 @@ pub struct IrDocument {
     pub ast: Ast,
     pub analysis: Analysis,
     pub parser: ParserSection,
+    /// LALR(1) parse tables. Populated only when
+    /// `grammar.parser_type.family == ParserFamily::Lalr`; absent for LL
+    /// grammars so existing IR JSON is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<LrTable>,
     pub dependencies: BTreeMap<String, Vec<String>>,
     pub fingerprints: BTreeMap<String, String>,
 }
@@ -23,14 +28,14 @@ impl IrDocument {
     pub fn new(grammar_name: impl Into<String>) -> Self {
         let name = grammar_name.into();
         Self {
-            ir_schema: "ehwaz.ir/0.1".to_string(),
+            ir_schema: "ehwaz.ir/0.2".to_string(),
             producer: Producer {
                 name: "ehwazc".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
             versions: Versions {
                 grammar_version: 1,
-                ir_schema_version: "0.1".to_string(),
+                ir_schema_version: "0.2".to_string(),
                 compiler_version: env!("CARGO_PKG_VERSION").to_string(),
                 std_version: "0.1".to_string(),
             },
@@ -42,7 +47,7 @@ impl IrDocument {
                 package_name: None,
                 start_rule: None,
                 parser_type: ParserType {
-                    family: "LL".to_string(),
+                    family: ParserFamily::Ll,
                     requested_k: None,
                     auto_k: true,
                     max_k: 4,
@@ -56,6 +61,7 @@ impl IrDocument {
             ast: Ast::cst_by_default(),
             analysis: Analysis::default(),
             parser: ParserSection::default(),
+            lr: None,
             dependencies: BTreeMap::new(),
             fingerprints: BTreeMap::new(),
         }
@@ -93,9 +99,26 @@ pub struct Grammar {
     pub source: SourceInfo,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ParserFamily {
+    #[default]
+    Ll,
+    Lalr,
+}
+
+impl ParserFamily {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ParserFamily::Ll => "LL",
+            ParserFamily::Lalr => "LALR",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParserType {
-    pub family: String,
+    pub family: ParserFamily,
     pub requested_k: Option<u32>,
     pub auto_k: bool,
     pub max_k: u32,
@@ -772,6 +795,61 @@ pub struct ParserOpArm {
     pub do_ops: Vec<ParserOp>,
 }
 
+/// LALR(1) parse tables. Populated only for `%type LALR` grammars.
+///
+/// The action/goto tables are indexed by position in `terminals` and
+/// `nonterminals` respectively. `terminals` is ordered with `Eof` as the
+/// implicit last entry (index `terminals.len()`), so the action table's
+/// terminal dimension is `terminals.len() + 1`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LrTable {
+    /// Flat production list. Index into this vector is the production id used
+    /// by `LrAction::Reduce`.
+    pub productions: Vec<LrProduction>,
+    /// Terminal ids (e.g. `term:Test.PLUS`) in action-table column order.
+    /// The EOF pseudo-terminal occupies the implicit last column
+    /// (index `terminals.len()`).
+    pub terminals: Vec<String>,
+    /// Nonterminal ids (e.g. `rule:Test.expr`) in goto-table column order.
+    /// The augmented start (`rule:<grammar>.__start`) is first.
+    pub nonterminals: Vec<String>,
+    /// Action table indexed `[state][terminal_index]`.
+    pub action: Vec<Vec<LrAction>>,
+    /// Goto table indexed `[state][nonterminal_index]`.
+    pub goto: Vec<Vec<Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LrProduction {
+    /// Nonterminal produced (rule id, e.g. `rule:Test.expr`).
+    pub lhs: String,
+    /// Length of the RHS (number of symbols). Used by the driver to pop the
+    /// state stack on reduce.
+    pub rhs_len: u32,
+    /// Node kind to emit on reduce (mirrors recursive-descent `start_node`).
+    /// `None` for productions that should not construct a CST node (e.g.
+    /// inlined or helper productions introduced by EBNF flattening).
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum LrAction {
+    /// Default entry — no action. The driver treats this as a parse error.
+    #[default]
+    Error,
+    /// Shift to the given state on the input terminal.
+    Shift {
+        state: u32,
+    },
+    /// Reduce by the production at the given index.
+    Reduce {
+        production: u32,
+    },
+    /// Accept the input.
+    Accept,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,11 +859,11 @@ mod tests {
         let doc = IrDocument::new("Test");
         assert_eq!(doc.grammar.name, "Test");
         assert_eq!(doc.grammar.id, "grammar:Test");
-        assert_eq!(doc.ir_schema, "ehwaz.ir/0.1");
+        assert_eq!(doc.ir_schema, "ehwaz.ir/0.2");
         assert_eq!(doc.versions.grammar_version, 1);
-        assert_eq!(doc.versions.ir_schema_version, "0.1");
+        assert_eq!(doc.versions.ir_schema_version, "0.2");
         assert_eq!(doc.versions.std_version, "0.1");
-        assert_eq!(doc.grammar.parser_type.family, "LL");
+        assert_eq!(doc.grammar.parser_type.family, ParserFamily::Ll);
         assert_eq!(doc.grammar.parser_type.max_k, 4);
         assert!(doc.grammar.parser_type.auto_k);
         assert!(doc.grammar.parser_type.requested_k.is_none());
@@ -1029,7 +1107,7 @@ mod tests {
         let doc = IrDocument::new("Test");
         let json = serde_json::to_string(&doc).expect("serialize");
         assert!(json.contains("\"name\":\"Test\""));
-        assert!(json.contains("\"ir_schema\":\"ehwaz.ir/0.1\""));
+        assert!(json.contains("\"ir_schema\":\"ehwaz.ir/0.2\""));
     }
 
     #[test]

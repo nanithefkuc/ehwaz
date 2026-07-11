@@ -1,4 +1,4 @@
-use crate::canonical::ir::{IrDocument, ParserOp, ParserOpArm};
+use crate::canonical::ir::{IrDocument, LrAction, LrTable, ParserOp, ParserOpArm};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,10 @@ pub const PARSER_REGION_START: &str = "// <ehwaz:region parser:start>";
 pub const PARSER_REGION_END: &str = "// <ehwaz:region parser:end>";
 
 /// Generate the Rust parser section: Parser struct + methods + entry point.
+///
+/// For `%type LALR` grammars, this delegates to [`generate_lalr_parser_section`]
+/// which emits a table-driven driver instead of recursive-descent `ParserOp`
+/// methods.
 pub fn generate_parser_section(
     ir: &IrDocument,
     terminal_map: &BTreeMap<String, String>,
@@ -20,6 +24,22 @@ pub fn generate_parser_section(
     lib_mode: bool,
     keep_trivia: bool,
 ) -> String {
+    if ir.parser.strategy.family == "lalr" {
+        let table = ir
+            .lr
+            .as_ref()
+            .expect("LALR strategy set but `ir.lr` is None; the analyzer should have populated it");
+        return generate_lalr_parser_section(
+            ir,
+            table,
+            terminal_map,
+            node_kind_map,
+            entry_override,
+            lib_mode,
+            keep_trivia,
+        );
+    }
+
     let rule_method_map = build_rule_method_map(ir);
 
     let trivia_kinds: Vec<String> = ir
@@ -234,7 +254,8 @@ pub fn generate_parser_section(
     // when any rule is marked `@pratt`. The operator table is sourced from
     // `ir.ast.op_groups` (which carry binding power and associativity).
     if !ir.ast.pratt_rules.is_empty() {
-        let pratt_methods = generate_pratt_methods(ir, terminal_map, node_kind_map, &rule_method_map);
+        let pratt_methods =
+            generate_pratt_methods(ir, terminal_map, node_kind_map, &rule_method_map);
         write!(s, "{pratt_methods}").unwrap();
     }
 
@@ -586,6 +607,839 @@ fn generate_entry_fn_tokens(
     }
 }
 
+/// Generate the Rust parser section for a LALR(1) grammar.
+///
+/// Emits the same `Parser` struct and CST machinery as the recursive-descent
+/// path (so the generated parser is API-compatible: `Parser::from_source`,
+/// `parser.parse()` → `Cst`), but the `parse()` method runs a table-driven
+/// shift/reduce loop driven by the static `ACTION`/`GOTO`/`PRODUCTIONS`
+/// tables sourced from [`LrTable`].
+///
+/// On reduce, the driver emits `start_node(<rule kind>)`, replays
+/// `start_field`/`finish_field` around the popped symbol slots (using the
+/// production's origin metadata), then `finish_node()` — yielding one CST node
+/// per production, matching the recursive-descent CST shape so `cst_to_ast`
+/// works unchanged.
+#[allow(clippy::too_many_arguments)]
+fn generate_lalr_parser_section(
+    ir: &IrDocument,
+    table: &LrTable,
+    terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
+    entry_override: &Option<String>,
+    lib_mode: bool,
+    keep_trivia: bool,
+) -> String {
+    let trivia_kinds: Vec<String> = ir
+        .lexicon
+        .terminals
+        .iter()
+        .filter(|t| t.trivia)
+        .filter_map(|t| terminal_map.get(&t.id).map(|k| format!("TokenKind::{}", k)))
+        .collect();
+
+    // node_kind_map was already extended with synthetic helper variants in
+    // `generate.rs` (so the NodeKind enum includes them).
+
+    let entry_rule_id = entry_override
+        .as_deref()
+        .map(|entry| {
+            if entry.starts_with("rule:") {
+                entry.to_string()
+            } else {
+                format!("rule:{}.{}", ir.grammar.name, entry)
+            }
+        })
+        .or_else(|| ir.grammar.start_rule.clone());
+    let entry_rule_name = entry_rule_id
+        .as_deref()
+        .and_then(|id| id.rsplit_once('.').map(|(_, n)| n))
+        .map(str::to_string);
+
+    let mut s = String::new();
+
+    // --- Parser struct (identical to recursive-descent path) ---
+    writeln!(s, "#[derive(Debug)]").unwrap();
+    writeln!(s, "pub struct Parser<'a> {{").unwrap();
+    writeln!(s, "    tokens: Vec<Token<'a>>,").unwrap();
+    writeln!(s, "    position: usize,").unwrap();
+    writeln!(s, "    nodes: Vec<CstNode<'a>>,").unwrap();
+    writeln!(s, "    child_indices: Vec<u32>,").unwrap();
+    writeln!(s, "    pending: Vec<u32>,").unwrap();
+    writeln!(s, "    open: Vec<(NodeKind, u32)>,").unwrap();
+    writeln!(s, "    field_stack: Vec<(&'static str, u32)>,").unwrap();
+    writeln!(s, "    field_frames: Vec<Vec<(&'static str, Vec<u32>)>>,").unwrap();
+    writeln!(
+        s,
+        "    node_fields: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, Vec<u32>>>,"
+    )
+    .unwrap();
+    writeln!(s, "    ops: Vec<(&'static str, Token<'a>)>,").unwrap();
+    writeln!(s, "}}").unwrap();
+    writeln!(s).unwrap();
+
+    writeln!(s, "impl<'a> Parser<'a> {{").unwrap();
+    writeln!(s, "    pub const KEEP_TRIVIA: bool = {};", keep_trivia).unwrap();
+    writeln!(
+        s,
+        "    pub fn from_source(input: &'a str) -> ParseResult<Self> {{"
+    )
+    .unwrap();
+    writeln!(s, "        let lexer = Lexer::new(input);").unwrap();
+    writeln!(s, "        let tokens = lexer.tokenize()?;").unwrap();
+    writeln!(s, "        Ok(Self::new(tokens))").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    pub fn new(tokens: Vec<Token<'a>>) -> Self {{").unwrap();
+    writeln!(s, "        Self {{").unwrap();
+    writeln!(s, "            tokens,").unwrap();
+    writeln!(s, "            position: 0,").unwrap();
+    writeln!(s, "            nodes: Vec::new(),").unwrap();
+    writeln!(s, "            child_indices: Vec::new(),").unwrap();
+    writeln!(s, "            pending: Vec::new(),").unwrap();
+    writeln!(s, "            open: Vec::new(),").unwrap();
+    writeln!(s, "            field_stack: Vec::new(),").unwrap();
+    writeln!(s, "            field_frames: Vec::new(),").unwrap();
+    writeln!(
+        s,
+        "            node_fields: std::collections::BTreeMap::new(),"
+    )
+    .unwrap();
+    writeln!(s, "            ops: Vec::new(),").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+
+    // CST bookkeeping helpers — identical to the recursive-descent path so
+    // the generated Cst shape is the same. The driver calls start_node /
+    // finish_node / start_field / finish_field during reduce.
+    writeln!(s, "    fn reset_cst(&mut self) {{").unwrap();
+    writeln!(s, "        self.nodes.clear();").unwrap();
+    writeln!(s, "        self.child_indices.clear();").unwrap();
+    writeln!(s, "        self.pending.clear();").unwrap();
+    writeln!(s, "        self.open.clear();").unwrap();
+    writeln!(s, "        self.field_stack.clear();").unwrap();
+    writeln!(s, "        self.field_frames.clear();").unwrap();
+    writeln!(s, "        self.node_fields.clear();").unwrap();
+    writeln!(s, "        self.ops.clear();").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn start_field(&mut self, field: &'static str) {{").unwrap();
+    writeln!(
+        s,
+        "        self.field_stack.push((field, self.pending.len() as u32));"
+    )
+    .unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn finish_field(&mut self) -> ParseResult<()> {{").unwrap();
+    writeln!(
+        s,
+        "        let (field_name, mark) = self.field_stack.pop().ok_or_else(|| {{"
+    )
+    .unwrap();
+    writeln!(s, "            ParseError::new(\"internal parser error: finish_field with empty stack\".to_string(),").unwrap();
+    writeln!(
+        s,
+        "                self.peek().span.start, self.peek().span.end)"
+    )
+    .unwrap();
+    writeln!(s, "        }})?;").unwrap();
+    writeln!(s, "        let mark = mark as usize;").unwrap();
+    writeln!(
+        s,
+        "        let children: Vec<u32> = self.pending[mark..].to_vec();"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let frame = self.field_frames.last_mut().expect(\"field frame missing; finish_field without start_node\");"
+    )
+    .unwrap();
+    writeln!(s, "        frame.push((field_name, children));").unwrap();
+    writeln!(s, "        Ok(())").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn emit_op(&mut self, group: &'static str) {{").unwrap();
+    writeln!(s, "        let token = *self.peek();").unwrap();
+    writeln!(s, "        self.ops.push((group, token));").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+
+    // Token accessors (peek/bump/expect/etc.) — identical to recursive-descent.
+    emit_token_accessors(&mut s, &trivia_kinds);
+    writeln!(
+        s,
+        "    fn bump(&mut self) -> Token<'a> {{ let token = self.tokens[self.position]; self.position += 1; token }}"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "    fn push_node(&mut self, node: CstNode<'a>) -> u32 {{ let id = self.nodes.len() as u32; self.nodes.push(node); id }}"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "    fn start_node(&mut self, kind: NodeKind) {{ self.open.push((kind, self.pending.len() as u32)); self.field_frames.push(Vec::new()); }}"
+    )
+    .unwrap();
+    writeln!(s, "    fn finish_node(&mut self) -> ParseResult<()> {{").unwrap();
+    writeln!(
+        s,
+        "        let (kind, mark) = self.open.pop().ok_or_else(|| {{"
+    )
+    .unwrap();
+    writeln!(s, "            ParseError::new(\"internal parser error: finish_node with empty stack\".to_string(),").unwrap();
+    writeln!(
+        s,
+        "                self.peek().span.start, self.peek().span.end)"
+    )
+    .unwrap();
+    writeln!(s, "        }})?;").unwrap();
+    writeln!(s, "        let mark = mark as usize;").unwrap();
+    writeln!(
+        s,
+        "        let children_start = self.child_indices.len() as u32;"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        self.child_indices.extend_from_slice(&self.pending[mark..]);"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let children_len = (self.pending.len() - mark) as u32;"
+    )
+    .unwrap();
+    writeln!(s, "        self.pending.truncate(mark);").unwrap();
+    writeln!(
+        s,
+        "        let frame = self.field_frames.pop().expect(\"field frame missing; finish_node without start_node\");"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let node = CstNode::branch(kind, children_start, children_len);"
+    )
+    .unwrap();
+    writeln!(s, "        let id = self.push_node(node);").unwrap();
+    writeln!(s, "        if !frame.is_empty() {{").unwrap();
+    writeln!(
+        s,
+        "            let mut nf = std::collections::BTreeMap::new();"
+    )
+    .unwrap();
+    writeln!(s, "            for (fname, cids) in frame {{").unwrap();
+    writeln!(
+        s,
+        "                nf.entry(fname.to_string()).or_insert_with(Vec::new).extend(cids);"
+    )
+    .unwrap();
+    writeln!(s, "            }}").unwrap();
+    writeln!(s, "            self.node_fields.insert(id, nf);").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "        self.pending.push(id);").unwrap();
+    writeln!(s, "        Ok(())").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    fn emit_token(&mut self, _token_id: &str) {{}}").unwrap();
+    writeln!(s).unwrap();
+    emit_expect_method(&mut s, &trivia_kinds);
+    writeln!(
+        s,
+        "    fn parse_error(&mut self, message: &str) -> ParseError {{"
+    )
+    .unwrap();
+    writeln!(s, "        let token = self.peek();").unwrap();
+    writeln!(
+        s,
+        "        ParseError::new(message.to_string(), token.span.start, token.span.end)"
+    )
+    .unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(
+        s,
+        "    fn take_root(&mut self, fallback_kind: NodeKind) -> ParseResult<Cst<'a>> {{"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "        let root = if let Some(&last) = self.pending.last() {{"
+    )
+    .unwrap();
+    writeln!(s, "            NodeId(last)").unwrap();
+    writeln!(s, "        }} else {{").unwrap();
+    writeln!(
+        s,
+        "            NodeId(self.push_node(CstNode::branch(fallback_kind, 0, 0)))"
+    )
+    .unwrap();
+    writeln!(s, "        }};").unwrap();
+    writeln!(s, "        Ok(Cst {{").unwrap();
+    writeln!(s, "            nodes: std::mem::take(&mut self.nodes),").unwrap();
+    writeln!(
+        s,
+        "            child_indices: std::mem::take(&mut self.child_indices),"
+    )
+    .unwrap();
+    writeln!(s, "            root,").unwrap();
+    writeln!(
+        s,
+        "            fields: std::mem::take(&mut self.node_fields),"
+    )
+    .unwrap();
+    writeln!(s, "            ops: std::mem::take(&mut self.ops),").unwrap();
+    writeln!(s, "        }})").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+
+    // --- Static tables (module-level consts, outside the impl block so they
+    // can have 'static references without lifetime-parameterization issues).
+    // These are sourced from the LrTable's action/goto/productions data.
+    writeln!(s, "}}").unwrap();
+    writeln!(s).unwrap();
+    emit_lalr_static_tables(&mut s, ir, table, terminal_map, node_kind_map);
+
+    // --- The table-driven parse() method (in a fresh impl block) ---
+    writeln!(s, "impl<'a> Parser<'a> {{").unwrap();
+    emit_lalr_parse_method(
+        &mut s,
+        ir,
+        table,
+        terminal_map,
+        node_kind_map,
+        lib_mode,
+        &entry_rule_name,
+    );
+
+    writeln!(s, "}}").unwrap();
+
+    format_rust_source(&s)
+}
+
+/// Extend a node_kind_map with entries for synthetic helper nonterminals
+/// introduced by BNF flattening (e.g. `expr.__h0`). These need `NodeKind`
+/// variants so the LALR driver can emit `start_node` for every reduction.
+pub(crate) fn extend_node_kind_map_for_lalr(
+    base: &BTreeMap<String, String>,
+    table: &LrTable,
+) -> BTreeMap<String, String> {
+    let mut map = base.clone();
+    let mut used: BTreeSet<String> = map.values().cloned().collect();
+    for prod in &table.productions {
+        if let Some(node) = &prod.node {
+            if !map.contains_key(node) {
+                let pascal = super::token::to_pascal_case(node);
+                let unique = super::token::make_unique_variant(&pascal, &mut used);
+                map.insert(node.clone(), unique);
+            }
+        }
+    }
+    map
+}
+
+/// Emit the static ACTION/GOTO/PRODUCTIONS tables as module-level `const`s.
+///
+/// These live outside `impl Parser` so they can hold `'static` references
+/// without contending with the `<'a>` lifetime parameter on the impl block.
+fn emit_lalr_static_tables(
+    s: &mut String,
+    ir: &IrDocument,
+    table: &LrTable,
+    terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
+) {
+    // PROD_NODE_KINDS: the NodeKind variant for each production (or a sentinel
+    // for synthetic productions that don't construct a CST node). We collect
+    // the distinct variants and store per-production indices into this array.
+    let mut prod_node_kinds: Vec<String> = Vec::new();
+    let mut prod_node_kind_indices: Vec<String> = Vec::new();
+    for prod in &table.productions {
+        let idx = if let Some(node) = &prod.node {
+            let variant = node_kind_map
+                .get(node)
+                .cloned()
+                .unwrap_or_else(|| "Node".to_string());
+            let idx = prod_node_kinds.len();
+            prod_node_kinds.push(format!("NodeKind::{}", variant));
+            idx
+        } else {
+            usize::MAX
+        };
+        prod_node_kind_indices.push(idx.to_string());
+    }
+    let prod_kinds_arr = if prod_node_kinds.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[{}]", prod_node_kinds.join(", "))
+    };
+    let prod_kind_idx_arr = format!("[{}]", prod_node_kind_indices.join(", "));
+    let prod_rhs_lens: Vec<String> = table
+        .productions
+        .iter()
+        .map(|p| p.rhs_len.to_string())
+        .collect();
+    let prod_rhs_lens_arr = format!("[{}]", prod_rhs_lens.join(", "));
+
+    // Production lhs → nonterminal index (for the GOTO lookup after reduce).
+    let lhs_nt_indices: Vec<String> = table
+        .productions
+        .iter()
+        .map(|p| {
+            table
+                .nonterminals
+                .iter()
+                .position(|nt| nt == &p.lhs)
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "0".to_string())
+        })
+        .collect();
+    let lhs_arr = format!("[{}]", lhs_nt_indices.join(", "));
+
+    // ACTION: encoded as u32 per (state, terminal). 0=Error, 1000+state=Shift,
+    // 2000+prod=Reduce, 3000=Accept.
+    let n_term = table.terminals.len() + 1; // +1 for EOF
+    let action_rows: Vec<String> = table
+        .action
+        .iter()
+        .map(|row| {
+            let entries: Vec<String> = (0..n_term)
+                .map(|col| match row.get(col) {
+                    Some(LrAction::Shift { state }) => format!("{}u32", 1000 + state),
+                    Some(LrAction::Reduce { production }) => format!("{}u32", 2000 + production),
+                    Some(LrAction::Accept) => "3000u32".to_string(),
+                    Some(LrAction::Error) | None => "0u32".to_string(),
+                })
+                .collect();
+            format!("[{}]", entries.join(", "))
+        })
+        .collect();
+    let action_arr = format!(
+        "&[{}]",
+        action_rows
+            .iter()
+            .map(|r| format!("&{r}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // Expected terminals per state are derived from non-error ACTION entries.
+    // Keeping this alongside ACTION makes runtime syntax errors as descriptive
+    // as recursive-descent errors without duplicating parser-state logic.
+    let expected_rows: Vec<String> = table
+        .action
+        .iter()
+        .map(|row| {
+            let entries: Vec<String> = (0..n_term)
+                .filter(|&col| !matches!(row.get(col), Some(LrAction::Error) | None))
+                .filter_map(|col| {
+                    if col == table.terminals.len() {
+                        Some("TokenKind::Eof".to_string())
+                    } else {
+                        terminal_map
+                            .get(&table.terminals[col])
+                            .map(|variant| format!("TokenKind::{variant}"))
+                    }
+                })
+                .collect();
+            format!("[{}]", entries.join(", "))
+        })
+        .collect();
+    let expected_arr = format!(
+        "&[{}]",
+        expected_rows
+            .iter()
+            .map(|row| format!("&{row}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // GOTO: Option<u32> per (state, nonterminal).
+    let goto_rows: Vec<String> = table
+        .goto
+        .iter()
+        .map(|row| {
+            let entries: Vec<String> = row
+                .iter()
+                .map(|g| match g {
+                    Some(state) => format!("Some({}u32)", state),
+                    None => "None".to_string(),
+                })
+                .collect();
+            format!("[{}]", entries.join(", "))
+        })
+        .collect();
+    let goto_arr = format!(
+        "&[{}]",
+        goto_rows
+            .iter()
+            .map(|r| format!("&{r}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    let grammar_name = &ir.grammar.name;
+    writeln!(
+        s,
+        "const PROD_NODE_KINDS_{grammar_name}: &[NodeKind] = &{prod_kinds_arr};"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "const PROD_NODE_KIND_IDX_{grammar_name}: &[usize] = &{prod_kind_idx_arr};"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "const PROD_RHS_LEN_{grammar_name}: &[u32] = &{prod_rhs_lens_arr};"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "const PROD_LHS_NT_{grammar_name}: &[usize] = &{lhs_arr};"
+    )
+    .unwrap();
+    writeln!(s, "const ACTION_{grammar_name}: &[&[u32]] = {action_arr};").unwrap();
+    writeln!(
+        s,
+        "const EXPECTED_{grammar_name}: &[&[TokenKind]] = {expected_arr};"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "const GOTO_{grammar_name}: &[&[Option<u32>]] = {goto_arr};"
+    )
+    .unwrap();
+    writeln!(s).unwrap();
+}
+
+/// Emit the table-driven `parse()` method and its helpers.
+///
+/// The driver maintains a state stack. On each step it looks up
+/// `ACTION[top_state][current_token_index]`:
+/// - `Shift(s)`: push `s`, consume the token as a CST leaf.
+/// - `Reduce(p)`: pop `rhs_len(p)` states, emit `start_node`/`finish_node`
+///   for the production's rule, then `goto` to the next state.
+/// - `Accept`: done.
+/// - `Error`: parse error.
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+fn emit_lalr_parse_method(
+    s: &mut String,
+    ir: &IrDocument,
+    table: &LrTable,
+    terminal_map: &BTreeMap<String, String>,
+    node_kind_map: &BTreeMap<String, String>,
+    lib_mode: bool,
+    entry_rule_name: &Option<String>,
+) {
+    let grammar_name = &ir.grammar.name;
+    let prod_kinds = format!("PROD_NODE_KINDS_{grammar_name}");
+    let prod_kind_idx = format!("PROD_NODE_KIND_IDX_{grammar_name}");
+    let prod_rhs_len = format!("PROD_RHS_LEN_{grammar_name}");
+    let prod_lhs_nt = format!("PROD_LHS_NT_{grammar_name}");
+    let action = format!("ACTION_{grammar_name}");
+    let expected = format!("EXPECTED_{grammar_name}");
+    let goto = format!("GOTO_{grammar_name}");
+
+    // TokenKind → terminal-index match expression. Skip terminals (filtered
+    // by the lexer during tokenize) fall through to a wildcard returning
+    // usize::MAX (maps to the Error action; defensive only).
+    let mut token_index_arms: Vec<String> = Vec::new();
+    for (i, term_id) in table.terminals.iter().enumerate() {
+        if let Some(variant) = terminal_map.get(term_id) {
+            token_index_arms.push(format!("TokenKind::{} => {}", variant, i));
+        }
+    }
+    token_index_arms.push(format!("TokenKind::Eof => {}", table.terminals.len()));
+    token_index_arms.push("_ => usize::MAX".to_string());
+    let token_index_match = token_index_arms.join(",\n            ");
+
+    let entry_node_variant = entry_rule_name
+        .as_deref()
+        .and_then(|n| node_kind_map.get(n))
+        .cloned()
+        .unwrap_or_else(|| "Node".to_string());
+
+    // terminal_index + goto_for helpers.
+    writeln!(s, "    #[inline]").unwrap();
+    writeln!(s, "    fn terminal_index(kind: TokenKind) -> usize {{").unwrap();
+    writeln!(s, "        match kind {{").unwrap();
+    writeln!(s, "            {token_index_match}").unwrap();
+    writeln!(s, "        }}").unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+    writeln!(s, "    #[inline]").unwrap();
+    writeln!(s, "    fn goto_for(state: u32, prod: usize) -> u32 {{").unwrap();
+    writeln!(s, "        let nt = {prod_lhs_nt}[prod];").unwrap();
+    writeln!(
+        s,
+        "        {goto}[state as usize][nt].expect(\"goto entry missing for reduced nonterminal\")"
+    )
+    .unwrap();
+    writeln!(s, "    }}").unwrap();
+    writeln!(s).unwrap();
+
+    // The parse() entry point. In lib mode, no parse() is emitted.
+    if !lib_mode {
+        writeln!(s, "    pub fn parse(&mut self) -> ParseResult<Cst<'a>> {{").unwrap();
+        writeln!(s, "        self.reset_cst();").unwrap();
+        writeln!(s, "        let mut state_stack: Vec<u32> = vec![0];").unwrap();
+        writeln!(s, "        loop {{").unwrap();
+        writeln!(s, "            let kind = self.peek_kind();").unwrap();
+        writeln!(s, "            let term = Self::terminal_index(kind);").unwrap();
+        writeln!(
+            s,
+            "            let state = *state_stack.last().expect(\"state stack empty\");"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "            let action = {action}[state as usize].get(term).copied().unwrap_or(0);"
+        )
+        .unwrap();
+        writeln!(s, "            if action == 0 {{").unwrap();
+        writeln!(s, "                let token = *self.peek();").unwrap();
+        writeln!(
+            s,
+            "                let expected = {expected}[state as usize]"
+        )
+        .unwrap();
+        writeln!(s, "                    .iter()").unwrap();
+        writeln!(
+            s,
+            "                    .map(|kind| format!(\"'{{}}'\", kind.as_str()))"
+        )
+        .unwrap();
+        writeln!(s, "                    .collect::<Vec<_>>();").unwrap();
+        writeln!(
+            s,
+            "                let expectation = match expected.as_slice() {{"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                    [] => \"a valid token\".to_string(),"
+        )
+        .unwrap();
+        writeln!(s, "                    [only] => only.clone(),").unwrap();
+        writeln!(
+            s,
+            "                    _ => format!(\"one of {{}}\", expected.join(\", \")),"
+        )
+        .unwrap();
+        writeln!(s, "                }};").unwrap();
+        writeln!(s, "                let message = format!(").unwrap();
+        writeln!(s, "                    \"expected {{}}, found '{{}}'\",").unwrap();
+        writeln!(s, "                    expectation,").unwrap();
+        writeln!(s, "                    token.kind.as_str(),").unwrap();
+        writeln!(s, "                );").unwrap();
+        writeln!(s, "                return Err(ParseError::new(").unwrap();
+        writeln!(
+            s,
+            "                    message, token.span.start, token.span.end));"
+        )
+        .unwrap();
+        writeln!(s, "            }} else if action == 3000 {{").unwrap();
+        writeln!(s, "                break;").unwrap();
+        writeln!(s, "            }} else if action >= 2000 {{").unwrap();
+        writeln!(
+            s,
+            "                // Reduce by production (action - 2000)."
+        )
+        .unwrap();
+        writeln!(s, "                let prod = (action - 2000) as usize;").unwrap();
+        writeln!(
+            s,
+            "                let rhs_len = {prod_rhs_len}[prod] as usize;"
+        )
+        .unwrap();
+        writeln!(s, "                let node_idx = {prod_kind_idx}[prod];").unwrap();
+        // Every reduction pushes exactly one value to `pending`: pop `rhs_len`
+        // values, build a branch node from them, push the new node. The
+        // augmented start (prod 0) is the accept production — handled above
+        // as action==3000, so all reductions here build a node.
+        writeln!(
+            s,
+            "                let mark = self.pending.len().saturating_sub(rhs_len);"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                self.open.push(({prod_kinds}[node_idx], mark as u32));"
+        )
+        .unwrap();
+        writeln!(s, "                self.field_frames.push(Vec::new());").unwrap();
+        writeln!(
+            s,
+            "                for _ in 0..rhs_len {{ state_stack.pop(); }}"
+        )
+        .unwrap();
+        writeln!(s, "                self.finish_node()?;").unwrap();
+        writeln!(s, "                let lhs_state = *state_stack.last().expect(\"state stack empty after reduce\");").unwrap();
+        writeln!(
+            s,
+            "                let goto_state = Self::goto_for(lhs_state, prod);"
+        )
+        .unwrap();
+        writeln!(s, "                state_stack.push(goto_state);").unwrap();
+        writeln!(s, "            }} else {{").unwrap();
+        writeln!(s, "                // Shift to state (action - 1000).").unwrap();
+        writeln!(s, "                let next_state = action - 1000;").unwrap();
+        writeln!(s, "                let token = self.bump();").unwrap();
+        // Always attach the shifted token as a CST leaf. (The recursive-descent
+        // driver gates this on `!self.open.is_empty()`, but the LALR driver
+        // may shift before any reduce opens a node; leaves are collected by
+        // the enclosing `start_node`/`finish_node` on reduce.)
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(token.kind), token));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "                state_stack.push(next_state);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "        self.take_root(NodeKind::{entry_node_variant})").unwrap();
+        writeln!(s, "    }}").unwrap();
+    }
+}
+///
+/// Shared between the recursive-descent and LALR paths so both drivers see the
+/// same token-peeking API. When there are no trivia terminals, the accessors
+/// use `&self` (non-mut) for cheaper lookahead.
+fn emit_token_accessors(s: &mut String, trivia_kinds: &[String]) {
+    if trivia_kinds.is_empty() {
+        writeln!(
+            s,
+            "    fn current_kind(&self) -> TokenKind {{ self.tokens[self.position].kind }}"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "    fn peek(&self) -> &Token<'a> {{ &self.tokens[self.position] }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek_kind(&self) -> TokenKind {{ self.current_kind() }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn is_eof(&self) -> bool {{ self.current_kind() == TokenKind::Eof }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn is_trivia(&self, _kind: TokenKind) -> bool {{ false }}"
+        )
+        .unwrap();
+        writeln!(s, "    fn skip_trivia(&mut self) {{ }}").unwrap();
+    } else {
+        let trivia_pat = trivia_kinds.join(" | ");
+        writeln!(s, "    fn is_trivia(&self, kind: TokenKind) -> bool {{").unwrap();
+        writeln!(s, "        matches!(kind, {})", trivia_pat).unwrap();
+        writeln!(s, "    }}").unwrap();
+        writeln!(s, "    fn skip_trivia(&mut self) {{").unwrap();
+        writeln!(s, "        while self.position < self.tokens.len() && self.is_trivia(self.tokens[self.position].kind) {{").unwrap();
+        writeln!(s, "            let t = self.bump();").unwrap();
+        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(t.kind), t));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "    }}").unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek(&mut self) -> &Token<'a> {{ self.skip_trivia(); &self.tokens[self.position] }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn peek_kind(&mut self) -> TokenKind {{ self.peek().kind }}"
+        )
+        .unwrap();
+        writeln!(s).unwrap();
+        writeln!(
+            s,
+            "    fn is_eof(&mut self) -> bool {{ self.peek_kind() == TokenKind::Eof }}"
+        )
+        .unwrap();
+    }
+    writeln!(s).unwrap();
+}
+
+/// Emit the `expect` method (shared shape between both drivers).
+fn emit_expect_method(s: &mut String, trivia_kinds: &[String]) {
+    if trivia_kinds.is_empty() {
+        writeln!(
+            s,
+            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+        )
+        .unwrap();
+        writeln!(s, "        let current = self.tokens[self.position];").unwrap();
+        writeln!(s, "        if current.kind == expected {{").unwrap();
+        writeln!(s, "            self.position += 1;").unwrap();
+        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(current.kind), current));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "            Ok(current)").unwrap();
+        writeln!(s, "        }} else {{").unwrap();
+        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+        writeln!(
+            s,
+            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+        )
+        .unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "    }}").unwrap();
+    } else {
+        writeln!(
+            s,
+            "    fn expect(&mut self, expected: TokenKind) -> ParseResult<Token<'a>> {{"
+        )
+        .unwrap();
+        writeln!(s, "        let current = *self.peek();").unwrap();
+        writeln!(s, "        if current.kind == expected {{").unwrap();
+        writeln!(s, "            let consumed = self.bump();").unwrap();
+        writeln!(s, "            if !self.open.is_empty() {{").unwrap();
+        writeln!(
+            s,
+            "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(consumed.kind), consumed));"
+        )
+        .unwrap();
+        writeln!(s, "                self.pending.push(id);").unwrap();
+        writeln!(s, "            }}").unwrap();
+        writeln!(s, "            Ok(consumed)").unwrap();
+        writeln!(s, "        }} else {{").unwrap();
+        writeln!(s, "            let msg = format!(\"expected {{}}, found {{}}\", expected.as_str(), current.kind.as_str());").unwrap();
+        writeln!(
+            s,
+            "            Err(ParseError::new(msg, current.span.start, current.span.end))"
+        )
+        .unwrap();
+        writeln!(s, "        }}").unwrap();
+        writeln!(s, "    }}").unwrap();
+    }
+    writeln!(s).unwrap();
+}
+
 fn build_rule_method_map(ir: &IrDocument) -> BTreeMap<String, String> {
     ir.parser
         .units
@@ -625,9 +1479,7 @@ fn generate_pratt_methods(
     let mut op_entries: Vec<(String, u32, String)> = Vec::new();
     for group in &ir.ast.op_groups {
         for (spelling, mapping) in &group.mappings {
-            let bp = mapping
-                .binding_power
-                .unwrap_or(group.binding_power);
+            let bp = mapping.binding_power.unwrap_or(group.binding_power);
             let assoc = mapping
                 .associativity
                 .clone()
@@ -652,7 +1504,11 @@ fn generate_pratt_methods(
     // Generate `peek_op_entry` -> Option<(u32, &'static str)> (bp, assoc).
     // Returns the binding power and associativity for the current token kind,
     // or None if it's not an operator.
-    writeln!(s, "    fn peek_op_entry(&self) -> Option<(u32, &'static str)> {{").unwrap();
+    writeln!(
+        s,
+        "    fn peek_op_entry(&self) -> Option<(u32, &'static str)> {{"
+    )
+    .unwrap();
     writeln!(s, "        match self.current_kind() {{").unwrap();
     for (variant, bp, assoc) in &op_entries {
         writeln!(
@@ -671,23 +1527,55 @@ fn generate_pratt_methods(
     // the next token is an operator with bp >= min_bp, consume it and recurse.
     writeln!(s, "    fn pratt_parse(&mut self, min_bp: u32, atom: fn(&mut Self) -> ParseResult<()>) -> ParseResult<()> {{").unwrap();
     writeln!(s, "        atom(self)?;").unwrap();
-    writeln!(s, "        while let Some((bp, assoc)) = self.peek_op_entry() {{").unwrap();
+    writeln!(
+        s,
+        "        while let Some((bp, assoc)) = self.peek_op_entry() {{"
+    )
+    .unwrap();
     writeln!(s, "            if bp < min_bp {{ break; }}").unwrap();
     writeln!(s, "            let op_token = *self.peek();").unwrap();
     writeln!(s, "            self.bump();").unwrap();
-    writeln!(s, "            let next_bp = if assoc == \"left\" {{ bp + 1 }} else {{ bp }};").unwrap();
-    writeln!(s, "            // Save left operand, parse right operand, then build a binary node.").unwrap();
+    writeln!(
+        s,
+        "            let next_bp = if assoc == \"left\" {{ bp + 1 }} else {{ bp }};"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "            // Save left operand, parse right operand, then build a binary node."
+    )
+    .unwrap();
     writeln!(s, "            let left_mark = self.pending.len() as u32;").unwrap();
-    writeln!(s, "            // Emit the operator token as a leaf if there's an open node.").unwrap();
+    writeln!(
+        s,
+        "            // Emit the operator token as a leaf if there's an open node."
+    )
+    .unwrap();
     writeln!(s, "            if !self.open.is_empty() {{").unwrap();
     writeln!(s, "                let id = self.push_node(CstNode::leaf(NodeKind::leaf_from_token_kind(op_token.kind), op_token));").unwrap();
     writeln!(s, "                self.pending.push(id);").unwrap();
     writeln!(s, "            }}").unwrap();
     writeln!(s, "            self.pratt_parse(next_bp, atom)?;").unwrap();
-    writeln!(s, "            // The left operand, operator, and right operand are now on `pending`.").unwrap();
-    writeln!(s, "            // They were produced by the atom calls; no extra grouping needed here").unwrap();
-    writeln!(s, "            // because the CST node wrapping is handled by the enclosing rule's").unwrap();
-    writeln!(s, "            // start_node/finish_node ops around the `pratt` op.").unwrap();
+    writeln!(
+        s,
+        "            // The left operand, operator, and right operand are now on `pending`."
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "            // They were produced by the atom calls; no extra grouping needed here"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "            // because the CST node wrapping is handled by the enclosing rule's"
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "            // start_node/finish_node ops around the `pratt` op."
+    )
+    .unwrap();
     writeln!(s, "            let _ = left_mark;").unwrap();
     writeln!(s, "        }}").unwrap();
     writeln!(s, "        Ok(())").unwrap();
@@ -1420,6 +2308,19 @@ mod tests {
     }
 
     #[test]
+    fn generate_lalr_parser_reports_expected_and_found_tokens() {
+        let ir = lower("%grammar Test; %type LALR; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
+        let map = make_terminal_map(&ir);
+        let nkm = make_node_kind_map(&ir, &map);
+        let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
+
+        assert!(section.contains("EXPECTED_Test"));
+        assert!(section.contains("expected {}, found '{}'"));
+        assert!(section.contains("one of {}"));
+        assert!(section.contains("get(term).copied().unwrap_or(0)"));
+    }
+
+    #[test]
     fn generate_parser_section_omits_parse_entry_in_lib_mode() {
         let ir = lower("%grammar Test; %start expr; expr = NUMBER; NUMBER = /[0-9]+/;");
         let map = make_terminal_map(&ir);
@@ -1687,8 +2588,14 @@ mod tests {
         rule_map.insert("rule:Test.primary".to_string(), "parse_primary".to_string());
         let result = emit_ops(&ops, &map, &BTreeMap::new(), &rule_map, 1);
         let s = result.to_string();
-        assert!(s.contains("pratt_parse"), "should generate pratt_parse call: {s}");
-        assert!(s.contains("parse_primary_impl"), "should reference the atom impl: {s}");
+        assert!(
+            s.contains("pratt_parse"),
+            "should generate pratt_parse call: {s}"
+        );
+        assert!(
+            s.contains("parse_primary_impl"),
+            "should reference the atom impl: {s}"
+        );
     }
 
     #[test]

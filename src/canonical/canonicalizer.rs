@@ -258,13 +258,36 @@ impl<'a> Context<'a> {
                 },
                 "type" => {
                     if let DirectiveValue::TypeSpec { family, k } = &directive.value {
-                        if family != "LL" {
+                        // Accept `LL` (LL(k)) and `LALR` (LALR(1)). Any other
+                        // family is rejected; see plan 10 for the LALR
+                        // backend, plan 09 for LL/Pratt.
+                        let parsed = match family.as_str() {
+                            "LL" => crate::canonical::ir::ParserFamily::Ll,
+                            "LALR" => crate::canonical::ir::ParserFamily::Lalr,
+                            other => {
+                                return Err(CanonicalizeError::InvalidDirectiveValue {
+                                    name: "type".to_string(),
+                                    message: format!(
+                                        "unsupported parser family '{other}'; expected 'LL' or 'LALR'"
+                                    ),
+                                });
+                            }
+                        };
+                        // LALR is inherently 1-token lookahead; reject
+                        // explicit `k > 1` requests. `k` omitted or `k == 1`
+                        // is accepted.
+                        if matches!(parsed, crate::canonical::ir::ParserFamily::Lalr)
+                            && let Some(requested_k) = k
+                            && *requested_k != 1
+                        {
                             return Err(CanonicalizeError::InvalidDirectiveValue {
                                 name: "type".to_string(),
-                                message: format!("only 'LL' is supported in MVP, got '{family}'"),
+                                message: format!(
+                                    "LALR is 1-token lookahead; got LALR({requested_k}); use '%type LALR' or '%type LALR(1)'"
+                                ),
                             });
                         }
-                        self.doc.grammar.parser_type.family = family.clone();
+                        self.doc.grammar.parser_type.family = parsed;
                         if let Some(requested_k) = k {
                             self.doc.grammar.parser_type.requested_k = Some(*requested_k);
                             self.doc.grammar.parser_type.auto_k = false;
@@ -2262,7 +2285,7 @@ NUMBER = /[0-9]+/
 "#;
         let doc = canonicalize(source).unwrap();
         let pt = &doc.grammar.parser_type;
-        assert_eq!(pt.family, "LL");
+        assert_eq!(pt.family, crate::canonical::ir::ParserFamily::Ll);
         assert_eq!(pt.requested_k, Some(3));
         assert!(!pt.auto_k);
     }
@@ -2278,7 +2301,7 @@ NUMBER = /[0-9]+/
 "#;
         let doc = canonicalize(source).unwrap();
         let pt = &doc.grammar.parser_type;
-        assert_eq!(pt.family, "LL");
+        assert_eq!(pt.family, crate::canonical::ir::ParserFamily::Ll);
         assert_eq!(pt.requested_k, None);
         assert!(pt.auto_k);
     }
@@ -2872,7 +2895,60 @@ NUMBER = /[0-9]+/
     "#;
         let err = canonicalize(source).unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("only 'LL' is supported"));
+        assert!(msg.contains("unsupported parser family 'LR'"));
+        assert!(msg.contains("expected 'LL' or 'LALR'"));
+    }
+
+    #[test]
+    fn lalr_type_directive_is_accepted() {
+        let source = r#"
+    %grammar Test
+    %type LALR
+    %start expr
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(
+            doc.grammar.parser_type.family,
+            crate::canonical::ir::ParserFamily::Lalr
+        );
+        // `k` omitted => auto_k stays true, requested_k stays None.
+        assert!(doc.grammar.parser_type.auto_k);
+        assert!(doc.grammar.parser_type.requested_k.is_none());
+    }
+
+    #[test]
+    fn lalr_type_directive_with_explicit_k1_is_accepted() {
+        let source = r#"
+    %grammar Test
+    %type LALR(1)
+    %start expr
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let doc = canonicalize(source).unwrap();
+        assert_eq!(
+            doc.grammar.parser_type.family,
+            crate::canonical::ir::ParserFamily::Lalr
+        );
+        assert_eq!(doc.grammar.parser_type.requested_k, Some(1));
+        assert!(!doc.grammar.parser_type.auto_k);
+    }
+
+    #[test]
+    fn lalr_type_directive_with_k_gt_1_is_rejected() {
+        let source = r#"
+    %grammar Test
+    %type LALR(2)
+    %start expr
+    expr = NUMBER
+    NUMBER = /[0-9]+/
+    "#;
+        let err = canonicalize(source).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("LALR is 1-token lookahead"));
+        assert!(msg.contains("LALR(2)"));
     }
 
     #[test]

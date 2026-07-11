@@ -133,6 +133,19 @@ impl DiagnosticCollector {
     pub fn into_diagnostics(self) -> Vec<Diagnostic> {
         self.diagnostics
     }
+
+    /// Push an already-constructed diagnostic (e.g. one produced by another
+    /// subsystem like the LR table builder) into the collector. Used when a
+    /// non-LL analysis path produces structured diagnostics directly.
+    pub fn push_existing(&mut self, diagnostic: Diagnostic) {
+        self.counter += 1;
+        self.diagnostics.push(diagnostic);
+    }
+
+    /// True if no diagnostics have been collected.
+    pub fn is_empty(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
 }
 
 #[cfg(test)]

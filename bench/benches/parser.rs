@@ -1,8 +1,12 @@
 //! Criterion benchmarks for the generated Rust parser.
 //!
-//! The parser under test is regenerated from `tests/fixtures/javascript.ehwaz` (in the
-//! workspace root) by `bench/build.rs` and `include!`d below. This guarantees the
-//! benchmark always measures current codegen rather than a stale checked-in snapshot.
+//! Two parsers are benchmarked on the same JavaScript-subset payload:
+//!
+//! - `generated` — LL recursive-descent parser from `javascript.ehwaz`.
+//! - `generated_lalr` — LALR(1) table-driven parser from `javascript-lalr.ehwaz`.
+//!
+//! Both parsers are regenerated at build time by `bench/build.rs`, guaranteeing
+//! the benchmark always measures current codegen.
 //!
 //! Run with:
 //!     cargo bench -p ehwaz-bench
@@ -12,7 +16,7 @@
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use std::fs;
 
-// The generated parser module. `OUT_DIR` is set by Cargo for build scripts.
+// The LL recursive-descent parser, generated from javascript.ehwaz.
 mod generated {
     #![allow(
         dead_code,
@@ -24,6 +28,20 @@ mod generated {
         clippy::all
     )]
     include!(concat!(env!("OUT_DIR"), "/generated_parser.rs"));
+}
+
+// The LALR(1) table-driven parser, generated from javascript-lalr.ehwaz.
+mod generated_lalr {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        non_snake_case,
+        unused_imports,
+        unused_mut,
+        unused_variables,
+        clippy::all
+    )]
+    include!(concat!(env!("OUT_DIR"), "/generated_lalr_parser.rs"));
 }
 
 /// Resolve the path to a payload file in the workspace's `tests/payloads/` directory.
@@ -47,7 +65,8 @@ fn load_payload(replication: usize) -> String {
     out
 }
 
-/// Lexing only: tokenize the payload.
+/// Lexing only: tokenize the payload (LL and LALR share the same lexer codegen,
+/// so this is the same for both).
 fn bench_lex(c: &mut Criterion) {
     let payload = load_payload(100);
     let payload_bytes = payload.len() as u64;
@@ -66,34 +85,51 @@ fn bench_lex(c: &mut Criterion) {
     group.finish();
 }
 
-/// Parsing only: pre-lex once, then measure recursive-descent parse on cloned tokens.
+/// Parsing only: pre-lex once, then measure parse on cloned tokens.
+/// Compares LL recursive-descent vs LALR table-driven.
 fn bench_parse(c: &mut Criterion) {
     let payload = load_payload(100);
-    let tokens = generated::Lexer::new(&payload).tokenize().unwrap();
-    let token_count = tokens.len() as u64;
+    // Each parser has its own Token/TokenKind types (separate codegen), so
+    // each needs its own lex pass.
+    let ll_tokens = generated::Lexer::new(&payload).tokenize().unwrap();
+    let lalr_tokens = generated_lalr::Lexer::new(&payload).tokenize().unwrap();
+    let token_count = ll_tokens.len() as u64;
 
     let mut group = c.benchmark_group("parse");
     group.throughput(Throughput::Elements(token_count));
-    group.bench_function("recursive_descent", |b| {
+    group.bench_function("ll_recursive_descent", |b| {
         b.iter(|| {
-            let mut parser = generated::Parser::new(black_box(tokens.clone()));
+            let mut parser = generated::Parser::new(black_box(ll_tokens.clone()));
+            let _ = black_box(parser.parse().unwrap());
+        });
+    });
+    group.bench_function("lalr_table_driven", |b| {
+        b.iter(|| {
+            let mut parser = generated_lalr::Parser::new(black_box(lalr_tokens.clone()));
             let _ = black_box(parser.parse().unwrap());
         });
     });
     group.finish();
 }
 
-/// Full pipeline: lex + parse from source.
+/// Full pipeline: lex + parse from source. Compares LL vs LALR end-to-end.
 fn bench_pipeline(c: &mut Criterion) {
     let payload = load_payload(100);
     let payload_bytes = payload.len() as u64;
 
     let mut group = c.benchmark_group("pipeline");
     group.throughput(Throughput::Bytes(payload_bytes));
-    group.bench_function("from_source", |b| {
+    group.bench_function("ll_recursive_descent", |b| {
         b.iter(|| {
             let mut parser =
                 generated::Parser::from_source(black_box(&payload)).expect("lex+parse init failed");
+            let _ = black_box(parser.parse().unwrap());
+        });
+    });
+    group.bench_function("lalr_table_driven", |b| {
+        b.iter(|| {
+            let mut parser = generated_lalr::Parser::from_source(black_box(&payload))
+                .expect("lex+parse init failed");
             let _ = black_box(parser.parse().unwrap());
         });
     });
@@ -105,8 +141,9 @@ fn bench_pipeline(c: &mut Criterion) {
 fn bench_small(c: &mut Criterion) {
     let payload = load_payload(1);
     let payload_bytes = payload.len() as u64;
-    let tokens = generated::Lexer::new(&payload).tokenize().unwrap();
-    let token_count = tokens.len() as u64;
+    let ll_tokens = generated::Lexer::new(&payload).tokenize().unwrap();
+    let lalr_tokens = generated_lalr::Lexer::new(&payload).tokenize().unwrap();
+    let token_count = ll_tokens.len() as u64;
 
     let mut group = c.benchmark_group("small");
 
@@ -121,7 +158,7 @@ fn bench_small(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("pipeline", |b| {
+    group.bench_function("ll_pipeline", |b| {
         b.iter(|| {
             let mut parser =
                 generated::Parser::from_source(black_box(&payload)).expect("lex+parse init failed");
@@ -129,11 +166,25 @@ fn bench_small(c: &mut Criterion) {
         });
     });
 
-    // Switch throughput to elements for the parse benchmark.
-    group.throughput(Throughput::Elements(token_count));
-    group.bench_function("parse", |b| {
+    group.bench_function("lalr_pipeline", |b| {
         b.iter(|| {
-            let mut parser = generated::Parser::new(black_box(tokens.clone()));
+            let mut parser = generated_lalr::Parser::from_source(black_box(&payload))
+                .expect("lex+parse init failed");
+            let _ = black_box(parser.parse().unwrap());
+        });
+    });
+
+    // Switch throughput to elements for the parse benchmarks.
+    group.throughput(Throughput::Elements(token_count));
+    group.bench_function("ll_parse", |b| {
+        b.iter(|| {
+            let mut parser = generated::Parser::new(black_box(ll_tokens.clone()));
+            let _ = black_box(parser.parse().unwrap());
+        });
+    });
+    group.bench_function("lalr_parse", |b| {
+        b.iter(|| {
+            let mut parser = generated_lalr::Parser::new(black_box(lalr_tokens.clone()));
             let _ = black_box(parser.parse().unwrap());
         });
     });
