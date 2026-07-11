@@ -280,12 +280,7 @@ fn node_kind_for_rule(ir: &IrDocument, rule: &RuleDef) -> Option<String> {
 /// `origin`. This is the core recursion: the result is appended to `ctx`.
 ///
 /// Returns the number of productions emitted.
-fn flatten_expr_to(
-    expr: &Expr,
-    lhs: &str,
-    origin: Origin,
-    ctx: &mut FlattenCtx<'_>,
-) -> usize {
+fn flatten_expr_to(expr: &Expr, lhs: &str, origin: Origin, ctx: &mut FlattenCtx<'_>) -> usize {
     match expr.kind.as_str() {
         "empty" => {
             ctx.push_production(Production {
@@ -391,7 +386,11 @@ fn flatten_sequence_to(
     // shape. This can be extended later.)
     let origin = if let Some((field, start, end)) = pending_fields.into_iter().next() {
         match origin {
-            Origin::Rule { rule_id, rule_name, node } => Origin::Labeled {
+            Origin::Rule {
+                rule_id,
+                rule_name,
+                node,
+            } => Origin::Labeled {
                 rule_id,
                 rule_name,
                 node,
@@ -417,11 +416,19 @@ fn flatten_sequence_to(
 
 enum ItemFlatten {
     Simple,
-    Labeled { name: String, start: usize, end: usize },
+    Labeled {
+        name: String,
+        start: usize,
+        end: usize,
+    },
 }
 
 /// Flatten one sequence item, appending its symbol(s) to `rhs`.
-fn flatten_sequence_item(item: &Expr, rhs: &mut Vec<LrSymbol>, ctx: &mut FlattenCtx<'_>) -> ItemFlatten {
+fn flatten_sequence_item(
+    item: &Expr,
+    rhs: &mut Vec<LrSymbol>,
+    ctx: &mut FlattenCtx<'_>,
+) -> ItemFlatten {
     match item.kind.as_str() {
         "empty" => ItemFlatten::Simple,
         "terminal" | "rule" => {
@@ -452,10 +459,7 @@ fn flatten_sequence_item(item: &Expr, rhs: &mut Vec<LrSymbol>, ctx: &mut Flatten
                 .annotation
                 .as_ref()
                 .expect("annotation expr without annotation");
-            let body = item
-                .body
-                .as_deref()
-                .expect("annotation expr without body");
+            let body = item.body.as_deref().expect("annotation expr without body");
 
             if ann.name == "label" {
                 let field_name = ann.args.first().cloned().unwrap_or_default();
@@ -497,16 +501,8 @@ fn flatten_sequence_item(item: &Expr, rhs: &mut Vec<LrSymbol>, ctx: &mut Flatten
 }
 
 /// Flatten a `repeat` expr (`*`, `+`, `?`) into recursive productions.
-fn flatten_repeat_to(
-    expr: &Expr,
-    lhs: &str,
-    origin: Origin,
-    ctx: &mut FlattenCtx<'_>,
-) -> usize {
-    let body = expr
-        .body
-        .as_deref()
-        .expect("repeat expr without body");
+fn flatten_repeat_to(expr: &Expr, lhs: &str, origin: Origin, ctx: &mut FlattenCtx<'_>) -> usize {
+    let body = expr.body.as_deref().expect("repeat expr without body");
     let min = expr.min;
     let max = expr.max;
 
@@ -577,10 +573,7 @@ fn flatten_annotation_to(
         .annotation
         .as_ref()
         .expect("annotation expr without annotation");
-    let body = expr
-        .body
-        .as_deref()
-        .expect("annotation expr without body");
+    let body = expr.body.as_deref().expect("annotation expr without body");
 
     match ann.name.as_str() {
         "label" => {
@@ -595,7 +588,11 @@ fn flatten_annotation_to(
                 let p = &mut ctx.productions[before];
                 let rhs_len = p.rhs.len();
                 p.origin = Some(match origin {
-                    Origin::Rule { rule_id, rule_name, node } => Origin::Labeled {
+                    Origin::Rule {
+                        rule_id,
+                        rule_name,
+                        node,
+                    } => Origin::Labeled {
                         rule_id,
                         rule_name,
                         node,
@@ -704,23 +701,49 @@ mod tests {
         let g = flatten_one_rule("A", term("term:Test.x"));
         assert_eq!(g.productions.len(), 2);
         assert_eq!(g.productions[1].lhs, "rule:Test.A");
-        assert_eq!(g.productions[1].rhs, vec![LrSymbol::terminal("term:Test.x")]);
+        assert_eq!(
+            g.productions[1].rhs,
+            vec![LrSymbol::terminal("term:Test.x")]
+        );
     }
 
     #[test]
     fn flatten_alternative() {
         // A -> x | y | z
-        let g = flatten_one_rule("A", alt(vec![term("term:Test.x"), term("term:Test.y"), term("term:Test.z")]));
+        let g = flatten_one_rule(
+            "A",
+            alt(vec![
+                term("term:Test.x"),
+                term("term:Test.y"),
+                term("term:Test.z"),
+            ]),
+        );
         assert_eq!(g.productions.len(), 4); // 3 arms + augmented start
-        assert_eq!(g.productions[1].rhs, vec![LrSymbol::terminal("term:Test.x")]);
-        assert_eq!(g.productions[2].rhs, vec![LrSymbol::terminal("term:Test.y")]);
-        assert_eq!(g.productions[3].rhs, vec![LrSymbol::terminal("term:Test.z")]);
+        assert_eq!(
+            g.productions[1].rhs,
+            vec![LrSymbol::terminal("term:Test.x")]
+        );
+        assert_eq!(
+            g.productions[2].rhs,
+            vec![LrSymbol::terminal("term:Test.y")]
+        );
+        assert_eq!(
+            g.productions[3].rhs,
+            vec![LrSymbol::terminal("term:Test.z")]
+        );
     }
 
     #[test]
     fn flatten_sequence() {
         // A -> x y z
-        let g = flatten_one_rule("A", seq(vec![term("term:Test.x"), term("term:Test.y"), term("term:Test.z")]));
+        let g = flatten_one_rule(
+            "A",
+            seq(vec![
+                term("term:Test.x"),
+                term("term:Test.y"),
+                term("term:Test.z"),
+            ]),
+        );
         assert_eq!(g.productions.len(), 2);
         assert_eq!(
             g.productions[1].rhs,
@@ -748,7 +771,10 @@ mod tests {
         assert_eq!(g.productions.len(), 4);
         // H -> x  (body helper, emitted first)
         assert_eq!(g.productions[1].lhs, "rule:Test.A.__h0");
-        assert_eq!(g.productions[1].rhs, vec![LrSymbol::terminal("term:Test.x")]);
+        assert_eq!(
+            g.productions[1].rhs,
+            vec![LrSymbol::terminal("term:Test.x")]
+        );
         // A -> A H
         assert_eq!(g.productions[2].lhs, "rule:Test.A");
         assert_eq!(g.productions[2].rhs.len(), 2);
@@ -764,7 +790,10 @@ mod tests {
         // augmented, H->x, A->A H, A->H = 4.
         assert_eq!(g.productions.len(), 4);
         // H -> x
-        assert_eq!(g.productions[1].rhs, vec![LrSymbol::terminal("term:Test.x")]);
+        assert_eq!(
+            g.productions[1].rhs,
+            vec![LrSymbol::terminal("term:Test.x")]
+        );
         // A -> A H
         assert_eq!(g.productions[2].rhs.len(), 2);
         // A -> H
@@ -777,25 +806,37 @@ mod tests {
         let g = flatten_one_rule("A", Expr::repeat("expr:r", 0, Some(1), term("term:Test.x")));
         // augmented, A->x, A->ε = 3.
         assert_eq!(g.productions.len(), 3);
-        assert_eq!(g.productions[1].rhs, vec![LrSymbol::terminal("term:Test.x")]);
+        assert_eq!(
+            g.productions[1].rhs,
+            vec![LrSymbol::terminal("term:Test.x")]
+        );
         assert!(g.productions[2].rhs.is_empty());
     }
 
     #[test]
     fn flatten_alternative_in_sequence_is_hoisted() {
         // A -> x (y | z) w  →  H -> y | z ; A -> x H w
-        let g = flatten_one_rule("A", seq(vec![
-            term("term:Test.x"),
-            alt(vec![term("term:Test.y"), term("term:Test.z")]),
-            term("term:Test.w"),
-        ]));
+        let g = flatten_one_rule(
+            "A",
+            seq(vec![
+                term("term:Test.x"),
+                alt(vec![term("term:Test.y"), term("term:Test.z")]),
+                term("term:Test.w"),
+            ]),
+        );
         // augmented, H->y, H->z, A->x H w = 4.
         assert_eq!(g.productions.len(), 4);
         // H -> y
         assert_eq!(g.productions[1].lhs, "rule:Test.A.__h0");
-        assert_eq!(g.productions[1].rhs, vec![LrSymbol::terminal("term:Test.y")]);
+        assert_eq!(
+            g.productions[1].rhs,
+            vec![LrSymbol::terminal("term:Test.y")]
+        );
         // H -> z
-        assert_eq!(g.productions[2].rhs, vec![LrSymbol::terminal("term:Test.z")]);
+        assert_eq!(
+            g.productions[2].rhs,
+            vec![LrSymbol::terminal("term:Test.z")]
+        );
         // A -> x H w
         let a = &g.productions[3];
         assert_eq!(a.lhs, "rule:Test.A");
@@ -817,7 +858,12 @@ mod tests {
         let g = flatten_one_rule("A", body);
         assert_eq!(g.productions.len(), 2);
         match &g.productions[1].origin {
-            Some(Origin::Labeled { field, field_start, field_end, .. }) => {
+            Some(Origin::Labeled {
+                field,
+                field_start,
+                field_end,
+                ..
+            }) => {
                 assert_eq!(field, "x");
                 assert_eq!(*field_start, 0);
                 assert_eq!(*field_end, 1);
@@ -830,7 +876,10 @@ mod tests {
     fn augmented_start_is_production_zero() {
         let g = flatten_one_rule("A", term("term:Test.x"));
         assert_eq!(g.productions[0].lhs, "rule:Test.__start");
-        assert_eq!(g.productions[0].rhs, vec![LrSymbol::nonterminal("rule:Test.A")]);
+        assert_eq!(
+            g.productions[0].rhs,
+            vec![LrSymbol::nonterminal("rule:Test.A")]
+        );
         assert!(g.productions[0].origin.is_none());
         assert_eq!(g.start_augmented, "rule:Test.__start");
         assert_eq!(g.start, "rule:Test.A");

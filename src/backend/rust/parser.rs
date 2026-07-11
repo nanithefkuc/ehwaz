@@ -1,4 +1,4 @@
-use crate::backend::symbols::{Language, NameCase, SymbolAllocator};
+use crate::backend::symbols::{Language, NameCase, SymbolAllocator, normalize};
 use crate::canonical::ir::{IrDocument, LrAction, LrTable, ParserOp, ParserOpArm};
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -533,9 +533,9 @@ pub fn generate_parser_section(
     writeln!(s, "        }})").unwrap();
     writeln!(s, "    }}").unwrap();
     writeln!(s).unwrap();
-    write!(s, "    {entry_str}\n").unwrap();
-    write!(s, "    {wrapper_str}\n").unwrap();
-    write!(s, "    {impl_str}\n").unwrap();
+    writeln!(s, "    {entry_str}").unwrap();
+    writeln!(s, "    {wrapper_str}").unwrap();
+    writeln!(s, "    {impl_str}").unwrap();
     writeln!(s, "}}").unwrap();
 
     format_rust_source(&s)
@@ -931,12 +931,12 @@ pub(crate) fn extend_node_kind_map_for_lalr(
     let mut map = base.clone();
     let mut used: BTreeSet<String> = map.values().cloned().collect();
     for prod in &table.productions {
-        if let Some(node) = &prod.node {
-            if !map.contains_key(node) {
-                let pascal = super::token::to_pascal_case(node);
-                let unique = super::token::make_unique_variant(&pascal, &mut used);
-                map.insert(node.clone(), unique);
-            }
+        if let Some(node) = &prod.node
+            && !map.contains_key(node)
+        {
+            let pascal = super::token::to_pascal_case(node);
+            let unique = super::token::make_unique_variant(&pascal, &mut used);
+            map.insert(node.clone(), unique);
         }
     }
     map
@@ -1082,7 +1082,7 @@ fn emit_lalr_static_tables(
             .join(", ")
     );
 
-    let grammar_name = &ir.grammar.name;
+    let grammar_name = normalize(&ir.grammar.name, NameCase::Snake, "grammar").to_ascii_uppercase();
     writeln!(
         s,
         "const PROD_NODE_KINDS_{grammar_name}: &[NodeKind] = &{prod_kinds_arr};"
@@ -1136,7 +1136,7 @@ fn emit_lalr_parse_method(
     lib_mode: bool,
     entry_rule_name: &Option<String>,
 ) {
-    let grammar_name = &ir.grammar.name;
+    let grammar_name = normalize(&ir.grammar.name, NameCase::Snake, "grammar").to_ascii_uppercase();
     let prod_kinds = format!("PROD_NODE_KINDS_{grammar_name}");
     let prod_kind_idx = format!("PROD_NODE_KIND_IDX_{grammar_name}");
     let prod_rhs_len = format!("PROD_RHS_LEN_{grammar_name}");
@@ -1839,10 +1839,10 @@ fn emit_choice_op(
         for arm in &op.arms {
             let mut variants = BTreeSet::new();
             for tuple in &arm.when {
-                if let Some(token_id) = tuple.first() {
-                    if let Some(kind) = terminal_map.get(token_id) {
-                        variants.insert(kind.clone());
-                    }
+                if let Some(token_id) = tuple.first()
+                    && let Some(kind) = terminal_map.get(token_id)
+                {
+                    variants.insert(kind.clone());
                 }
             }
             let patterns: Vec<TokenStream> = variants
@@ -2151,10 +2151,10 @@ where
     if effective_k == 1 {
         let mut variants = BTreeSet::new();
         for tuple in lookahead {
-            if let Some(token_id) = tuple.first() {
-                if let Some(kind) = terminal_map.get(token_id) {
-                    variants.insert(kind.clone());
-                }
+            if let Some(token_id) = tuple.first()
+                && let Some(kind) = terminal_map.get(token_id)
+            {
+                variants.insert(kind.clone());
             }
         }
 
@@ -2317,7 +2317,7 @@ mod tests {
         let nkm = make_node_kind_map(&ir, &map);
         let section = generate_parser_section(&ir, &map, &nkm, &None, false, false);
 
-        assert!(section.contains("EXPECTED_Test"));
+        assert!(section.contains("EXPECTED_TEST"));
         assert!(section.contains("expected {}, found '{}'"));
         assert!(section.contains("one of {}"));
         assert!(section.contains("get(term).copied().unwrap_or(0)"));
@@ -2556,8 +2556,10 @@ mod tests {
 
     #[test]
     fn emit_ops_handles_unsupported_op() {
-        let mut op = ParserOp::default();
-        op.op = "unknown_op".to_string();
+        let op = ParserOp {
+            op: "unknown_op".to_string(),
+            ..Default::default()
+        };
         let ops = vec![op];
         let map = BTreeMap::new();
         let rule_map = BTreeMap::new();
@@ -2582,9 +2584,11 @@ mod tests {
 
     #[test]
     fn emit_ops_handles_pratt_op() {
-        let mut op = ParserOp::default();
-        op.op = "pratt".to_string();
-        op.rule = Some("rule:Test.primary".to_string());
+        let op = ParserOp {
+            op: "pratt".to_string(),
+            rule: Some("rule:Test.primary".to_string()),
+            ..Default::default()
+        };
         let ops = vec![op];
         let map = BTreeMap::new();
         let mut rule_map = BTreeMap::new();

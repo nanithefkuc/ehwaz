@@ -16,12 +16,12 @@ pub(crate) fn extend_node_kind_map_for_lalr(
     let mut map = base.clone();
     let mut used: BTreeSet<String> = map.values().cloned().collect();
     for prod in &table.productions {
-        if let Some(node) = &prod.node {
-            if !map.contains_key(node) {
-                let pascal = to_pascal_case(node);
-                let unique = crate::backend::kotlin::token::make_unique_variant(&pascal, &mut used);
-                map.insert(node.clone(), unique);
-            }
+        if let Some(node) = &prod.node
+            && !map.contains_key(node)
+        {
+            let pascal = to_pascal_case(node);
+            let unique = crate::backend::kotlin::token::make_unique_variant(&pascal, &mut used);
+            map.insert(node.clone(), unique);
         }
     }
     map
@@ -173,7 +173,7 @@ pub fn generate_parser_section(
             &unit.body,
             terminal_map,
             node_kind_map,
-            &rule_method_map,
+            rule_method_map,
             lookahead_k,
         );
 
@@ -186,13 +186,7 @@ pub fn generate_parser_section(
     }
 
     // Generate the top-level parse() entry point (unless in lib mode).
-    let entry_fn = generate_entry_fn(
-        ir,
-        entry_override,
-        lib_mode,
-        &rule_method_map,
-        node_kind_map,
-    );
+    let entry_fn = generate_entry_fn(ir, entry_override, lib_mode, rule_method_map, node_kind_map);
 
     format!(
         "class Parser(val input: String, private val tokens: List<Token>) {{\n\
@@ -668,12 +662,12 @@ fn emit_lalr_static_tables_kotlin(
     ));
 
     // gotoFor helper.
-    s.push_str(&format!(
-        "    private fun gotoFor(state: Int, prod: Int): Int {{\n\
+    s.push_str(
+        "    private fun gotoFor(state: Int, prod: Int): Int {\n\
          \x20       val nt = PROD_LHS_NT[prod]\n\
          \x20       return (GOTO[state][nt] ?: error(\"goto entry missing for reduced nonterminal\")).toInt()\n\
-         \x20   }}\n\n"
-    ));
+         \x20   }\n\n",
+    );
 
     s
 }
@@ -1123,10 +1117,10 @@ fn emit_choice_op(
         for arm in &op.arms {
             let mut variants = BTreeSet::new();
             for tuple in &arm.when {
-                if let Some(token_id) = tuple.first() {
-                    if let Some(kind) = terminal_map.get(token_id) {
-                        variants.insert(kind.clone());
-                    }
+                if let Some(token_id) = tuple.first()
+                    && let Some(kind) = terminal_map.get(token_id)
+                {
+                    variants.insert(kind.clone());
                 }
             }
             let patterns = variants
@@ -1232,12 +1226,11 @@ fn emit_optional_op(
         String::new()
     };
 
-    let if_code = if body.is_empty() {
+    if body.is_empty() {
         format!("        if ({condition}) {{ }}\n")
     } else {
         format!("        if ({condition}) {{\n{body}        }}\n")
-    };
-    if_code
+    }
 }
 
 /// Emit a while loop for a repeat op with optional min/max constraints.
@@ -1363,10 +1356,10 @@ fn lookahead_condition_with(
     if effective_k == 1 {
         let mut variants = BTreeSet::new();
         for tuple in lookahead {
-            if let Some(token_id) = tuple.first() {
-                if let Some(kind) = terminal_map.get(token_id) {
-                    variants.insert(kind.clone());
-                }
+            if let Some(token_id) = tuple.first()
+                && let Some(kind) = terminal_map.get(token_id)
+            {
+                variants.insert(kind.clone());
             }
         }
 
@@ -1792,8 +1785,10 @@ mod tests {
 
     #[test]
     fn emit_ops_handles_unsupported_op() {
-        let mut op = ParserOp::default();
-        op.op = "unknown_op".to_string();
+        let op = ParserOp {
+            op: "unknown_op".to_string(),
+            ..Default::default()
+        };
         let ops = vec![op];
         let map = std::collections::BTreeMap::new();
         let rule_map = std::collections::BTreeMap::new();

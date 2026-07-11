@@ -165,126 +165,122 @@ pub fn generate_lexer_section(ir: &IrDocument, terminal_map: &BTreeMap<String, S
     // Build the tokenize loop body: either combined DFA + literals, or
     // per-terminal specs loop.
     let tokenize_body = if has_combined {
-        format!(
-            "let input = self.input.as_bytes();\n\
-             while pos < input.len() {{\n\
+        "let input = self.input.as_bytes();\n\
+             while pos < input.len() {\n\
                  let mut best_len = 0usize;\n\
                  let mut best_priority = 0u32;\n\
                  let mut best_order = None;\n\
                  let mut best_kind = TokenKind::Eof;\n\
                  let mut best_skip = false;\n\
                  // Try literal terminals.\n\
-                 for spec in &self.specs {{\n\
-                     if let MatchKind::Literal(value) = &spec.matcher {{\n\
-                         if input[pos..].starts_with(value.as_bytes()) {{\n\
+                 for spec in &self.specs {\n\
+                     if let MatchKind::Literal(value) = &spec.matcher {\n\
+                         if input[pos..].starts_with(value.as_bytes()) {\n\
                              let len = value.len();\n\
                              let better = len > best_len\n\
                                  || (len == best_len && spec.priority > best_priority)\n\
                                  || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
-                             if better {{\n\
+                             if better {\n\
                                  best_len = len;\n\
                                  best_priority = spec.priority;\n\
                                  best_order = Some(spec.order);\n\
                                  best_kind = spec.kind;\n\
                                  best_skip = spec.skip;\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                 }}\n\
+                             }\n\
+                         }\n\
+                     }\n\
+                 }\n\
                  // Try combined DFA for all regex terminals at once.\n\
-                 if let Some((len, pattern_ids)) = match_combined_dfa(input, pos) {{\n\
-                     if len > 0 {{\n\
-                         for &pattern_idx in pattern_ids {{\n\
+                 if let Some((len, pattern_ids)) = match_combined_dfa(input, pos) {\n\
+                     if len > 0 {\n\
+                         for &pattern_idx in pattern_ids {\n\
                              let term_idx = COMBINED_DFA_TERMINAL_MAP[pattern_idx as usize] as usize;\n\
                              let spec = &REGEX_SPECS[term_idx];\n\
                              let better = len > best_len\n\
                                  || (len == best_len && spec.priority > best_priority)\n\
                                  || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
-                             if better {{\n\
+                             if better {\n\
                                  best_len = len;\n\
                                  best_priority = spec.priority;\n\
                                  best_order = Some(spec.order);\n\
                                  best_kind = spec.kind;\n\
                                  best_skip = spec.skip;\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                 }}\n\
-                 if best_len == 0 {{\n\
+                             }\n\
+                         }\n\
+                     }\n\
+                 }\n\
+                 if best_len == 0 {\n\
                      return Err(ParseError::new(\n\
-                         format!(\"unexpected character '{{}}'\", self.input[pos..].chars().next().unwrap_or('\\0')),\n\
+                         format!(\"unexpected character '{}'\", self.input[pos..].chars().next().unwrap_or('\\0')),\n\
                          pos,\n\
                          pos + 1,\n\
                      ));\n\
-                 }}\n\
+                 }\n\
                  let text = &self.input[pos..pos + best_len];\n\
-                 let token = Token {{\n\
+                 let token = Token {\n\
                      kind: best_kind,\n\
                      text,\n\
-                     span: Span {{ start: pos, end: pos + best_len }},\n\
-                 }};\n\
-                 if !best_skip {{\n\
+                     span: Span { start: pos, end: pos + best_len },\n\
+                 };\n\
+                 if !best_skip {\n\
                      tokens.push(token);\n\
-                 }}\n\
+                 }\n\
                  pos += best_len;\n\
-             }}",
-        )
+             }".to_string()
     } else {
         // Original per-terminal loop.
-        format!(
-            "let input = self.input.as_bytes();\n\
-             while pos < input.len() {{\n\
+        "let input = self.input.as_bytes();\n\
+             while pos < input.len() {\n\
                  let mut best_len = 0usize;\n\
                  let mut best_priority = 0u32;\n\
                  let mut best_order = None;\n\
                  let mut best_kind = TokenKind::Eof;\n\
                  let mut best_skip = false;\n\
-                 for spec in &self.specs {{\n\
-                     let matched = match &spec.matcher {{\n\
-                         MatchKind::Literal(value) => {{\n\
-                             if input[pos..].starts_with(value.as_bytes()) {{\n\
+                 for spec in &self.specs {\n\
+                     let matched = match &spec.matcher {\n\
+                         MatchKind::Literal(value) => {\n\
+                             if input[pos..].starts_with(value.as_bytes()) {\n\
                                  Some(value.len())\n\
-                             }} else {{\n\
+                             } else {\n\
                                  None\n\
-                             }}\n\
-                         }}\n\
+                             }\n\
+                         }\n\
                          MatchKind::Dfa(dfa) => match_dfa(dfa, input, pos),\n\
-                     }};\n\
-                     if let Some(len) = matched {{\n\
-                         if len == 0 {{\n\
+                     };\n\
+                     if let Some(len) = matched {\n\
+                         if len == 0 {\n\
                              continue;\n\
-                         }}\n\
+                         }\n\
                          let better = len > best_len\n\
                              || (len == best_len && spec.priority > best_priority)\n\
                              || (len == best_len && spec.priority == best_priority && best_order.map_or(true, |o| spec.order < o));\n\
-                         if better {{\n\
+                         if better {\n\
                              best_len = len;\n\
                              best_priority = spec.priority;\n\
                              best_order = Some(spec.order);\n\
                              best_kind = spec.kind;\n\
                              best_skip = spec.skip;\n\
-                         }}\n\
-                     }}\n\
-                 }}\n\
-                 if best_len == 0 {{\n\
+                         }\n\
+                     }\n\
+                 }\n\
+                 if best_len == 0 {\n\
                      return Err(ParseError::new(\n\
-                         format!(\"unexpected character '{{}}'\", self.input[pos..].chars().next().unwrap_or('\\0')),\n\
+                         format!(\"unexpected character '{}'\", self.input[pos..].chars().next().unwrap_or('\\0')),\n\
                          pos,\n\
                          pos + 1,\n\
                      ));\n\
-                 }}\n\
+                 }\n\
                  let text = &self.input[pos..pos + best_len];\n\
-                 let token = Token {{\n\
+                 let token = Token {\n\
                      kind: best_kind,\n\
                      text,\n\
-                     span: Span {{ start: pos, end: pos + best_len }},\n\
-                 }};\n\
-                 if !best_skip {{\n\
+                     span: Span { start: pos, end: pos + best_len },\n\
+                 };\n\
+                 if !best_skip {\n\
                      tokens.push(token);\n\
-                 }}\n\
+                 }\n\
                  pos += best_len;\n\
-             }}"
-        )
+             }".to_string()
     };
 
     let token_capacity_helper = TOKEN_CAPACITY_HELPER;

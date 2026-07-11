@@ -107,12 +107,12 @@ pub fn generate_node_kind_section(
 
     let mut leaf_arms = String::new();
     for (canonical, variant) in node_kind_map {
-        if let Some(term_id) = canonical.strip_prefix("leaf:") {
-            if let Some(token_variant) = terminal_map.get(term_id) {
-                leaf_arms.push_str(&format!(
-                    "            TokenKind.{token_variant} -> NodeKind.{variant}\n"
-                ));
-            }
+        if let Some(term_id) = canonical.strip_prefix("leaf:")
+            && let Some(token_variant) = terminal_map.get(term_id)
+        {
+            leaf_arms.push_str(&format!(
+                "            TokenKind.{token_variant} -> NodeKind.{variant}\n"
+            ));
         }
     }
 

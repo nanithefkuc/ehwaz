@@ -826,7 +826,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -841,7 +841,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -857,7 +857,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -871,7 +871,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "optional", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -885,7 +885,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("items", "many", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -900,7 +900,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "unknown_kind", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -914,7 +914,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("child", "one", "rule:Test.term")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -928,7 +928,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 

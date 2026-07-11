@@ -273,10 +273,10 @@ pub fn extract_combined_dfa(dfa: &dense::DFA<Vec<u32>>, pattern_count: u32) -> C
         // Only mark the state as accepting if the match consumes the
         // entire representative string.
         let input = Input::new(&representative).anchored(Anchored::Yes);
-        if let Ok(Some(half_match)) = dfa.try_search_fwd(&input) {
-            if half_match.offset() == representative.len() {
-                accept_patterns.push(half_match.pattern().as_u32());
-            }
+        if let Ok(Some(half_match)) = dfa.try_search_fwd(&input)
+            && half_match.offset() == representative.len()
+        {
+            accept_patterns.push(half_match.pattern().as_u32());
         }
     }
     state_accept_offsets.push(accept_patterns.len() as u32);

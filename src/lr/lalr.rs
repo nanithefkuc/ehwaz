@@ -11,9 +11,9 @@
 //! state is the union of all LR(1) states with the same core, and goto
 //! transitions are rebuilt to point at merged states.
 
+use super::LrSymbol;
 use super::bnf::BnfGrammar;
 use super::items::LrItemSets;
-use super::LrSymbol;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The LR(0) core of an item set: the set of (production, dot) pairs,
@@ -28,11 +28,7 @@ impl Core {
     /// Compute the core of an LR(1) item set (drop the lookaheads).
     pub fn from_item_set(set: &super::items::ItemSet) -> Self {
         Self {
-            items: set
-                .items
-                .iter()
-                .map(|i| (i.production, i.dot))
-                .collect(),
+            items: set.items.iter().map(|i| (i.production, i.dot)).collect(),
         }
     }
 }
@@ -44,6 +40,12 @@ pub struct MergedState {
     /// Maps (production, dot) -> set of lookaheads found across all merged
     /// LR(1) states.
     pub items: BTreeMap<(usize, usize), BTreeSet<LrSymbol>>,
+}
+
+impl Default for MergedState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MergedState {
@@ -69,7 +71,7 @@ impl MergedState {
     pub fn merge(&mut self, other: &MergedState) -> bool {
         let mut changed = false;
         for (key, las) in &other.items {
-            let entry = self.items.entry(key.clone()).or_default();
+            let entry = self.items.entry(*key).or_default();
             for la in las {
                 if entry.insert(la.clone()) {
                     changed = true;
@@ -145,15 +147,17 @@ pub fn merge(lr1: LrItemSets) -> MergedStates {
         goto.insert((src, sym.clone()), dst);
     }
 
-    MergedStates { states: merged, goto }
+    MergedStates {
+        states: merged,
+        goto,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::bnf::test_support::{alt, flatten_one_rule, term};
     use super::super::items;
-    use crate::canonical::ir::Expr;
+    use super::*;
 
     #[test]
     fn merged_state_count_le_lr1_state_count() {

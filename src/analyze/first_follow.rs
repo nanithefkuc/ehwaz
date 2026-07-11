@@ -295,82 +295,6 @@ impl Default for FirstFollow {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::canonical::ir::Expr;
-
-    fn terminal(id: &str) -> Expr {
-        Expr::terminal(format!("expr:{id}"), id)
-    }
-
-    fn rule(id: &str) -> Expr {
-        Expr::rule(format!("expr:{id}"), id)
-    }
-
-    #[test]
-    fn first_k_terminal() {
-        let mut ff = FirstFollow::new();
-        let expr = terminal("A");
-        let first = ff.first_k(&expr, 2);
-        assert_eq!(first, BTreeSet::from([vec!["A".to_string()]]));
-    }
-
-    #[test]
-    fn first_k_sequence() {
-        let mut ff = FirstFollow::new();
-        let expr = Expr::sequence("expr:seq", vec![terminal("A"), terminal("B")]);
-        let first = ff.first_k(&expr, 2);
-        assert_eq!(
-            first,
-            BTreeSet::from([vec!["A".to_string(), "B".to_string()]])
-        );
-    }
-
-    #[test]
-    fn first_k_alternative() {
-        let mut ff = FirstFollow::new();
-        let expr = Expr::alternative("expr:alt", vec![terminal("A"), terminal("B")]);
-        let first = ff.first_k(&expr, 1);
-        assert_eq!(
-            first,
-            BTreeSet::from([vec!["A".to_string()], vec!["B".to_string()],])
-        );
-    }
-
-    #[test]
-    fn first_k_truncates_to_k() {
-        let mut ff = FirstFollow::new();
-        let expr = Expr::sequence(
-            "expr:seq",
-            vec![terminal("A"), terminal("B"), terminal("C")],
-        );
-        let first = ff.first_k(&expr, 2);
-        assert_eq!(
-            first,
-            BTreeSet::from([vec!["A".to_string(), "B".to_string()]])
-        );
-    }
-
-    #[test]
-    fn first_k_rule() {
-        let mut ff = FirstFollow::new();
-        ff.compute(&[RuleDef {
-            id: "rule:Test.x".to_string(),
-            uid: None,
-            name: "x".to_string(),
-            expr: terminal("A"),
-            annotations: Vec::new(),
-            fingerprint: String::new(),
-            expect_message: None,
-        }]);
-
-        let expr = rule("rule:Test.x");
-        let first = ff.first_k(&expr, 1);
-        assert_eq!(first, BTreeSet::from([vec!["A".to_string()]]));
-    }
-}
-
 struct ExprFollowUpdater<'a> {
     rule_facts: &'a mut BTreeMap<String, Facts>,
     inherited_follow: BTreeSet<String>,
@@ -558,4 +482,80 @@ fn concat_seqs(left: &[String], right: &[String], k: usize) -> TokenSeq {
         result.push(token.clone());
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::ir::Expr;
+
+    fn terminal(id: &str) -> Expr {
+        Expr::terminal(format!("expr:{id}"), id)
+    }
+
+    fn rule(id: &str) -> Expr {
+        Expr::rule(format!("expr:{id}"), id)
+    }
+
+    #[test]
+    fn first_k_terminal() {
+        let mut ff = FirstFollow::new();
+        let expr = terminal("A");
+        let first = ff.first_k(&expr, 2);
+        assert_eq!(first, BTreeSet::from([vec!["A".to_string()]]));
+    }
+
+    #[test]
+    fn first_k_sequence() {
+        let mut ff = FirstFollow::new();
+        let expr = Expr::sequence("expr:seq", vec![terminal("A"), terminal("B")]);
+        let first = ff.first_k(&expr, 2);
+        assert_eq!(
+            first,
+            BTreeSet::from([vec!["A".to_string(), "B".to_string()]])
+        );
+    }
+
+    #[test]
+    fn first_k_alternative() {
+        let mut ff = FirstFollow::new();
+        let expr = Expr::alternative("expr:alt", vec![terminal("A"), terminal("B")]);
+        let first = ff.first_k(&expr, 1);
+        assert_eq!(
+            first,
+            BTreeSet::from([vec!["A".to_string()], vec!["B".to_string()],])
+        );
+    }
+
+    #[test]
+    fn first_k_truncates_to_k() {
+        let mut ff = FirstFollow::new();
+        let expr = Expr::sequence(
+            "expr:seq",
+            vec![terminal("A"), terminal("B"), terminal("C")],
+        );
+        let first = ff.first_k(&expr, 2);
+        assert_eq!(
+            first,
+            BTreeSet::from([vec!["A".to_string(), "B".to_string()]])
+        );
+    }
+
+    #[test]
+    fn first_k_rule() {
+        let mut ff = FirstFollow::new();
+        ff.compute(&[RuleDef {
+            id: "rule:Test.x".to_string(),
+            uid: None,
+            name: "x".to_string(),
+            expr: terminal("A"),
+            annotations: Vec::new(),
+            fingerprint: String::new(),
+            expect_message: None,
+        }]);
+
+        let expr = rule("rule:Test.x");
+        let first = ff.first_k(&expr, 1);
+        assert_eq!(first, BTreeSet::from([vec!["A".to_string()]]));
+    }
 }

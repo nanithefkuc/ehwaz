@@ -10,8 +10,8 @@ Generated parsers expose a concrete syntax tree (CST), source spans, descriptive
 
 ## Requirements
 
-- Rust toolchain with Cargo (the project uses Rust edition 2024)
-- Java/Kotlin only if you want to compile or run generated Kotlin code
+- Rust stable with Cargo; the minimum supported Rust version is **1.88** (edition 2024)
+- Kotlin/JVM **2.1.21** with JDK **17** is the CI reference pair for generated Kotlin code
 
 ## Quick start
 
@@ -211,7 +211,10 @@ Built-in terminals: `NUMBER`, `INTEGER`, `HEX`, `OCT`, `BIN`, `IDENT`, `STRING_D
 ## Testing and benchmarks
 
 ```sh
-cargo test --workspace --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-targets --locked
+scripts/ci/check-generated.sh
 cargo bench -p ehwaz-bench
 ```
 

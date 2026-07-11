@@ -58,10 +58,10 @@ fn collect_starts(expr: &Expr, starts: &mut BTreeSet<String>, skip: &BTreeSet<St
             if let Some(ref_id) = &expr.ref_id {
                 // Skip references to pratt rules; they don't contribute to
                 // left-recursive cycles in the recursive-descent sense.
-                if let Some(rule_name) = ref_id.rsplit('.').next() {
-                    if skip.contains(rule_name) {
-                        return;
-                    }
+                if let Some(rule_name) = ref_id.rsplit('.').next()
+                    && skip.contains(rule_name)
+                {
+                    return;
                 }
                 starts.insert(ref_id.clone());
             }

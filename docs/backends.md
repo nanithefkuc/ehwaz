@@ -232,7 +232,7 @@ The generated lexer combines terminal patterns into a DFA and uses longest match
 
 ## Current portability constraints
 
-- Rust output requires a compiler supporting edition 2024 when used with the same harness settings as Ehwaz's tests.
-- Kotlin output uses unsigned integer types (`UInt`) and requires a modern Kotlin compiler.
+- Rust output and the compiler use edition 2024; the project MSRV is Rust 1.88.
+- Kotlin output uses unsigned integer types (`UInt`). CI validates it with Kotlin/JVM 2.1.21 and JDK 17, including `kotlinc -Werror`.
 - Generated source has no runtime dependency on the Ehwaz crate.
 - Generated parsers report one error at a time; synchronization/recovery is not yet implemented.

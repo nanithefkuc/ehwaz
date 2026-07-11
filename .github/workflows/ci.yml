@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, v1/main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  quality:
+    name: Linux / fmt and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test-linux:
+    name: Linux / stable / Rust and Kotlin
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      EHWAZ_REQUIRE_KOTLIN: "1"
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17.0.15+6"
+      - name: Install Kotlin 2.1.21
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/JetBrains/kotlin/releases/download/v2.1.21/kotlin-compiler-2.1.21.zip \
+            --output kotlin-compiler.zip
+          mkdir .kotlin
+          unzip -q kotlin-compiler.zip -d .kotlin
+          echo "${PWD}/.kotlin/kotlinc/bin" >> "${GITHUB_PATH}"
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify pinned JVM tools
+        run: |
+          java -version
+          kotlinc -version
+          kotlin -version
+      - run: cargo test --workspace --all-targets --locked
+
+  msrv:
+    name: Linux / Rust 1.88
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.88.0
+      - run: cargo check --workspace --all-targets --locked
+      - name: Generated Rust integration
+        run: cargo test --locked -p ehwaz --test integration_tests rust -- --test-threads=1
+
+  rust-integration:
+    name: ${{ matrix.os }} / stable / generated Rust
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --locked
+      - run: cargo test --locked -p ehwaz --test integration_tests rust -- --test-threads=1
+
+  generated-clean:
+    name: Linux / generated output cleanliness
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17.0.15+6"
+      - name: Install Kotlin 2.1.21
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/JetBrains/kotlin/releases/download/v2.1.21/kotlin-compiler-2.1.21.zip \
+            --output kotlin-compiler.zip
+          mkdir .kotlin
+          unzip -q kotlin-compiler.zip -d .kotlin
+          echo "${PWD}/.kotlin/kotlinc/bin" >> "${GITHUB_PATH}"
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/ci/check-generated.sh

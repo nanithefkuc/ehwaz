@@ -1147,8 +1147,7 @@ impl<'a> Context<'a> {
             let rule_name = rule.name.clone();
 
             // Collect all labels from this rule's expression tree.
-            let mut labels: Vec<(String, String, LabelCardinality, String, Option<Span>)> =
-                Vec::new();
+            let mut labels: Vec<CollectedLabel> = Vec::new();
             collect_labels_from_expr(&rule.expr, &mut labels, LabelCardinality::One);
 
             if labels.is_empty() {
@@ -1158,10 +1157,7 @@ impl<'a> Context<'a> {
             self.doc.ast.annotations_enabled = true;
 
             // Group labels by name.
-            let mut by_name: BTreeMap<
-                String,
-                Vec<(String, LabelCardinality, String, Option<Span>)>,
-            > = BTreeMap::new();
+            let mut by_name: BTreeMap<String, Vec<CollectedLabelOccurrence>> = BTreeMap::new();
             for (name, expr_id, cardinality, element, span) in labels {
                 by_name
                     .entry(name)
@@ -1296,7 +1292,7 @@ impl<'a> Context<'a> {
                 .contains(&term.name.clone().unwrap_or_default())
                 || self
                     .pending_trivia
-                    .contains(&term.id.split('.').last().unwrap_or("").to_string())
+                    .contains(term.id.split('.').next_back().unwrap_or(""))
             {
                 term.trivia = true;
             }
@@ -1535,6 +1531,9 @@ fn literal_id_suffix(value: &str) -> String {
     }
 }
 
+type CollectedLabel = (String, String, LabelCardinality, String, Option<Span>);
+type CollectedLabelOccurrence = (String, LabelCardinality, String, Option<Span>);
+
 /// Cardinality inferred from a labeled expression's shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LabelCardinality {
@@ -1555,11 +1554,7 @@ fn format_label_cardinality(c: LabelCardinality) -> String {
 /// `name: "label"`. For each label, record (label_name, expr_id, cardinality, element_type).
 ///
 /// `context` tracks the cardinality imposed by ancestor `repeat` nodes.
-fn collect_labels_from_expr(
-    expr: &Expr,
-    out: &mut Vec<(String, String, LabelCardinality, String, Option<Span>)>,
-    context: LabelCardinality,
-) {
+fn collect_labels_from_expr(expr: &Expr, out: &mut Vec<CollectedLabel>, context: LabelCardinality) {
     // Determine this node's contribution to cardinality from its own shape.
     let own_cardinality = if expr.kind == "repeat" {
         match (expr.min, expr.max) {
@@ -1576,18 +1571,17 @@ fn collect_labels_from_expr(
 
     if let Some(ann) = &expr.annotation
         && ann.name == "label"
+        && let Some(label_name) = ann.args.first()
     {
-        if let Some(label_name) = ann.args.first() {
-            let body = expr.body.as_deref();
-            let element = infer_label_element(body);
-            out.push((
-                label_name.clone(),
-                expr.id.clone(),
-                effective,
-                element,
-                expr.span.clone(),
-            ));
-        }
+        let body = expr.body.as_deref();
+        let element = infer_label_element(body);
+        out.push((
+            label_name.clone(),
+            expr.id.clone(),
+            effective,
+            element,
+            expr.span.clone(),
+        ));
     }
 
     // Recurse into children. For `repeat` bodies, the node's own cardinality
@@ -2234,10 +2228,10 @@ term = NUMBER
 
         // Walk the expression tree to find the annotation node.
         fn find_op_annotation(expr: &Expr) -> bool {
-            if let Some(ann) = &expr.annotation {
-                if ann.name == "op" {
-                    return true;
-                }
+            if let Some(ann) = &expr.annotation
+                && ann.name == "op"
+            {
+                return true;
             }
             for item in &expr.items {
                 if find_op_annotation(item) {
@@ -2249,10 +2243,10 @@ term = NUMBER
                     return true;
                 }
             }
-            if let Some(body) = &expr.body {
-                if find_op_annotation(body) {
-                    return true;
-                }
+            if let Some(body) = &expr.body
+                && find_op_annotation(body)
+            {
+                return true;
             }
             false
         }
@@ -2283,10 +2277,10 @@ term = NUMBER
 
         // Find the annotation node and check its args.
         fn find_op_args(expr: &Expr) -> Option<Vec<String>> {
-            if let Some(ann) = &expr.annotation {
-                if ann.name == "op" {
-                    return Some(ann.args.clone());
-                }
+            if let Some(ann) = &expr.annotation
+                && ann.name == "op"
+            {
+                return Some(ann.args.clone());
             }
             for item in &expr.items {
                 if let Some(args) = find_op_args(item) {
@@ -2298,10 +2292,10 @@ term = NUMBER
                     return Some(args);
                 }
             }
-            if let Some(body) = &expr.body {
-                if let Some(args) = find_op_args(body) {
-                    return Some(args);
-                }
+            if let Some(body) = &expr.body
+                && let Some(args) = find_op_args(body)
+            {
+                return Some(args);
             }
             None
         }

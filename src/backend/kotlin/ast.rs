@@ -199,6 +199,9 @@ fn generate_cst_to_ast(
         ));
     }
     out.push_str("}\n\n");
+    out.push_str(
+        "private fun <T> requireAstField(value: T?): T = value ?: error(\"missing AST field\")\n\n",
+    );
 
     out.push_str(
         "fun cstToAst(cst: Cst, input: String): AstNode? {\n\
@@ -246,12 +249,11 @@ fn generate_cst_to_ast(
             match field.kind.as_str() {
                 "one" => {
                     out.push_str(&format!(
-                        "            val {field_name}: {field_type} = fields?.get({source_field_literal})?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }} ?: {default}\n",
+                        "            val {field_name}: {field_type} = requireAstField(fields?.get({source_field_literal})?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }})\n",
                         field_name = field_name,
                         source_field_literal = source_field_literal,
                         cap_field = to_pascal_case(field_name),
                         element_pascal = to_pascal_case(&field.element),
-                        default = if field_type.ends_with('?') { "null" } else { "error(\"missing\")" }
                     ));
                 }
                 "optional" => {
@@ -274,21 +276,18 @@ fn generate_cst_to_ast(
                 }
                 _ => {
                     out.push_str(&format!(
-                        "            val {field_name}: {field_type} = fields?.get({source_field_literal})?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }} ?: {default}\n",
+                        "            val {field_name}: {field_type} = requireAstField(fields?.get({source_field_literal})?.firstOrNull()?.let {{ convertChild{cap_field}{element_pascal}(cst, NodeId(it), input) }})\n",
                         field_name = field_name,
                         source_field_literal = source_field_literal,
                         cap_field = to_pascal_case(field_name),
                         element_pascal = to_pascal_case(&field.element),
-                        default = if field_type.ends_with('?') { "null" } else { "error(\"missing\")" }
                     ));
                 }
             }
         }
 
         out.push_str(&format!(
-            "            AstNode.{wrapper_name}({struct_name}(\n",
-            wrapper_name = format!("{struct_name}Wrapper"),
-            struct_name = struct_name
+            "            AstNode.{struct_name}Wrapper({struct_name}(\n"
         ));
         for field in &node.fields {
             out.push_str(&format!(
@@ -602,7 +601,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -617,7 +616,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -634,7 +633,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -648,7 +647,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "optional", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -662,7 +661,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("items", "many", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -677,7 +676,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "unknown_kind", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -691,7 +690,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("child", "one", "rule:Test.term")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 
@@ -705,7 +704,7 @@ mod tests {
             "rule:Test.expr",
             vec![make_field("value", "one", "term:Test.NUMBER")],
         );
-        let nkm = node_kind_map_for(&[node.clone()]);
+        let nkm = node_kind_map_for(std::slice::from_ref(&node));
         let ir = make_ir_with_ast_nodes(vec![node]);
         let section = generate_ast_section(&ir, &nkm);
 

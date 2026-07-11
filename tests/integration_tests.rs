@@ -23,11 +23,16 @@ fn assert_success(output: &std::process::Output, context: &str) {
 }
 
 fn kotlin_available() -> bool {
-    Command::new("kotlinc")
+    let available = Command::new("kotlinc")
         .arg("-version")
         .output()
         .map(|output| output.status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    assert!(
+        available || std::env::var("EHWAZ_REQUIRE_KOTLIN").as_deref() != Ok("1"),
+        "kotlinc is required when EHWAZ_REQUIRE_KOTLIN=1"
+    );
+    available
 }
 
 fn serialize_cst_rust() -> &'static str {

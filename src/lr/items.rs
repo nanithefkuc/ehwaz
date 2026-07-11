@@ -13,8 +13,8 @@
 //!    already present, add as a new state.
 //! 3. Repeat until no new states appear.
 
-use super::bnf::BnfGrammar;
 use super::LrSymbol;
+use super::bnf::BnfGrammar;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An LR(1) item: production index, dot position, and 1-token lookahead.
@@ -210,10 +210,10 @@ fn closure(set: &mut ItemSet, grammar: &BnfGrammar) {
 fn goto_of(set: &ItemSet, symbol: &LrSymbol, grammar: &BnfGrammar) -> ItemSet {
     let mut next = ItemSet::new();
     for item in &set.items {
-        if item.symbol_after_dot(grammar) == Some(symbol) {
-            if let Some(advanced) = item.advance() {
-                next.insert(advanced);
-            }
+        if item.symbol_after_dot(grammar) == Some(symbol)
+            && let Some(advanced) = item.advance()
+        {
+            next.insert(advanced);
         }
     }
     closure(&mut next, grammar);
@@ -348,7 +348,9 @@ fn compute_nullable(grammar: &BnfGrammar) -> BTreeSet<String> {
 pub fn symbol_index(grammar: &BnfGrammar, symbol: &LrSymbol) -> Option<usize> {
     match symbol {
         LrSymbol::Nonterminal { id } => grammar.nonterminal_index(id),
-        LrSymbol::Terminal { id } => grammar.terminal_index(id).map(|i| i + grammar.nonterminals.len()),
+        LrSymbol::Terminal { id } => grammar
+            .terminal_index(id)
+            .map(|i| i + grammar.nonterminals.len()),
         LrSymbol::Eof => Some(grammar.nonterminals.len() + grammar.terminals.len()),
     }
 }
@@ -356,8 +358,8 @@ pub fn symbol_index(grammar: &BnfGrammar, symbol: &LrSymbol) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #![allow(unused_imports)]
-    use super::*;
     use super::super::bnf::test_support::{alt, flatten_one_rule, rule, seq, term};
+    use super::*;
     use crate::canonical::ir::Expr;
 
     use super::super::bnf::Production;
@@ -382,16 +384,23 @@ mod tests {
         assert_eq!(sets.states.len(), 4);
         // State 0 has both A->·x,$ and A->·y,$ in its closure.
         let s0 = &sets.states[0];
-        assert!(s0.items.iter().any(|i| i.dot == 0 && i.lookahead == LrSymbol::Eof));
+        assert!(
+            s0.items
+                .iter()
+                .any(|i| i.dot == 0 && i.lookahead == LrSymbol::Eof)
+        );
     }
 
     #[test]
     fn left_recursive_grammar_does_not_loop() {
         // A -> A x | x   (left recursive)
-        let g = flatten_one_rule("A", alt(vec![
-            seq(vec![rule("rule:Test.A"), term("term:Test.x")]),
-            term("term:Test.x"),
-        ]));
+        let g = flatten_one_rule(
+            "A",
+            alt(vec![
+                seq(vec![rule("rule:Test.A"), term("term:Test.x")]),
+                term("term:Test.x"),
+            ]),
+        );
         let sets = build(&g);
         assert!(sets.states.len() >= 3);
     }
@@ -420,6 +429,9 @@ mod tests {
 
         let first = first_of_sequence(&g, &[LrSymbol::nonterminal("rule:Test.B")], &LrSymbol::Eof);
         assert!(first.contains(&LrSymbol::terminal("term:Test.y")));
-        assert!(!first.contains(&LrSymbol::Eof), "B is non-nullable, $ shouldn't appear");
+        assert!(
+            !first.contains(&LrSymbol::Eof),
+            "B is non-nullable, $ shouldn't appear"
+        );
     }
 }

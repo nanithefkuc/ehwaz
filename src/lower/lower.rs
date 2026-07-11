@@ -126,26 +126,26 @@ fn lower_rule(
     // Pratt-marked rules are lowered as a single `pratt` op that references
     // the atom rule. The backend generates a precedence-climbing loop from
     // the operator table in `ir.ast.op_groups`.
-    if ir.ast.pratt_rules.contains(&rule.name) {
-        if let Some(atom_rule_id) = extract_pratt_atom_rule(&rule.expr) {
-            let is_inlined = ir.ast.inlined_rules.contains(&rule.name);
-            let mut body = Vec::new();
-            if !is_inlined {
-                body.push(ParserOp::start_node(rule.name.clone()));
-            }
-            body.push(ParserOp {
-                op: "pratt".to_string(),
-                rule: Some(atom_rule_id),
-                ..Default::default()
-            });
-            if !is_inlined {
-                body.push(ParserOp::finish_node());
-            }
-            return body;
+    if ir.ast.pratt_rules.contains(&rule.name)
+        && let Some(atom_rule_id) = extract_pratt_atom_rule(&rule.expr)
+    {
+        let is_inlined = ir.ast.inlined_rules.contains(&rule.name);
+        let mut body = Vec::new();
+        if !is_inlined {
+            body.push(ParserOp::start_node(rule.name.clone()));
         }
-        // Malformed pratt rule (no recognizable atom): fall through to normal
-        // lowering. The analyzer should have warned, but we don't panic here.
+        body.push(ParserOp {
+            op: "pratt".to_string(),
+            rule: Some(atom_rule_id),
+            ..Default::default()
+        });
+        if !is_inlined {
+            body.push(ParserOp::finish_node());
+        }
+        return body;
     }
+    // Malformed pratt rule (no recognizable atom): fall through to normal
+    // lowering. The analyzer should have warned, but we don't panic here.
 
     let mut body_ops = lower_expr(&rule.expr, decision_map, ir);
     if body_ops.is_empty() {
@@ -202,10 +202,8 @@ fn extract_pratt_atom_rule(expr: &Expr) -> Option<String> {
 /// This ensures custom diagnostics apply to parse failures within (or at the top of) the annotated rule.
 fn override_error_messages(mut ops: Vec<ParserOp>, msg: &str) -> Vec<ParserOp> {
     for op in &mut ops {
-        if op.op == "error" || op.op == "choice" {
-            if op.message.is_some() {
-                op.message = Some(msg.to_string());
-            }
+        if (op.op == "error" || op.op == "choice") && op.message.is_some() {
+            op.message = Some(msg.to_string());
         }
         for arm in &mut op.arms {
             arm.do_ops = override_error_messages(std::mem::take(&mut arm.do_ops), msg);
@@ -482,10 +480,10 @@ fn collapse_adjacent_cst_nodes(units: &mut Vec<ParserUnit>, ast: &Ast) {
             // AST guard: a callee with an AST node carrying fields would lose
             // those fields when its `start_node`/`finish_node` wrapper is
             // replaced by the caller's, so skip it.
-            if let Some(node) = ast.nodes.iter().find(|n| &n.source_rule == callee_rule_id) {
-                if !node.fields.is_empty() {
-                    continue;
-                }
+            if let Some(node) = ast.nodes.iter().find(|n| &n.source_rule == callee_rule_id)
+                && !node.fields.is_empty()
+            {
+                continue;
             }
 
             collapse = Some((caller_idx, callee_idx));
@@ -520,10 +518,10 @@ fn build_incoming_call_counts(units: &[ParserUnit]) -> BTreeMap<String, usize> {
 
 fn count_calls_in_ops(ops: &[ParserOp], counts: &mut BTreeMap<String, usize>) {
     for op in ops {
-        if op.op == "call" {
-            if let Some(rule_id) = &op.rule {
-                *counts.entry(rule_id.clone()).or_insert(0) += 1;
-            }
+        if op.op == "call"
+            && let Some(rule_id) = &op.rule
+        {
+            *counts.entry(rule_id.clone()).or_insert(0) += 1;
         }
 
         for arm in &op.arms {
@@ -605,10 +603,10 @@ fn inline_trivial_rules(units: &mut Vec<ParserUnit>, ast: &mut Ast) {
             // AST guard: a callee with an AST node carrying fields would lose
             // those fields when its `start_node`/`finish_node` wrapper is
             // dropped, so skip it.
-            if let Some(node) = ast.nodes.iter().find(|n| n.source_rule == callee_rule_id) {
-                if !node.fields.is_empty() {
-                    continue;
-                }
+            if let Some(node) = ast.nodes.iter().find(|n| n.source_rule == callee_rule_id)
+                && !node.fields.is_empty()
+            {
+                continue;
             }
 
             // Find the sole caller. A caller is any unit whose body contains a

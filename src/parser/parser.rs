@@ -212,8 +212,8 @@ impl Parser {
         // Optional ", assoc"
         let assoc = if self.at(TokenKind::Comma) {
             self.advance();
-            let a = self.consume_ident_text()?.text;
-            a
+
+            self.consume_ident_text()?.text
         } else {
             "left".to_string()
         };
@@ -1442,7 +1442,10 @@ term = NUMBER
                 assert_eq!(groups[0].mappings.len(), 2);
                 assert_eq!(groups[0].mappings[0].binding_power, None);
                 assert_eq!(groups[0].mappings[1].binding_power, Some(3));
-                assert_eq!(groups[0].mappings[1].associativity.as_deref(), Some("right"));
+                assert_eq!(
+                    groups[0].mappings[1].associativity.as_deref(),
+                    Some("right")
+                );
             }
             _ => panic!("expected OpBlock"),
         }
