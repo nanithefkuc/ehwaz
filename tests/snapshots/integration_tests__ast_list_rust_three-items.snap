@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-listNode(listNode { items: ["1", "2", "3"] })

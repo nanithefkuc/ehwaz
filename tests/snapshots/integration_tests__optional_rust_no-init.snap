@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-{"kind":"decl","children":[{"kind":"term:Optional.IDENT","text":"x"}]}

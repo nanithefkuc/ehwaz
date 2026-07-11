@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+mixed.cst={"kind":"expr","children":[{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"2"}]},{"kind":"term:PrattExpr._lit_x74cd9ef9","text":"^"},{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"3"}]},{"kind":"term:PrattExpr._lit_x74cd9ef9","text":"^"},{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"2"}]},{"kind":"term:PrattExpr._lit_plus","text":"+"},{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"4"}]},{"kind":"term:PrattExpr._lit_star","text":"*"},{"kind":"primary","children":[{"kind":"term:PrattExpr._lit_lparen","text":"("},{"kind":"expr","children":[{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"5"}]},{"kind":"term:PrattExpr._lit_minus","text":"-"},{"kind":"primary","children":[{"kind":"term:PrattExpr.NUMBER","text":"1"}]}]},{"kind":"term:PrattExpr._lit_rparen","text":")"}]}]}

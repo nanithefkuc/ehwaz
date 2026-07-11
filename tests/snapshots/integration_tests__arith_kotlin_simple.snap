@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-{"kind":"expr","children":[{"kind":"term","children":[{"kind":"factor","children":[{"kind":"term:Arith.NUMBER","text":"1"}]}]},{"kind":"term:Arith._lit_plus","text":"+"},{"kind":"term","children":[{"kind":"factor","children":[{"kind":"term:Arith.NUMBER","text":"2"}]},{"kind":"term:Arith._lit_star","text":"*"},{"kind":"factor","children":[{"kind":"term:Arith.NUMBER","text":"3"}]}]}]}

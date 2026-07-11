@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-declNode(declNode { init: None, name: "x" })

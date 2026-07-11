@@ -1,166 +1,227 @@
 # Ehwaz
 
-Ehwaz is a parser generator that compiles `.ehwaz` grammar files into generated lexer/parser code. It supports **Rust** and **Kotlin** targets and produces recursive-descent parsers from an EBNF-like grammar language.
+Ehwaz compiles an EBNF-like `.ehwaz` grammar into a self-contained lexer and parser for **Rust** or **Kotlin**. It supports three parsing strategies:
 
-## Quick Start
+- **LL(k)** recursive descent (the default)
+- **Pratt parsing** for expression rules with operator precedence
+- **LALR(1)** table-driven parsing, including left-recursive grammars and precedence-based conflict resolution
+
+Generated parsers expose a concrete syntax tree (CST), source spans, descriptive parse errors, and typed AST conversion for labeled LL grammars.
+
+## Requirements
+
+- Rust toolchain with Cargo (the project uses Rust edition 2024)
+- Java/Kotlin only if you want to compile or run generated Kotlin code
+
+## Quick start
+
+From the repository root:
 
 ```sh
-# Build
 cargo build
-
-# Generate a parser from a grammar
-cargo run -- tests/fixtures/arith.ehwaz --out-dir out
-
-# Use the generated parser in your Rust project
+cargo run -- tests/fixtures/language.ehwaz --out-dir generated --target rust
 ```
 
-The generated output includes a complete lexer (DFA-based), a CST, an AST, and a recursive-descent parser — all in a single file.
+Successful generation creates:
 
-## CLI Usage
-
-```
-ehwazc <input.ehwaz> [OPTIONS]
-```
-
-| Flag | Description |
-|------|-------------|
-| `--target <rust\|kotlin>` | Target language (default: `rust`) |
-| `--out-dir <dir>` | Output directory (default: `.`) |
-| `--lib` | Treat grammar as a library — no top-level `parse()` entry point |
-| `--entry <rule>` | Override the parser entry point rule |
-| `--emit-ir` | Accepted for compatibility; `ir.json` is always emitted |
-| `--package <name>` | Kotlin package name (default: `com.ehwaz.generated`) |
-| `--keep-trivia` | Keep `@trivia` terminals in the generated AST |
-| `--skip-passes C,A,L` | Skip optimization pass groups (hidden, for profiling) |
-
-### Examples
-
-```sh
-# Generate a Rust parser with default entry point
-cargo run -- tests/fixtures/json.ehwaz --out-dir out
-
-# Generate as a library (no parse() entry point)
-cargo run -- tests/fixtures/std.ehwaz --out-dir out --lib
-
-# Override the entry rule
-cargo run -- tests/fixtures/json.ehwaz --out-dir out --entry pair
-
-# Generate Kotlin code
-cargo run -- tests/fixtures/arith.ehwaz --target kotlin --out-dir out --package com.example.parser
+```text
+generated/
+├── parser.rs       # Parser.kt for --target kotlin
+├── ir.json         # analyzed and lowered intermediate representation
+└── manifest.json   # target, version, and generated-region hashes
 ```
 
-`--lib` and `--entry` are mutually exclusive.
+Use the generated Rust parser:
 
-## Generated Output
+```rust
+mod generated {
+    include!("generated/parser.rs");
+}
 
-The output directory contains:
+fn main() {
+    let input = "let answer: int = 42;";
+    let mut parser = generated::Parser::from_source(input).expect("lexing failed");
+    let cst = parser.parse().expect("parsing failed");
 
-| File | Description |
-|------|-------------|
-| `parser.rs` / `Parser.kt` | Generated source: tokens, lexer (DFA-based), CST, AST, and recursive-descent parser |
-| `ir.json` | Lowered IR in JSON — a complete, self-contained representation of the grammar |
-| `manifest.json` | Generation manifest with SHA-256 hashes for each generated region and the IR |
+    println!("root: {}", cst.kind(cst.root()).as_str());
+    if let Some(ast) = generated::cst_to_ast(&cst) {
+        println!("{ast:#?}");
+    }
+}
+```
 
-## Grammar Language (`.ehwaz`)
+`Parser::from_source` can fail during lexing; `Parser::parse` can fail with a `ParseError` containing a message and byte span. Keep the input string alive as long as the Rust parser/CST because generated tokens borrow it.
 
-A `.ehwaz` file is an EBNF-like grammar with directives and annotations:
+## A complete grammar
 
 ```ehwaz
-%grammar Arith
-%start expr
+%grammar Language
+%start module
 %skip WHITESPACE
+%skip COMMENT_SL
 
 @import std.NUMBER
+@import std.IDENT
 @import std.WHITESPACE
+@import std.COMMENT_SL
 
-expr   = term (("+" | "-") term)*
-term   = factor (("*" | "/") factor)*
-factor = NUMBER | "(" expr ")"
+module = declarations:declaration declarations:declaration*
+
+declaration = "let" name:IDENT
+              (":" annotation:IDENT)?
+              ("=" value:NUMBER)?
+              ";"
 ```
+
+Conventions:
+
+- lowercase names define parser rules;
+- UPPERCASE names define or reference terminals;
+- string literals create exact-match terminals;
+- labels such as `name:IDENT` become AST fields;
+- `?`, `*`, and `+` mean optional, zero-or-more, and one-or-more;
+- newlines normally terminate declarations, while explicit `;` is also accepted.
+
+## Choosing a parser strategy
+
+### LL(k): default
+
+Use LL for ordinary predictive grammars. If `%type` is omitted, Ehwaz starts at LL(1) and automatically tries lookahead up to LL(4). An explicit `%type LL(k)` fixes the requested lookahead at exactly `k`.
+
+```ehwaz
+%type LL(1)
+value = NUMBER | IDENT | "(" value ")"
+```
+
+LL grammars must not be left-recursive. Factor precedence into rules or use Pratt/LALR.
+
+### Pratt: expressions inside an LL grammar
+
+Use `@pratt` with `%op` when most of the grammar is predictive but one expression rule needs precedence and associativity.
+
+```ehwaz
+%op {
+  infix(1, left)  { "+": Add, "-": Sub }
+  infix(2, left)  { "*": Mul, "/": Div }
+  infix(3, right) { "^": Pow }
+}
+
+@pratt expr
+expr = primary (("+" | "-" | "*" | "/" | "^") primary)*
+primary = NUMBER | "(" expr ")"
+```
+
+The Pratt rule must have the shape `atom (operator atom)*`.
+
+### LALR(1): left recursion and grammar-wide precedence
+
+Use `%type LALR` for table-driven parsing. LALR lookahead is always one token.
+
+```ehwaz
+%type LALR
+%op {
+  infix(1, left) { "+": Add }
+  infix(2, left) { "*": Mul }
+}
+
+expr = expr "+" expr
+     | expr "*" expr
+     | "(" expr ")"
+     | NUMBER
+```
+
+`%op` resolves shift/reduce conflicts using the rightmost terminal in a production and the declared associativity. Unresolved shift/reduce or reduce/reduce conflicts stop generation with diagnostics. `@pratt` cannot be combined with `%type LALR`.
+
+## CLI
+
+```text
+ehwaz <INPUT> [OPTIONS]
+```
+
+When working from this repository, replace `ehwaz` with `cargo run --`.
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `--target rust\|kotlin` | `rust` | Generated language |
+| `--out-dir <DIR>` | `.` | Output directory (created if necessary) |
+| `--entry <RULE>` | `%start` | Override the generated `parse()` entry rule |
+| `--lib` | off | Generate without a top-level `parse()` entry |
+| `--package <NAME>` | `com.ehwaz.generated` | Kotlin package |
+| `--keep-trivia` | off | Include `@trivia` terminals in AST handling |
+| `--emit-ir` | — | Compatibility no-op; `ir.json` is always emitted |
+
+`--lib` and `--entry` are mutually exclusive. If neither `%start` nor `--entry` is present, generation succeeds with a warning but no top-level `parse()` method.
+
+Examples:
+
+```sh
+# Rust LL parser
+cargo run -- tests/fixtures/json.ehwaz --out-dir generated/json
+
+# Kotlin parser
+cargo run -- tests/fixtures/language.ehwaz \
+  --target kotlin \
+  --package com.example.language \
+  --out-dir generated/kotlin
+
+# LALR parser
+cargo run -- tests/fixtures/lalr-prec-expr.ehwaz --out-dir generated/lalr
+
+# Generate a grammar library without parse()
+cargo run -- tests/fixtures/std.ehwaz --lib --out-dir generated/std
+```
+
+## Grammar reference at a glance
 
 ### Directives
 
 | Directive | Purpose |
-|-----------|---------|
-| `%grammar <Name>` | Declare the grammar name (required) |
-| `%start <rule>` | Set the parser entry point |
-| `%skip <TERMINAL>` | Mark a terminal as skipped whitespace |
-| `%version <N>` | Grammar version number |
-| `%type LL(<k>)` | Declare parser type and lookahead |
-| `%op { name = [...] }` | Declare operator groups with binding power and associativity for Pratt parsing |
+|---|---|
+| `%grammar Name` | Required grammar namespace |
+| `%start rule` | Default parse entry |
+| `%type LL(k)` / `%type LALR` | Parser strategy |
+| `%skip TERMINAL` | Remove matching tokens before parsing |
+| `%version N` | Grammar version metadata |
+| `%op { ... }` | Operator mapping, precedence, and associativity |
 
-### Annotations
+### Common annotations
 
 | Annotation | Purpose |
-|------------|---------|
-| `@import std.<TERMINAL>` | Import a built-in terminal definition |
-| `@import "<file>"` | Include another `.ehwaz` file |
-| `@inline <rule>` | Suppress CST node wrapping for a rule |
-| `@expect <rule> "msg"` | Custom parse-failure message |
-| `@node <rule> Name` | Declare an AST node type for a rule |
-| `@field <rule> { ... }` | Override AST field declarations |
-| `@trivia <TERMINAL>` | Keep terminal in CST but exclude from AST by default |
-| `@list <rule> { separator, allowTrailing }` | Declare a list pattern |
-| `@pratt <rule>` | Lower the rule as a Pratt (precedence-climbing) parser |
-| `@since(<N>)` / `@deprecated(<N>)` | Version tracking on terminals |
+|---|---|
+| `@import std.NAME` | Import a built-in terminal |
+| `@import "file.ehwaz"` | Import another grammar file |
+| `@inline rule` | Inline a wrapper rule in the CST |
+| `@expect rule "message"` | Customize an LL rule failure message |
+| `@node`, `@field` | Customize generated AST metadata |
+| `@trivia TERMINAL` | Preserve a token in CST while treating it as trivia |
+| `@list rule { ... }` | Declare list metadata |
+| `@pratt rule` | Select Pratt lowering for one LL rule |
+| `@since(N)`, `@deprecated(N)` | Version metadata |
 
-### Expressions
+Built-in terminals: `NUMBER`, `INTEGER`, `HEX`, `OCT`, `BIN`, `IDENT`, `STRING_DQ`, `STRING_SQ`, `WHITESPACE`, `NEWLINE`, `WS_INLINE`, `COMMENT_SL`, and `COMMENT_ML`.
 
-| Form | Meaning |
-|------|---------|
-| `a b c` | Sequence |
-| `a \| b` | Alternative |
-| `a?` | Optional (0 or 1) |
-| `a*` | Zero or more |
-| `a+` | One or more |
-| `"literal"` | String literal terminal |
-| `/regex/` | Regex terminal |
-| `name:expr` | Labeled sub-expression (field binding) |
-| `expr@op` | Operator annotation |
-| `UPPERCASE` | Named terminal reference |
+## Current limitations
 
-### Built-in Standard Terminals (`std`)
+- Generated parsers are fail-fast; they return the first lexer or parser error and do not recover to report multiple source errors.
+- LL rules cannot be left-recursive unless the expression is handled through the supported Pratt shape.
+- LALR currently has CST parity with LL, but labeled AST field capture is not yet equivalent to the LL backend.
+- Typed AST inference works best when a label has one consistent target type/cardinality. Use explicit AST annotations for more complex shapes.
+- The regex compiler does not support Unicode word-boundary assertions (`\b` and `\B`).
 
-The standard library provides these pre-defined terminals:
-
-`NUMBER`, `INTEGER`, `HEX`, `OCT`, `BIN`, `IDENT`, `STRING_DQ`, `STRING_SQ`, `WHITESPACE`, `NEWLINE`, `WS_INLINE`, `COMMENT_SL`, `COMMENT_ML`
-
-## Pipeline Architecture
-
-```
-Source (.ehwaz)
-  │
-  ▼
-Lexer ──► Parser ──► Surface IR
-                        │
-                        ▼
-                   Canonicalizer ──► Canonical IR (ir.json)
-                        │
-                        ▼
-                     Analyzer ──► Analyzed IR (FIRST/FOLLOW, decisions, diagnostics)
-                        │
-                        ▼
-                     Lowerer ──► Executable Parser IR
-                        │
-                        ▼
-               Backend (Rust / Kotlin)
-                        │
-                        ▼
-            Generated Code (parser.rs / Parser.kt)
-```
-
-## Testing
+## Testing and benchmarks
 
 ```sh
-cargo test
+cargo test --workspace --all-targets
+cargo bench -p ehwaz-bench
 ```
 
-Integration tests compile and run generated parsers against fixture grammars and payload inputs.
+Integration tests generate, compile, and execute Rust and Kotlin parsers for representative LL/AST, JSON, Pratt, and LALR grammars.
 
 ## Documentation
 
-- [Schema Grammar Reference](docs/schema-grammar.md) — full `.ehwaz` language specification
-- [Pipeline & Architecture](docs/overview.md) — compiler pipeline and module architecture
-- [IR Specification](docs/ir.md) — Canonical IR JSON format
-- [Backends](docs/backends.md) — code generation details for Rust and Kotlin
-- [CLI Reference](docs/cli.md) — full command-line interface reference
+- [Grammar reference](docs/schema-grammar.md)
+- [CLI reference](docs/cli.md)
+- [Generated backends and APIs](docs/backends.md)
+- [Pipeline and architecture](docs/overview.md)
+- [IR specification](docs/ir.md)
+- [State review and roadmap](docs/roadmap.md)
