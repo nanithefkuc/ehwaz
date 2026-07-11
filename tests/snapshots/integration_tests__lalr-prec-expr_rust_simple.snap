@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-{"kind":"expr","children":[{"kind":"expr","children":[{"kind":"term:LalrPrecExpr.NUMBER","text":"1"}]},{"kind":"term:LalrPrecExpr._lit_plus","text":"+"},{"kind":"expr","children":[{"kind":"expr","children":[{"kind":"term:LalrPrecExpr.NUMBER","text":"2"}]},{"kind":"term:LalrPrecExpr._lit_star","text":"*"},{"kind":"expr","children":[{"kind":"term:LalrPrecExpr.NUMBER","text":"3"}]}]}]}

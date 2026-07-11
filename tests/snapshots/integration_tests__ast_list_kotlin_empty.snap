@@ -1,5 +1,0 @@
----
-source: tests/integration_tests.rs
-expression: output
----
-listNodeWrapper(node=listNode(items=[]))

@@ -1216,28 +1216,9 @@ fn emit_optional_op(
         .first()
         .map(|arm| arm.when.clone())
         .unwrap_or_else(|| op.when.clone());
-    let decision_k = when
-        .iter()
-        .map(|t| t.len())
-        .max()
-        .unwrap_or(0)
-        .min(lookahead_k);
-    let cache_decl = if decision_k == 0 {
-        String::new()
-    } else if decision_k == 1 {
-        "        val __k = peekKind()\n".to_string()
-    } else {
-        let mut ds = String::new();
-        for o in 0..decision_k {
-            ds.push_str(&format!("        val __k{} = peekKindAt({})\n", o, o));
-        }
-        ds
-    };
-    let condition = if decision_k > 0 {
-        lookahead_condition_with(&when, terminal_map, lookahead_k, true)
-    } else {
-        lookahead_condition(&when, terminal_map, lookahead_k)
-    };
+    // Keep optional lookahead inline. Kotlin does not allow adjacent parser
+    // decisions to redeclare the same cached local in one function scope.
+    let condition = lookahead_condition(&when, terminal_map, lookahead_k);
     let body = if let Some(arm) = op.arms.first() {
         emit_ops(
             &arm.do_ops,
@@ -1255,11 +1236,7 @@ fn emit_optional_op(
     } else {
         format!("        if ({condition}) {{\n{body}        }}\n")
     };
-    if cache_decl.is_empty() {
-        if_code
-    } else {
-        format!("{}{}", cache_decl, if_code)
-    }
+    if_code
 }
 
 /// Emit a while loop for a repeat op with optional min/max constraints.
@@ -2004,13 +1981,19 @@ mod tests {
     }
 
     #[test]
-    fn emit_optional_op_handles_empty_body() {
-        let op = ParserOp::optional("decision:Test.x", vec![], vec![]);
-        let map = std::collections::BTreeMap::new();
+    fn emit_optional_op_keeps_lookahead_inline() {
+        let op = ParserOp::optional(
+            "decision:Test.x",
+            vec![vec!["term:Test.A".to_string()]],
+            vec![],
+        );
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("term:Test.A".to_string(), "A".to_string());
         let rule_map = std::collections::BTreeMap::new();
         let node_kind_map = std::collections::BTreeMap::new();
         let result = emit_optional_op(&op, &map, &node_kind_map, &rule_map, 1);
-        assert!(result.contains("if"));
+        assert!(result.contains("if (peekKind() in setOf(TokenKind.A))"));
+        assert!(!result.contains("val __k"));
     }
 
     #[test]

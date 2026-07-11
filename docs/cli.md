@@ -1,209 +1,147 @@
-# CLI Reference
+# CLI reference
 
-Complete command-line interface reference for `ehwazc`, the Ehwaz parser generator compiler.
+The Cargo binary is `ehwaz`. From a source checkout, invoke the same CLI with `cargo run --`:
 
-## Synopsis
-
+```text
+ehwaz [OPTIONS] <INPUT>
+cargo run -- [OPTIONS] <INPUT>
 ```
-ehwazc <input.ehwaz> [OPTIONS]
-```
 
-## Arguments
-
-| Argument | Required | Description |
-|----------|----------|-------------|
-| `<input.ehwaz>` | Yes | Path to the `.ehwaz` grammar file to compile |
+`INPUT` must be an existing `.ehwaz` grammar file.
 
 ## Options
 
-### `--target <rust|kotlin>`
+| Option | Default | Description |
+|---|---|---|
+| `--target <rust|kotlin>` | `rust` | Generated language |
+| `--out-dir <DIR>` | `.` | Output directory; created when missing |
+| `--entry <RULE>` | grammar `%start` | Override the top-level parser entry |
+| `--lib` | off | Omit the top-level `parse()` method |
+| `--package <NAME>` | `com.ehwaz.generated` | Kotlin package name |
+| `--keep-trivia` | off | Include `@trivia` terminals in AST handling |
+| `--emit-ir` | — | Compatibility no-op; `ir.json` is always emitted |
+| `-h`, `--help` | — | Print built-in help |
 
-Target language for generated code.
-
-- **Default:** `rust`
-- **Values:** `rust`, `kotlin`
-
-```sh
-ehwazc grammar.ehwaz --target rust
-ehwazc grammar.ehwaz --target kotlin
-```
-
-### `--out-dir <dir>`
-
-Output directory for generated files.
-
-- **Default:** `.` (current directory)
+### Target
 
 ```sh
-ehwazc grammar.ehwaz --out-dir out
-ehwazc grammar.ehwaz --out-dir gen/parser
+cargo run -- tests/fixtures/json.ehwaz --target rust --out-dir generated/json
+cargo run -- tests/fixtures/json.ehwaz --target kotlin --out-dir generated/json-kotlin
 ```
 
-The directory is created if it does not exist.
+Only lowercase `rust` and `kotlin` are accepted.
 
-### `--lib`
+### Entry point
 
-Treat the input grammar as a library. No top-level `parse()` entry point is generated. This is useful for grammars that only define terminals and rules for import by other grammars.
+Without `--entry`, Ehwaz uses `%start`:
+
+```ehwaz
+%grammar Json
+%start value
+```
+
+Override it with either a short rule name or a fully qualified rule ID:
 
 ```sh
-ehwazc std.ehwaz --lib --out-dir out
+cargo run -- tests/fixtures/json.ehwaz --entry pair --out-dir generated/pair
+cargo run -- tests/fixtures/json.ehwaz --entry rule:Json.pair --out-dir generated/pair
 ```
 
-Cannot be used together with `--entry`.
-
-### `--entry <rule>`
-
-Override the parser entry point rule. By default, the entry point is taken from `%start` in the grammar.
-
-The rule can be specified as a short name or a fully-qualified ID:
-
-```sh
-# Short name
-ehwazc json.ehwaz --entry pair
-
-# Full ID
-ehwazc json.ehwaz --entry rule:Json.pair
-```
-
-If `%start` is missing and `--entry` is not provided, a warning is emitted and only lexer/symbol artifacts are generated without a `parse()` entry point.
-
-Cannot be used together with `--lib`.
-
-### `--package <name>`
-
-Kotlin package name for generated code. Only meaningful with `--target kotlin`.
-
-- **Default:** `com.ehwaz.generated`
-
-```sh
-ehwazc grammar.ehwaz --target kotlin --package com.example.parser
-```
-
-### `--keep-trivia`
-
-Keep `@trivia` terminals in the generated AST (they are always kept in the CST). By default, trivia terminals (e.g., comments, whitespace marked with `@trivia`) are excluded from the AST. Use this flag to include them, which is useful for linters, formatters, and LSPs that need to preserve comments and whitespace in the semantic tree.
-
-```sh
-ehwazc grammar.ehwaz --keep-trivia
-```
-
-### `--emit-ir`
-
-Accepted for backward compatibility. `ir.json` is always emitted regardless of this flag.
-
-```sh
-ehwazc grammar.ehwaz --emit-ir  # no-op; ir.json is always emitted
-```
-
-### `--skip-passes <passes>`
-
-Skip specific optimization pass groups. **Hidden flag** intended for per-pass performance profiling.
-
-- **Format:** Comma-separated uppercase letters: `C`, `A`, `L`
-- **C:** Skip canonicalizer passes (C1–C4)
-- **A:** Skip analyzer passes (A1–A5)
-- **L:** Skip lowerer passes (L1–L4)
-
-```sh
-# Skip analyzer passes only
-ehwazc grammar.ehwaz --skip-passes A
-
-# Skip all passes
-ehwazc grammar.ehwaz --skip-passes C,A,L
-```
-
-## Exit Codes
-
-| Code | Meaning |
-|------|---------|
-| 0 | Success |
-| 1 | Error (any failure) |
-
-## Validation Errors
-
-`ehwazc` validates CLI arguments before running the pipeline:
-
-| Error | Cause |
-|-------|-------|
-| `Input file does not exist: <path>` | The input file path is not found |
-| `Unsupported target '<target>'. Supported targets: rust, kotlin` | `--target` is not `rust` or `kotlin` |
-| `--lib cannot be used together with --entry` | Both `--lib` and `--entry` were provided |
-
-## Pipeline Errors
-
-Errors during compilation are reported to stderr with context:
-
-```
-Error: analysis failed with diagnostics:
-- LL(1) conflict: multiple alternatives can start with the same token.
-- Left-recursive cycle detected: expr -> term -> factor -> expr
-```
-
-### Warnings
-
-Warnings are emitted to stderr but do not abort the pipeline:
-
-```
-warning: grammar has no %start rule and --lib was not provided; generating lexer/symbols without top-level parser entry point
-```
-
-## Environment
-
-`ehwazc` does not use any environment variables. All configuration is through CLI arguments and the grammar file itself.
-
-## Examples
-
-### Basic usage
-
-```sh
-# Generate a Rust parser
-ehwazc grammar.ehwaz --out-dir out
-
-# The generated file is at out/parser.rs
-```
+If no `%start` or `--entry` exists, generation succeeds with a warning and the output has no top-level `parse()` method.
 
 ### Library mode
 
-```sh
-# Define terminals for reuse
-ehwazc tokens.ehwaz --lib --out-dir out
-
-# Import in another grammar
-# tokens.ehwaz:  %grammar Tokens
-# main.ehwaz:    @import "tokens.ehwaz"
-```
-
-### Kotlin target
+`--lib` intentionally omits `parse()` and is useful for terminal/rule libraries:
 
 ```sh
-ehwazc grammar.ehwaz --target kotlin --out-dir gen --package com.myapp.parser
-
-# Generated file: gen/Parser.kt
-# Package: com.myapp.parser
+cargo run -- tests/fixtures/std.ehwaz --lib --out-dir generated/std
 ```
 
-### Entry point override
+`--lib` and `--entry` are mutually exclusive and produce a CLI validation error when combined.
+
+### Kotlin package
 
 ```sh
-# Grammar has %start expr, but you want to parse individual statements
-ehwazc grammar.ehwaz --entry statement --out-dir out
+cargo run -- tests/fixtures/language.ehwaz \
+  --target kotlin \
+  --package com.example.language \
+  --out-dir generated/kotlin
 ```
 
-### Using with cargo run
+`--package` is accepted for Rust generation but has no effect there.
+
+### Trivia
+
+`--keep-trivia` affects terminals declared with `@trivia`; it does not undo `%skip`. A skipped token never reaches the parser, whereas trivia is available to CST/AST generation according to grammar metadata.
+
+### Profiling-only pass control
+
+A hidden `--skip-passes` option exists for compiler profiling and debugging. It accepts comma-separated pass groups:
+
+- `C`: canonicalization optimizations
+- `A`: analysis optimizations
+- `L`: lowering optimizations
 
 ```sh
-# From the Ehwaz project root
-cargo run -- tests/fixtures/arith.ehwaz --out-dir out
-cargo run -- tests/fixtures/json.ehwaz --target kotlin --out-dir out
+cargo run -- grammar.ehwaz --skip-passes C,A,L
 ```
 
-## Output Files
+Do not use this option for normal generation: disabling passes can change generated structure and performance.
 
-After a successful run, the output directory contains:
+## Output files
 
-| File | Always? | Description |
-|------|---------|-------------|
-| `parser.rs` | With `--target rust` | Generated Rust parser |
-| `Parser.kt` | With `--target kotlin` | Generated Kotlin parser |
-| `ir.json` | Always | Lowered IR in JSON |
-| `manifest.json` | Always | Generation manifest with hashes |
+| File | Condition | Purpose |
+|---|---|---|
+| `parser.rs` | Rust target | Self-contained generated lexer/parser |
+| `Parser.kt` | Kotlin target | Self-contained generated lexer/parser |
+| `ir.json` | Always | Full compiler IR after analysis/lowering |
+| `manifest.json` | Always | Target/version and generated-region hashes |
+
+Existing generated files in the selected output directory may be overwritten. Use a dedicated directory rather than the repository root.
+
+## Exit behavior
+
+Ehwaz returns success only after grammar parsing, canonicalization, analysis, lowering, and code generation complete.
+
+Typical failures include:
+
+- missing input file;
+- unsupported target;
+- invalid grammar syntax or imports;
+- undefined symbols or invalid regexes;
+- LL conflicts or unsupported left recursion;
+- unresolved LALR shift/reduce or reduce/reduce conflicts;
+- output I/O failures.
+
+Warnings (for example, a missing `%start`) are printed to stderr but do not fail generation.
+
+## Copy/paste workflows
+
+### Generate and compile Rust output
+
+```sh
+rm -rf generated/rust
+cargo run -- tests/fixtures/language.ehwaz --target rust --out-dir generated/rust
+rustc --edition 2024 generated/rust/parser.rs --crate-type lib
+```
+
+The generated file is usually included as a module in an application rather than executed directly.
+
+### Generate and compile Kotlin output
+
+```sh
+rm -rf generated/kotlin
+cargo run -- tests/fixtures/language.ehwaz \
+  --target kotlin \
+  --package com.example.generated \
+  --out-dir generated/kotlin
+kotlinc generated/kotlin/Parser.kt -d generated/kotlin/parser.jar
+```
+
+### Inspect IR without changing the grammar
+
+```sh
+cargo run -- tests/fixtures/lalr-prec-expr.ehwaz --out-dir generated/lalr
+```
+
+Then inspect `generated/lalr/ir.json`. `--emit-ir` is unnecessary.
