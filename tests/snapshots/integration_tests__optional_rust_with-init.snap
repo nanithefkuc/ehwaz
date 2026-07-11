@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+{"kind":"decl","children":[{"kind":"term:Optional.IDENT","text":"x"},{"kind":"term:Optional._lit_equals","text":"="},{"kind":"term:Optional.NUMBER","text":"42"}]}

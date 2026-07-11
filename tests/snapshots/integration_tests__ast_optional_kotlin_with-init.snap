@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+declNodeWrapper(node=declNode(init=42, name=x))

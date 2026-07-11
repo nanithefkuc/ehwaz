@@ -55,7 +55,7 @@ src/
 │   │   ├── lexer.rs     # DFA-based lexer generation
 │   │   ├── cst.rs       # CST struct generation
 │   │   ├── ast.rs       # AST struct generation
-│   │   └── parser.rs    # LL, Pratt, and LALR parser generation
+│   │   └── parser.rs    # Recursive-descent parser generation
 │   └── kotlin/          # Kotlin backend (mirrors Rust structure)
 │       ├── generate.rs
 │       ├── token.rs
@@ -143,7 +143,7 @@ Passes that modify the AST trigger re-analysis (FIRST/FOLLOW recomputation). The
 - `left_recursion` (error): Left-recursive cycle with cycle path
 - `unused_terminal` (warning): Defined terminal never referenced by any rule
 
-**Auto-k selection:** When `%type` is omitted, analysis starts at LL(1) and tries up to LL(4), recording the successful depth in `GrammarClass.effective_k`. An explicit `%type LL(k)` fixes lookahead at the requested `k`; unresolved conflicts are errors rather than triggering a bump.
+**Auto-k bumping:** When `%type LL(k)` is declared, if conflicts are detected at the declared `k`, the analyzer automatically bumps `k` up to a maximum (default max_k = 2) and recomputes. This is reported in the `GrammarClass.effective_k` field.
 
 **LALR path (`%type LALR`):** When the parser family is `LALR`, the analyzer takes a separate path (`src/lr/`) instead of the LL(k) analysis above. It flattens EBNF to BNF, constructs LR(1) item sets, merges them to LALR(1), and builds action/goto tables (`LrTable`) attached to `ir.lr`. Left recursion is the natural form under LALR and produces no error. Shift/reduce conflicts are resolved using `%op` precedence (yacc-style: a production's precedence is its rightmost terminal's binding power); unresolved conflicts become `lr_shift_reduce_conflict` / `lr_reduce_reduce_conflict` diagnostics. `@pratt` is rejected under LALR.
 
@@ -182,20 +182,20 @@ The **backend** generates source code from the executable IR. Two backends are i
 Generates a single `parser.rs` file containing:
 - **Token module:** `TokenKind` enum with all terminal kinds, `Token` struct, `Display` impl
 - **Lexer module:** DFA-based lexer with transition tables, byte classes, accept states
-- **CST module:** arena-allocated `CstNode` values, flat child-index storage, `NodeId`, and `NodeKind`
-- **AST module:** typed structs/enum plus `cst_to_ast` conversion derived from labels and annotations
-- **Parser module:** LL recursive descent, Pratt precedence climbing, or an LALR state-stack driver
+- **CST module:** `Cst` struct with arena-allocated nodes, `NodeId`, node kinds, parent/child/sibling traversal
+- **AST module:** Typed AST nodes with `AstNode` trait, `AstKind` enum, `CstToAst` conversion, `Debug` impls
+- **Parser module:** Recursive-descent parse functions with lookahead-based dispatch
 
 The generated code is formatted with `prettyplease` (via `syn`).
 
 #### Kotlin Backend (`src/backend/kotlin/`)
 
 Generates a single `Parser.kt` file containing:
-- **Token module:** `TokenKind` enum, span-based `Token` data class, and text accessors
+- **Token module:** `TokenKind` sealed class, `Token` data class, `toString()` overrides
 - **Lexer module:** DFA-based lexer with transition tables
-- **CST module:** node arena, flat child-index storage, `NodeId`, and `NodeKind`
-- **AST module:** sealed `AstNode` wrappers plus `cstToAst(cst, input)` conversion
-- **Parser module:** LL recursive descent, Pratt precedence climbing, or an LALR state-stack driver
+- **CST module:** `Cst` class with node arena, `NodeId`, tree traversal
+- **AST module:** Sealed `AstNode` hierarchy, `AstKind` enum, `cstToAst()` conversion
+- **Parser module:** Recursive-descent parse functions
 
 The Kotlin backend accepts a `--package` argument for the generated file's package declaration.
 
@@ -234,7 +234,7 @@ Errors are propagated as `anyhow::Result` with contextual messages:
 - **Lex errors:** Invalid characters, unterminated literals, ambiguous ASI
 - **Parse errors:** Unexpected tokens, unknown directives, invalid imports, empty expressions
 - **Canonicalize errors:** Duplicate definitions, undefined symbols, unknown directives, invalid values, regex compilation failures, file I/O errors
-- **Analysis errors:** LL conflicts/left recursion, invalid Pratt/LALR combinations, and unresolved LR conflicts (fatal)
+- **Analysis errors:** Left recursion, LL(k) conflicts (fatal — pipeline aborts after analysis if errors are present)
 - **CLI errors:** Missing input file, unsupported target, mutually exclusive flags
 
 Warnings (e.g., unused terminals, missing `%start`) are emitted to stderr but do not abort the pipeline.

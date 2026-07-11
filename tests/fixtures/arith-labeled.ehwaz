@@ -1,0 +1,10 @@
+%grammar ArithLabeled
+%start expr
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+expr   = left:term (op:("+" | "-") right:term)*
+term   = left:factor (op:("*" | "/") right:factor)*
+factor = value:NUMBER

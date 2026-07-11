@@ -1,0 +1,9 @@
+%grammar Optional
+%start decl
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.IDENT
+@import std.WHITESPACE
+
+decl = name:IDENT ("=" init:NUMBER)?

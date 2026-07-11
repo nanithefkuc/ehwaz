@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+{"kind":"list","children":[{"kind":"term:List._lit_lbracket","text":"["},{"kind":"term:List.NUMBER","text":"1"},{"kind":"term:List._lit_comma","text":","},{"kind":"term:List.NUMBER","text":"2"},{"kind":"term:List._lit_comma","text":","},{"kind":"term:List.NUMBER","text":"3"},{"kind":"term:List._lit_rbracket","text":"]"}]}

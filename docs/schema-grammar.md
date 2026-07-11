@@ -49,7 +49,7 @@ Declares the grammar version as an integer. Used for version tracking with `@sin
 
 Declares the parser family and (for LL) the lookahead depth.
 
-**`LL(<k>)`** — recursive-descent LL(k). `k` is the fixed lookahead token count. If `%type` is omitted, Ehwaz starts at LL(1) and automatically tries up to LL(4) to resolve decisions.
+**`LL(<k>)`** — recursive-descent LL(k). `k` is the lookahead token count. The analyzer will auto-bump `k` up to a configured maximum if needed to resolve conflicts.
 
 ```ehwaz
 %type LL(1)
@@ -64,9 +64,9 @@ Declares the parser family and (for LL) the lookahead depth.
 
 Operator precedence for LALR is resolved via `%op` groups (yacc-style: a production's precedence is its rightmost terminal's binding power; shift/reduce conflicts on equal precedence resolve by associativity). `@pratt` is rejected under `%type LALR` since LALR handles precedence natively.
 
-### `%op { ... }`
+### `%op { name = [...] }`
 
-Declares operator mappings used by Pratt parsing and LALR conflict resolution. Each entry maps token spellings to generated operator names and can carry binding power and associativity.
+Declares an operator group for use with the `@op` annotation syntax and Pratt parsing. Each group maps token spellings to operator names. Groups can carry binding power and associativity for precedence-climbing parsing.
 
 ```ehwaz
 %op {
@@ -90,7 +90,7 @@ Per-operator overrides allow mixed precedences within one group:
 }
 ```
 
-Bare groups without `(bp, assoc)` are accepted with defaults. Prefer explicit binding power and associativity in new grammars so precedence is visible and deterministic.
+Backward compatibility: bare groups without `(bp, assoc)` are accepted with defaults. Multiple groups can share the same name (e.g. multiple `infix` groups at different precedence levels).
 
 ## Annotations
 
@@ -126,7 +126,7 @@ Suppresses CST node wrapping for the target rule. The rule's children are inline
 
 ### `@expect <rule> "message"`
 
-Supplies a custom failure message for the target rule in the LL lowering path. LALR runtime errors are derived from the current parse-table state and list the valid next terminals.
+Supplies a custom error message for parse failures that occur at the target rule's entry point.
 
 ```ehwaz
 @expect statement "expected a statement (declaration, if, while, return, or expression)"
@@ -211,7 +211,7 @@ A terminal definition associates an UPPERCASE name with a regex pattern or liter
 <TERMINAL-NAME> = /<regex>/<flags>
 ```
 
-The regex is compiled into a DFA during generation. Supported flags are `i` (case-insensitive) and `s` (dot-all). A tokenization error is returned when no terminal matches the next input byte.
+The regex is compiled into a DFA at build time. Supported flags: `i` (case-insensitive), `s` (dot-all).
 
 ```ehwaz
 STRING = /"(?:[^"\\]|\\.)*"/
@@ -233,7 +233,7 @@ pair = STRING ":" value
 
 ### Alternative: `a | b | c`
 
-Matches exactly one alternative. LL parsers select an arm from analyzed lookahead sets without backtracking; LALR parsers select through the generated ACTION table.
+Matches exactly one of the alternatives, tried in order.
 
 ```ehwaz
 ty = "int" | "float" | "void"

@@ -1,211 +1,226 @@
-# Generated backends and APIs
+# Backends
 
-Ehwaz supports `rust` and `kotlin`. Each backend emits one self-contained source file plus `ir.json` and `manifest.json`.
+Ehwaz generates lexer/parser code for two target languages: **Rust** and **Kotlin**. Both backends produce a single self-contained source file with five sections and a companion `manifest.json`.
 
-| Target | Source file | Default package/module behavior |
-|---|---|---|
-| Rust | `parser.rs` | Include or compile as a Rust module |
-| Kotlin | `Parser.kt` | Package `com.ehwaz.generated`, configurable with `--package` |
+## Generated File Structure
 
-The source file is divided into deterministic `tokens`, `lexer`, `cst`, `ast`, and `parser` regions. `manifest.json` records each region's SHA-256 hash; it is metadata, not an incremental build engine by itself.
+Each backend produces a single file with five regions, delimited by marker comments:
 
-## Shared behavior
+| Region | Marker | Contents |
+|--------|--------|----------|
+| Tokens | `<ehwaz:region tokens>` | `TokenKind` enum/class, `Token` struct |
+| Lexer | `<ehwaz:region lexer>` | DFA-based lexer |
+| CST | `<ehwaz:region cst>` | Concrete Syntax Tree arena |
+| AST | `<ehwaz:region ast>` | Abstract Syntax Tree types and CST→AST conversion |
+| Parser | `<ehwaz:region parser>` | Recursive-descent parser functions |
 
-Both targets generate:
+Each region's content hash is recorded in `manifest.json` for incremental generation.
 
-- token kinds and byte spans;
-- a DFA lexer with longest-match semantics;
-- an arena-backed CST;
-- AST types/conversion derived from labels and AST annotations;
-- either an LL/Pratt driver or an LALR table driver;
-- fail-fast `ParseError` values containing a message and source byte span.
+## Rust Backend
 
-`%skip` terminals still have token kinds because the lexer must recognize them, but skipped tokens are filtered from the parser stream. `@trivia` is different: trivia can be retained in the CST and handled separately from semantic AST fields.
+### Output
 
-## Rust API
+A single file, typically `parser.rs`. Output defaults to `--out-dir` (default `.`).
 
-### Include the generated file
+### Token Module
 
 ```rust
-mod generated {
-    include!("path/to/parser.rs");
+/// Token kind for every terminal defined in the grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    // ... one variant per terminal ...
+    Number,
+    Plus,
+    Minus,
+    // ...
 }
-```
 
-For generated code committed under `src/`, a normal `mod generated;` declaration also works.
+impl fmt::Display for TokenKind {
+    // "NUMBER" for TokenKind::Number, etc.
+}
 
-### Lex and parse
-
-```rust
-let input = "let answer = 42;";
-let mut parser = generated::Parser::from_source(input)?;
-let cst = parser.parse()?;
-```
-
-Verified public shape:
-
-```rust
-pub struct Token<'a> {
+pub struct Token {
     pub kind: TokenKind,
-    pub text: &'a str,
-    pub span: Span,
+    pub text: String,
 }
-
-pub struct Parser<'a> { /* private fields */ }
-
-impl<'a> Parser<'a> {
-    pub fn from_source(input: &'a str) -> ParseResult<Self>;
-    pub fn new(tokens: Vec<Token<'a>>) -> Self;
-    pub fn parse(&mut self) -> ParseResult<Cst<'a>>; // omitted in --lib mode
-}
-
-pub type ParseResult<T> = Result<T, ParseError>;
 ```
 
-The parser, tokens, and CST borrow `input`; do not drop or mutate the input while they are in use.
+Skipped terminals (from `%skip`) are excluded from the `TokenKind` enum.
 
-### Inspect the CST
+### Lexer Module
+
+The generated lexer uses a DFA compiled from terminal regexes:
+
+- **Byte class table:** Maps 256 bytes to equivalence classes
+- **Transition table:** Flat `state × class_count → next_state` table
+- **Accept state table:** Maps states to terminal indices
+- **Longest-match strategy:** Advances to the last accept state, falls back to the last known match
+- **Priority tie-breaking:** When multiple terminals match at the same position, the one with the highest priority wins (literal terminals default to priority 1, regex to priority 0)
 
 ```rust
-let root = cst.root();
-println!("{}", cst.kind(root).as_str());
-
-for child in cst.children(root) {
-    let node = cst.node(child);
-    println!("{}", node.kind.as_str());
+impl Lexer {
+    pub fn lex(source: &str) -> Vec<Token> { ... }
 }
 ```
 
-A `CstNode` stores a `NodeKind` plus either branch child-range data or a leaf token. Child IDs live in a shared flat arena; nodes do not contain parent/sibling pointers.
+### CST Module
 
-### Convert to the typed AST
+The generated CST is an arena-allocated tree:
 
 ```rust
-if let Some(ast) = generated::cst_to_ast(&cst) {
-    println!("{ast:#?}");
+pub struct Cst {
+    nodes: Vec<CstNode>,
+}
+
+pub struct CstNode {
+    pub kind: String,
+    pub parent: Option<NodeId>,
+    pub first_child: Option<NodeId>,
+    pub last_child: Option<NodeId>,
+    pub prev_sibling: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
+    pub token: Option<Token>,
+}
+
+impl Cst {
+    pub fn root(&self) -> NodeId { ... }
+    pub fn node(&self, id: NodeId) -> &CstNode { ... }
+    pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> { ... }
 }
 ```
 
-The function returns `None` when the root does not map to a generated AST node. Generated AST field names and cardinality come from labels such as `name:IDENT`, repeated labels, and explicit AST annotations.
+### AST Module
 
-### Handle errors
+AST types are generated from rule definitions. Each rule with CST output produces an AST node struct implementing `AstNode`:
 
 ```rust
-match generated::Parser::from_source(input) {
-    Ok(mut parser) => match parser.parse() {
-        Ok(cst) => { /* use cst */ }
-        Err(error) => eprintln!(
-            "parse error at bytes {}..{}: {}",
-            error.span.start,
-            error.span.end,
-            error.message,
-        ),
-    },
-    Err(error) => eprintln!("lex error: {}", error.message),
+pub trait AstNode: fmt::Debug {
+    fn kind(&self) -> AstKind;
+    fn accept<V: AstVisitor>(&self, visitor: &mut V);
+}
+
+pub enum AstKind {
+    Expr(ExprNode),
+    Term(TermNode),
+    Factor(FactorNode),
+    // ... one variant per rule ...
+}
+
+pub struct ExprNode {
+    // Fields derived from labeled sub-expressions
 }
 ```
 
-LL mismatches name the expected and found token. LALR errors derive all valid terminals from the current ACTION-table state and report `expected one of ..., found ...` when several continuations are possible.
+### Parser Module
 
-## Kotlin API
+The parser is a recursive-descent parser:
 
-### Compile and import
+```rust
+pub struct Parser {
+    lexer: Lexer,
+    tokens: Vec<Token>,
+    pos: usize,
+    cst: Cst,
+    errors: Vec<ParseError>,
+}
 
-```sh
-cargo run -- grammar.ehwaz \
-  --target kotlin \
-  --package com.example.generated \
-  --out-dir generated
-
-kotlinc generated/Parser.kt Main.kt -include-runtime -d parser.jar
+impl Parser {
+    pub fn parse(source: &str) -> Result<(Cst, Option<AstNode>), Vec<ParseError>> { ... }
+    fn parse_expr(&mut self) -> NodeId { ... }
+    // ... one parse function per rule ...
+}
 ```
 
-### Lex and parse
+Each parse function follows the same pattern:
+1. Begin a CST node
+2. Execute parser operations (expect, call, choice, optional, repeat)
+3. Finish the CST node
+4. Return the `NodeId`
+
+## Kotlin Backend
+
+### Output
+
+A single file, typically `Parser.kt`. Output defaults to `--out-dir` (default `.`). The `--package` flag controls the package declaration (default `com.ehwaz.generated`).
+
+### Token Module
 
 ```kotlin
-import com.example.generated.ParseResult
-import com.example.generated.Parser
+sealed class TokenKind {
+    object Number : TokenKind()
+    object Plus : TokenKind()
+    // ...
+    
+    override fun toString(): String = this::class.simpleName!!.uppercase()
+}
 
-val input = "let answer = 42;"
-val parser = when (val result = Parser.fromSource(input)) {
-    is ParseResult.Ok -> result.value
-    is ParseResult.Err -> error(result.error.message)
-}
-val cst = when (val result = parser.parse()) {
-    is ParseResult.Ok -> result.value
-    is ParseResult.Err -> error(result.error.message)
-}
+data class Token(val kind: TokenKind, val text: String)
 ```
 
-A convenience extension is generated:
+### Lexer Module
+
+The Kotlin lexer uses the same DFA-based approach as Rust:
+- Byte class table as `IntArray`
+- Transition table as `IntArray`
+- Longest-match with priority tie-breaking
 
 ```kotlin
-val parser = Parser.fromSource(input).getOrElse { error(it.message) }
-val cst = parser.parse().getOrElse { error(it.message) }
-```
-
-Verified public shape:
-
-```kotlin
-data class Token(
-    val kind: TokenKind,
-    val start: UInt,
-    val end: UInt,
-)
-
-class Parser(val input: String, private val tokens: List<Token>) {
-    companion object {
-        fun fromSource(input: String): ParseResult<Parser>
-    }
-
-    fun parse(): ParseResult<Cst> // omitted in --lib mode
+class Lexer(private val source: String) {
+    fun lex(): List<Token> { ... }
 }
 ```
 
-Token text is recovered with `token.text(input)`.
-
-### Inspect the CST and AST
+### CST Module
 
 ```kotlin
-val root = cst.root
-println(cst.kind(root).asStr())
-
-for (child in cst.children(root)) {
-    println(cst.node(child).kind.asStr())
+class Cst {
+    data class Node(
+        val kind: String,
+        var parent: Int?,       // -1 = none
+        var firstChild: Int?,
+        var lastChild: Int?,
+        var prevSibling: Int?,
+        var nextSibling: Int?,
+        val token: Token?
+    )
+    
+    private val nodes = mutableListOf<Node>()
+    
+    fun root(): Int = 0
+    fun node(id: Int): Node = nodes[id]
+    fun children(id: Int): List<Int> { ... }
 }
-
-val ast = cstToAst(cst, input)
-println(ast)
 ```
 
-Kotlin AST conversion needs the original input because tokens store spans rather than copied strings.
+### AST Module
 
-## Parser strategies
+```kotlin
+sealed class AstNode {
+    data class ExprNode(...) : AstNode()
+    data class TermNode(...) : AstNode()
+    // ...
+}
 
-### LL(k)
+fun cstToAst(cst: Cst): AstNode { ... }
+```
 
-The backend emits one method per rule and dispatches choices using analyzed lookahead sets. It does not backtrack. Optionals and repetitions inspect lookahead before consuming input.
+### Parser Module
 
-### Pratt
+```kotlin
+class Parser(private val tokens: List<Token>) {
+    private var pos = 0
+    private val cst = Cst()
+    private val errors = mutableListOf<ParseError>()
+    
+    fun parse(): Pair<Cst, AstNode?> { ... }
+    private fun parseExpr(): Int { ... }
+    // ...
+}
+```
 
-An `@pratt` rule emits a precedence-climbing loop driven by `%op` metadata. The surrounding grammar remains LL.
+## Generation Manifest
 
-### LALR(1)
-
-The backend emits compact ACTION/GOTO/production tables and a state-stack driver:
-
-- shift: consume a token and push the target state;
-- reduce: pop the production length, create a CST branch, then follow GOTO;
-- accept: return the completed CST;
-- error: report the current token, byte span, and valid terminals for the state.
-
-## Lexer behavior
-
-The generated lexer combines terminal patterns into a DFA and uses longest match. If two terminals accept the same longest span, terminal priority breaks the tie; exact literals normally outrank regex terminals. A byte that cannot begin any token returns a lexer error rather than being silently skipped.
-
-## Output metadata
-
-`manifest.json` has this shape:
+Both backends produce a `manifest.json`:
 
 ```json
 {
@@ -217,22 +232,88 @@ The generated lexer combines terminal patterns into a DFA and uses longest match
       "path": "parser.rs",
       "regions": [
         {
-          "owner": "parser",
-          "start_marker": "// <ehwaz:region parser:start>",
-          "end_marker": "// <ehwaz:region parser:end>",
+          "owner": "tokens",
+          "start_marker": "// <ehwaz:region tokens:start>",
+          "end_marker": "// <ehwaz:region tokens:end>",
           "content_hash": "sha256:..."
-        }
+        },
+        ...
       ]
     }
   ]
 }
 ```
 
-`ir_hash` is based on serialized IR and is therefore independent of the selected target. Region hashes allow external tooling to detect changes or verify generated content.
+The manifest enables:
+- **Deterministic builds:** Identical IR produces identical hashes
+- **Incremental generation:** Compare hashes to skip unchanged regions
+- **Auditability:** Each region's content is independently verifiable
 
-## Current portability constraints
+## Lexer DFA Details
 
-- Rust output requires a compiler supporting edition 2024 when used with the same harness settings as Ehwaz's tests.
-- Kotlin output uses unsigned integer types (`UInt`) and requires a modern Kotlin compiler.
-- Generated source has no runtime dependency on the Ehwaz crate.
-- Generated parsers report one error at a time; synchronization/recovery is not yet implemented.
+Both backends generate a DFA-based lexer with these components:
+
+### Byte Equivalence Classes
+
+Bytes that have identical transition behavior across all states are grouped into classes. This reduces the transition table size from `states × 256` to `states × class_count`.
+
+### Transition Table
+
+A flat `Vec<u32>` (Rust) / `IntArray` (Kotlin) where `table[state * class_count + class]` gives the next state. State 0 is the dead state.
+
+### Longest Match
+
+The lexer scans each token by:
+1. Starting in the start state
+2. For each input byte, transitioning through the DFA
+3. Tracking the last accept state encountered
+4. When a transition fails (dead state), returning the token at the last accept state
+5. If no accept state was encountered, the lexer advances one byte and tries again (error recovery)
+
+### Priority Tie-Breaking
+
+When multiple terminals match the same span, the one with the highest `priority` wins. By default, literal terminals have priority 1 and regex terminals have priority 0, meaning string literals take precedence over regex patterns when both match.
+
+## Parser Operation Details
+
+The generated recursive-descent parser executes `ParserOp` operations from the lowered IR:
+
+### `expect(terminal)`
+
+Consumes the next token, asserting it matches the given terminal kind. On mismatch, records a parse error with the expected terminal.
+
+### `call(rule)`
+
+Invokes another parse function. The call graph is exactly the rule dependency graph.
+
+### `choice(arms)`
+
+Looks ahead `k` tokens and dispatches to the matching arm. The lookahead is performed by peeking at the token stream without consuming tokens. If no arm matches, the parser backtracks or records an error.
+
+### `optional(body)`
+
+Attempts to parse `body`. If the lookahead doesn't match, returns without consuming tokens.
+
+### `repeat(min, max, body)`
+
+Parses `body` repeatedly. Stops when the lookahead no longer matches or `max` is reached. Errors if fewer than `min` repetitions were parsed.
+
+### `start_node(kind)` / `finish_node()`
+
+Begins and ends a CST node of the given kind. All tokens and child nodes between start and finish become children of this node.
+
+### `emit_token()`
+
+Emits the current token as a leaf node in the CST.
+
+### `match_token(text)` / `emit_token()`
+
+Match: consumes a literal text token (from string literals in the grammar) but does not emit it to the CST. Emit: adds the matched token to the CST.
+
+### `start_field(name)` / `finish_field()`
+
+Begins and ends a named field within the current CST node. Fields are used by the AST converter to populate AST node fields.
+
+### `emit_op(group)`
+
+Emits an operator binding from the current token using the operator group mappings defined in `%op`.
