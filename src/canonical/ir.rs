@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Top-level Ehwaz Parser IR document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +15,11 @@ pub struct IrDocument {
     pub ast: Ast,
     pub analysis: Analysis,
     pub parser: ParserSection,
+    /// LALR(1) parse tables. Populated only when
+    /// `grammar.parser_type.family == ParserFamily::Lalr`; absent for LL
+    /// grammars so existing IR JSON is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<LrTable>,
     pub dependencies: BTreeMap<String, Vec<String>>,
     pub fingerprints: BTreeMap<String, String>,
 }
@@ -23,24 +28,26 @@ impl IrDocument {
     pub fn new(grammar_name: impl Into<String>) -> Self {
         let name = grammar_name.into();
         Self {
-            ir_schema: "ehwaz.ir/0.1".to_string(),
+            ir_schema: "ehwaz.ir/0.2".to_string(),
             producer: Producer {
                 name: "ehwazc".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
             versions: Versions {
                 grammar_version: 1,
-                ir_schema_version: "0.1".to_string(),
+                ir_schema_version: "0.2".to_string(),
                 compiler_version: env!("CARGO_PKG_VERSION").to_string(),
                 std_version: "0.1".to_string(),
             },
             grammar: Grammar {
                 id: format!("grammar:{name}"),
+                uid: None,
                 name,
                 version: 1,
+                package_name: None,
                 start_rule: None,
                 parser_type: ParserType {
-                    family: "LL".to_string(),
+                    family: ParserFamily::Ll,
                     requested_k: None,
                     auto_k: true,
                     max_k: 4,
@@ -54,6 +61,7 @@ impl IrDocument {
             ast: Ast::cst_by_default(),
             analysis: Analysis::default(),
             parser: ParserSection::default(),
+            lr: None,
             dependencies: BTreeMap::new(),
             fingerprints: BTreeMap::new(),
         }
@@ -77,16 +85,40 @@ pub struct Versions {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Grammar {
     pub id: String,
+    /// Persistent unique identifier, stable across renames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub name: String,
     pub version: u32,
+    /// Package name for generated code (e.g. "com.ehwaz.generated").
+    /// Set via `%package` directive. If absent, the backend uses its own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
     pub start_rule: Option<String>,
     pub parser_type: ParserType,
     pub source: SourceInfo,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ParserFamily {
+    #[default]
+    Ll,
+    Lalr,
+}
+
+impl ParserFamily {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ParserFamily::Ll => "LL",
+            ParserFamily::Lalr => "LALR",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParserType {
-    pub family: String,
+    pub family: ParserFamily,
     pub requested_k: Option<u32>,
     pub auto_k: bool,
     pub max_k: u32,
@@ -143,6 +175,15 @@ pub struct Lexicon {
     pub match_policy: MatchPolicy,
     pub terminals: Vec<TerminalDef>,
     pub skip: Vec<String>,
+    /// Merged DFA for all regex terminals. When present, the lexer walks this
+    /// single DFA instead of each terminal's individual DFA. The pattern index
+    /// from an accept state maps to `terminals` via `combined_dfa_terminal_map`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combined_dfa: Option<CombinedDfa>,
+    /// Maps a pattern index in `combined_dfa` to an index into `terminals`.
+    /// Only defined when `combined_dfa` is `Some`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub combined_dfa_terminal_map: Vec<u32>,
 }
 
 impl Lexicon {
@@ -161,6 +202,8 @@ impl Lexicon {
             },
             terminals: Vec::new(),
             skip: Vec::new(),
+            combined_dfa: None,
+            combined_dfa_terminal_map: Vec::new(),
         }
     }
 }
@@ -183,6 +226,9 @@ pub struct MatchPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TerminalDef {
     pub id: String,
+    /// Persistent unique identifier, stable across renames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub name: Option<String>,
     pub kind: String,
     pub value: Option<String>,
@@ -192,6 +238,8 @@ pub struct TerminalDef {
     pub priority: u32,
     pub skip: bool,
     pub anonymous: bool,
+    /// Marked via @trivia annotation. Trivia tokens are lexed but treated specially in CST/AST.
+    pub trivia: bool,
     /// Pre-compiled DFA for regex terminals. Literal terminals use `None`.
     pub dfa: Option<Dfa>,
     pub fingerprint: String,
@@ -225,6 +273,48 @@ pub struct Dfa {
     pub accept_table: Vec<u8>,
 }
 
+/// A combined DFA that matches multiple regex patterns simultaneously.
+///
+/// Instead of running one DFA per regex terminal, all regex terminals are
+/// compiled into a single DFA. Each accepting state encodes the set of pattern
+/// indices that matched (resolving to terminal indices via
+/// `combined_dfa_terminal_map`). The lexer hot loop walks this DFA once per
+/// position, then checks which specific patterns matched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombinedDfa {
+    /// Logical state id where matching begins.
+    pub start_state: u32,
+    /// Logical state id used for transitions not explicitly listed.
+    pub dead_state: u32,
+    /// Number of byte equivalence classes.
+    pub class_count: u32,
+    /// 256-element map from input byte to equivalence class.
+    pub byte_classes: Vec<u8>,
+    /// Flattened transition table with row-major layout
+    /// `transitions[state * class_count + class] -> target_state`.
+    pub transitions: Vec<u32>,
+    /// Flat array of pattern indices for all accept states, concatenated.
+    /// Index into this via `state_accept_offsets`.
+    pub accept_patterns: Vec<u32>,
+    /// Offset table, length = num_states + 1.
+    /// Patterns for state S are at
+    /// `accept_patterns[offsets[S]..offsets[S + 1]]`.
+    pub state_accept_offsets: Vec<u32>,
+    /// Total number of regex patterns compiled into this DFA.
+    pub pattern_count: u32,
+}
+
+impl CombinedDfa {
+    /// Return the slice of pattern indices that accept at the given state,
+    /// or an empty slice if the state is not accepting.
+    pub fn patterns_at(&self, state: u32) -> &[u32] {
+        let s = state as usize;
+        let lo = self.state_accept_offsets[s] as usize;
+        let hi = self.state_accept_offsets[s + 1] as usize;
+        &self.accept_patterns[lo..hi]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Syntax {
     pub rules: Vec<RuleDef>,
@@ -233,15 +323,24 @@ pub struct Syntax {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RuleDef {
     pub id: String,
+    /// Persistent unique identifier, stable across renames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub name: String,
     pub expr: Expr,
     pub annotations: Vec<String>,
     pub fingerprint: String,
+    /// Custom parse error message supplied by `@expect <this-rule> "..."`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Expr {
     pub id: String,
+    /// Persistent unique identifier, stable under renames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub kind: String,
     pub ref_id: Option<String>,
     pub items: Vec<Expr>,
@@ -335,12 +434,59 @@ impl Expr {
     }
 }
 
+/// An operator group declared via `%op { ... }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpGroup {
+    /// The group name, e.g. "infix", "prefix", "postfix".
+    pub name: String,
+    /// Token spelling → operator mapping.
+    pub mappings: BTreeMap<String, OpMapping>,
+    /// Group-level default binding power (0 if unset).
+    #[serde(default)]
+    pub binding_power: u32,
+    /// Group-level default associativity: "left", "right", or "none".
+    #[serde(default = "default_associativity")]
+    pub associativity: String,
+    /// Fixity: "infix", "prefix", or "postfix". Defaults to the group name.
+    #[serde(default)]
+    pub fixity: String,
+}
+
+/// A single operator mapping within an `%op` group.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpMapping {
+    /// The operator variant name, e.g. "Add".
+    pub op_name: String,
+    /// Per-operator binding power override (None = inherit group default).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub binding_power: Option<u32>,
+    /// Per-operator associativity override (None = inherit group default).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub associativity: Option<String>,
+}
+
+fn default_associativity() -> String {
+    "left".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Ast {
     pub mode: String,
     pub annotations_enabled: bool,
     pub nodes: Vec<AstNode>,
     pub events: BTreeMap<String, Vec<AstEvent>>,
+    /// Operator groups declared via `%op { ... }`.
+    #[serde(default)]
+    pub op_groups: Vec<OpGroup>,
+    /// Rules marked `@inline`; their `start_node`/`finish_node` CST wrappers are omitted.
+    #[serde(default)]
+    pub inlined_rules: BTreeSet<String>,
+    /// List patterns declared via `@list`.
+    #[serde(default)]
+    pub lists: Vec<AstList>,
+    /// Rules marked `@pratt`; lowered as Pratt (precedence-climbing) loops.
+    #[serde(default)]
+    pub pratt_rules: BTreeSet<String>,
 }
 
 impl Ast {
@@ -350,6 +496,10 @@ impl Ast {
             annotations_enabled: false,
             nodes: Vec::new(),
             events: BTreeMap::new(),
+            op_groups: Vec::new(),
+            inlined_rules: BTreeSet::new(),
+            lists: Vec::new(),
+            pratt_rules: BTreeSet::new(),
         }
     }
 }
@@ -373,6 +523,13 @@ pub struct AstField {
     /// containing the selector text.
     #[serde(default)]
     pub from: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AstList {
+    pub target_rule: String,
+    pub separator: String,
+    pub allow_trailing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -412,6 +569,9 @@ pub struct RuleAnalysis {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Decision {
     pub id: String,
+    /// Persistent unique identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub owner: String,
     /// Expression node that this decision corresponds to.
     pub expr: String,
@@ -430,6 +590,9 @@ pub struct DecisionArm {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Diagnostic {
     pub id: String,
+    /// Persistent unique identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub kind: String,
     pub severity: String,
     pub decision: Option<String>,
@@ -449,6 +612,9 @@ pub struct Suggestion {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParserSection {
+    /// Persistent unique identifier for the lexer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub strategy: ParserStrategy,
     pub units: Vec<ParserUnit>,
 }
@@ -462,6 +628,9 @@ pub struct ParserStrategy {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParserUnit {
     pub id: String,
+    /// Persistent unique identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub rule: String,
     pub body: Vec<ParserOp>,
     pub fingerprint: String,
@@ -480,6 +649,10 @@ pub struct ParserOp {
     pub expected: Vec<String>,
     pub message: Option<String>,
     pub node: Option<String>,
+    /// Field name for `start_field` / `finish_field` ops.
+    /// Also used by `emit_op` to carry the operator group name.
+    #[serde(default)]
+    pub field: Option<String>,
 }
 
 impl ParserOp {
@@ -589,10 +762,373 @@ impl ParserOp {
             ..Default::default()
         }
     }
+
+    pub fn start_field(field: impl Into<String>) -> Self {
+        Self {
+            op: "start_field".to_string(),
+            field: Some(field.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn finish_field() -> Self {
+        Self {
+            op: "finish_field".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Emit an operator token. The optional group name is used to resolve
+    /// the operator through `%op` groups during AST construction.
+    pub fn emit_op(group: Option<String>) -> Self {
+        Self {
+            op: "emit_op".to_string(),
+            field: group,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ParserOpArm {
     pub when: Vec<Vec<String>>,
     pub do_ops: Vec<ParserOp>,
+}
+
+/// LALR(1) parse tables. Populated only for `%type LALR` grammars.
+///
+/// The action/goto tables are indexed by position in `terminals` and
+/// `nonterminals` respectively. `terminals` is ordered with `Eof` as the
+/// implicit last entry (index `terminals.len()`), so the action table's
+/// terminal dimension is `terminals.len() + 1`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LrTable {
+    /// Flat production list. Index into this vector is the production id used
+    /// by `LrAction::Reduce`.
+    pub productions: Vec<LrProduction>,
+    /// Terminal ids (e.g. `term:Test.PLUS`) in action-table column order.
+    /// The EOF pseudo-terminal occupies the implicit last column
+    /// (index `terminals.len()`).
+    pub terminals: Vec<String>,
+    /// Nonterminal ids (e.g. `rule:Test.expr`) in goto-table column order.
+    /// The augmented start (`rule:<grammar>.__start`) is first.
+    pub nonterminals: Vec<String>,
+    /// Action table indexed `[state][terminal_index]`.
+    pub action: Vec<Vec<LrAction>>,
+    /// Goto table indexed `[state][nonterminal_index]`.
+    pub goto: Vec<Vec<Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LrProduction {
+    /// Nonterminal produced (rule id, e.g. `rule:Test.expr`).
+    pub lhs: String,
+    /// Length of the RHS (number of symbols). Used by the driver to pop the
+    /// state stack on reduce.
+    pub rhs_len: u32,
+    /// Node kind to emit on reduce (mirrors recursive-descent `start_node`).
+    /// `None` for productions that should not construct a CST node (e.g.
+    /// inlined or helper productions introduced by EBNF flattening).
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum LrAction {
+    /// Default entry — no action. The driver treats this as a parse error.
+    #[default]
+    Error,
+    /// Shift to the given state on the input terminal.
+    Shift {
+        state: u32,
+    },
+    /// Reduce by the production at the given index.
+    Reduce {
+        production: u32,
+    },
+    /// Accept the input.
+    Accept,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ir_document_new_has_default_values() {
+        let doc = IrDocument::new("Test");
+        assert_eq!(doc.grammar.name, "Test");
+        assert_eq!(doc.grammar.id, "grammar:Test");
+        assert_eq!(doc.ir_schema, "ehwaz.ir/0.2");
+        assert_eq!(doc.versions.grammar_version, 1);
+        assert_eq!(doc.versions.ir_schema_version, "0.2");
+        assert_eq!(doc.versions.std_version, "0.1");
+        assert_eq!(doc.grammar.parser_type.family, ParserFamily::Ll);
+        assert_eq!(doc.grammar.parser_type.max_k, 4);
+        assert!(doc.grammar.parser_type.auto_k);
+        assert!(doc.grammar.parser_type.requested_k.is_none());
+        assert!(doc.grammar.start_rule.is_none());
+        assert!(doc.grammar.package_name.is_none());
+        assert!(doc.imports.is_empty());
+        assert!(doc.symbols.is_empty());
+        assert!(doc.lexicon.terminals.is_empty());
+        assert!(doc.syntax.rules.is_empty());
+        assert!(doc.ast.nodes.is_empty());
+        assert!(doc.ast.op_groups.is_empty());
+        assert!(doc.ast.inlined_rules.is_empty());
+        assert!(doc.ast.pratt_rules.is_empty());
+        assert!(doc.analysis.diagnostics.is_empty());
+        assert!(doc.parser.units.is_empty());
+        assert!(doc.dependencies.is_empty());
+        assert!(doc.fingerprints.is_empty());
+    }
+
+    #[test]
+    fn lexicon_default_policy_has_expected_values() {
+        let policy = Lexicon::default_policy();
+        assert_eq!(policy.unicode.encoding, "utf-8");
+        assert_eq!(policy.unicode.span_unit, "byte");
+        assert_eq!(policy.unicode.line_column_policy, "computed");
+        assert_eq!(policy.match_policy.primary, "longest_match");
+        assert_eq!(
+            policy.match_policy.tie_breaker,
+            "priority_then_definition_order"
+        );
+        assert_eq!(policy.match_policy.literal_default_priority, 200);
+        assert_eq!(policy.match_policy.regex_default_priority, 100);
+        assert!(policy.terminals.is_empty());
+        assert!(policy.skip.is_empty());
+    }
+
+    #[test]
+    fn ast_cst_by_default_has_expected_values() {
+        let ast = Ast::cst_by_default();
+        assert_eq!(ast.mode, "cst_by_default");
+        assert!(!ast.annotations_enabled);
+        assert!(ast.nodes.is_empty());
+        assert!(ast.events.is_empty());
+        assert!(ast.op_groups.is_empty());
+        assert!(ast.inlined_rules.is_empty());
+        assert!(ast.lists.is_empty());
+        assert!(ast.pratt_rules.is_empty());
+    }
+
+    #[test]
+    fn expr_empty_has_correct_kind() {
+        let expr = Expr::empty("id");
+        assert_eq!(expr.id, "id");
+        assert_eq!(expr.kind, "empty");
+        assert!(expr.ref_id.is_none());
+        assert!(expr.items.is_empty());
+        assert!(expr.arms.is_empty());
+    }
+
+    #[test]
+    fn expr_terminal_has_correct_kind() {
+        let expr = Expr::terminal("id", "term:X");
+        assert_eq!(expr.kind, "terminal");
+        assert_eq!(expr.ref_id, Some("term:X".to_string()));
+    }
+
+    #[test]
+    fn expr_rule_has_correct_kind() {
+        let expr = Expr::rule("id", "rule:R");
+        assert_eq!(expr.kind, "rule");
+        assert_eq!(expr.ref_id, Some("rule:R".to_string()));
+    }
+
+    #[test]
+    fn expr_sequence_has_correct_kind() {
+        let expr = Expr::sequence("id", vec![Expr::terminal("t", "term:X")]);
+        assert_eq!(expr.kind, "sequence");
+        assert_eq!(expr.items.len(), 1);
+    }
+
+    #[test]
+    fn expr_alternative_has_correct_kind_and_ordered() {
+        let expr = Expr::alternative("id", vec![Expr::terminal("t", "term:X")]);
+        assert_eq!(expr.kind, "alternative");
+        assert!(expr.ordered);
+        assert_eq!(expr.arms.len(), 1);
+    }
+
+    #[test]
+    fn expr_repeat_has_correct_kind_and_bounds() {
+        let expr = Expr::repeat("id", 1, Some(3), Expr::terminal("t", "term:X"));
+        assert_eq!(expr.kind, "repeat");
+        assert_eq!(expr.min, 1);
+        assert_eq!(expr.max, Some(3));
+        assert!(expr.body.is_some());
+    }
+
+    #[test]
+    fn expr_annotation_has_correct_kind_and_args() {
+        let expr = Expr::annotation(
+            "id",
+            "label",
+            vec!["value".to_string()],
+            Expr::terminal("t", "term:X"),
+        );
+        assert_eq!(expr.kind, "annotation");
+        assert!(expr.body.is_some());
+        let ann = expr.annotation.expect("annotation");
+        assert_eq!(ann.name, "label");
+        assert_eq!(ann.args, vec!["value".to_string()]);
+    }
+
+    #[test]
+    fn parser_op_expect_creates_expect_op() {
+        let op = ParserOp::expect("term:X");
+        assert_eq!(op.op, "expect");
+        assert_eq!(op.terminal, Some("term:X".to_string()));
+    }
+
+    #[test]
+    fn parser_op_call_creates_call_op() {
+        let op = ParserOp::call("rule:R");
+        assert_eq!(op.op, "call");
+        assert_eq!(op.rule, Some("rule:R".to_string()));
+    }
+
+    #[test]
+    fn parser_op_choice_creates_choice_op() {
+        let op = ParserOp::choice(
+            "decision:D",
+            vec![ParserOpArm {
+                when: vec![vec!["term:X".to_string()]],
+                do_ops: vec![],
+            }],
+            vec!["term:X".to_string()],
+            "expected X",
+        );
+        assert_eq!(op.op, "choice");
+        assert_eq!(op.decision, Some("decision:D".to_string()));
+        assert_eq!(op.expected, vec!["term:X".to_string()]);
+        assert_eq!(op.message, Some("expected X".to_string()));
+        assert_eq!(op.arms.len(), 1);
+    }
+
+    #[test]
+    fn parser_op_optional_creates_optional_op() {
+        let op = ParserOp::optional(
+            "decision:D",
+            vec![vec!["term:X".to_string()]],
+            vec![ParserOp::match_token("term:X")],
+        );
+        assert_eq!(op.op, "optional");
+        assert_eq!(op.decision, Some("decision:D".to_string()));
+        assert_eq!(op.when, vec![vec!["term:X".to_string()]]);
+        assert_eq!(op.arms.len(), 1);
+    }
+
+    #[test]
+    fn parser_op_repeat_creates_repeat_op() {
+        let op = ParserOp::repeat(
+            "decision:D",
+            0,
+            None,
+            vec![vec!["term:X".to_string()]],
+            vec![ParserOp::match_token("term:X")],
+        );
+        assert_eq!(op.op, "repeat");
+        assert_eq!(op.decision, Some("decision:D".to_string()));
+        assert_eq!(op.min, 0);
+        assert!(op.max.is_none());
+        assert_eq!(op.when, vec![vec!["term:X".to_string()]]);
+        assert_eq!(op.arms.len(), 1);
+    }
+
+    #[test]
+    fn parser_op_error_creates_error_op() {
+        let op = ParserOp::error(vec!["term:X".to_string()], "expected X");
+        assert_eq!(op.op, "error");
+        assert_eq!(op.expected, vec!["term:X".to_string()]);
+        assert_eq!(op.message, Some("expected X".to_string()));
+    }
+
+    #[test]
+    fn parser_op_start_node_creates_start_node_op() {
+        let op = ParserOp::start_node("expr");
+        assert_eq!(op.op, "start_node");
+        assert_eq!(op.node, Some("expr".to_string()));
+    }
+
+    #[test]
+    fn parser_op_finish_node_creates_finish_node_op() {
+        let op = ParserOp::finish_node();
+        assert_eq!(op.op, "finish_node");
+        assert!(op.node.is_none());
+    }
+
+    #[test]
+    fn parser_op_emit_token_creates_emit_token_op() {
+        let op = ParserOp::emit_token("term:X");
+        assert_eq!(op.op, "emit_token");
+        assert_eq!(op.terminal, Some("term:X".to_string()));
+    }
+
+    #[test]
+    fn parser_op_match_token_creates_match_token_op() {
+        let op = ParserOp::match_token("term:X");
+        assert_eq!(op.op, "match_token");
+        assert_eq!(op.terminal, Some("term:X".to_string()));
+    }
+
+    #[test]
+    fn parser_op_start_field_creates_start_field_op() {
+        let op = ParserOp::start_field("value");
+        assert_eq!(op.op, "start_field");
+        assert_eq!(op.field, Some("value".to_string()));
+    }
+
+    #[test]
+    fn parser_op_finish_field_creates_finish_field_op() {
+        let op = ParserOp::finish_field();
+        assert_eq!(op.op, "finish_field");
+        assert!(op.field.is_none());
+    }
+
+    #[test]
+    fn parser_op_emit_op_with_group() {
+        let op = ParserOp::emit_op(Some("infix".to_string()));
+        assert_eq!(op.op, "emit_op");
+        assert_eq!(op.field, Some("infix".to_string()));
+    }
+
+    #[test]
+    fn parser_op_emit_op_without_group() {
+        let op = ParserOp::emit_op(None);
+        assert_eq!(op.op, "emit_op");
+        assert!(op.field.is_none());
+    }
+
+    #[test]
+    fn ir_document_serializes_to_json() {
+        let doc = IrDocument::new("Test");
+        let json = serde_json::to_string(&doc).expect("serialize");
+        assert!(json.contains("\"name\":\"Test\""));
+        assert!(json.contains("\"ir_schema\":\"ehwaz.ir/0.2\""));
+    }
+
+    #[test]
+    fn terminal_def_serializes_without_uid_when_none() {
+        let terminal = TerminalDef {
+            id: "term:Test.X".to_string(),
+            uid: None,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&terminal).expect("serialize");
+        assert!(!json.contains("uid"));
+    }
+
+    #[test]
+    fn terminal_def_serializes_with_uid_when_present() {
+        let terminal = TerminalDef {
+            id: "term:Test.X".to_string(),
+            uid: Some("t_abc".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&terminal).expect("serialize");
+        assert!(json.contains("\"uid\":\"t_abc\""));
+    }
 }

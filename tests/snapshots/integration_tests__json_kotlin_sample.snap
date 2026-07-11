@@ -1,0 +1,5 @@
+---
+source: tests/integration_tests.rs
+expression: output
+---
+{"kind":"value","children":[{"kind":"term:Json._lit_lbrace","text":"{"},{"kind":"pair","children":[{"kind":"term:Json.STRING","text":"\"a\""},{"kind":"term:Json._lit_colon","text":":"},{"kind":"value","children":[{"kind":"term:Json._lit_lbracket","text":"["},{"kind":"value","children":[{"kind":"term:Json.NUMBER","text":"1"}]},{"kind":"term:Json._lit_comma","text":","},{"kind":"value","children":[{"kind":"term:Json.NUMBER","text":"2"}]},{"kind":"term:Json._lit_comma","text":","},{"kind":"value","children":[{"kind":"term:Json.NUMBER","text":"3"}]},{"kind":"term:Json._lit_rbracket","text":"]"}]}]},{"kind":"term:Json._lit_comma","text":","},{"kind":"pair","children":[{"kind":"term:Json.STRING","text":"\"ok\""},{"kind":"term:Json._lit_colon","text":":"},{"kind":"value","children":[{"kind":"term:Json._lit_true","text":"true"}]}]},{"kind":"term:Json._lit_rbrace","text":"}"}]}

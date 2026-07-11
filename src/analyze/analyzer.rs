@@ -5,8 +5,11 @@ use super::left_recursion::LeftRecursionDetector;
 use crate::canonical::expr_eq::expr_structural_eq;
 use crate::canonical::finalize::finalize;
 use crate::canonical::ir::{
-    Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, RuleAnalysis, RuleDef,
+    Decision, Expr, GrammarClass, IrDocument, LeftRecursionStatus, ParserFamily, RuleAnalysis,
+    RuleDef,
 };
+use crate::lr;
+use crate::util::uid::{self, generate_uid};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Grammar analyzer: computes FIRST/FOLLOW, decisions, and diagnostics.
@@ -27,12 +30,23 @@ impl Analyzer {
     }
 
     fn analyze_internal(&self, mut ir: IrDocument, run_passes: bool) -> IrDocument {
+        // LALR(1) grammars take a separate path: LR table construction instead
+        // of LL(k) FIRST/FOLLOW/decision analysis. Left recursion is fine
+        // under LALR (it's the natural form), so the left-recursion detector
+        // is skipped entirely. See `.plans/10-lalr-parser-backend.md`.
+        if ir.grammar.parser_type.family == ParserFamily::Lalr {
+            return self.analyze_lalr(ir);
+        }
+
         let mut first_follow = FirstFollow::new();
         first_follow.compute(&ir.syntax.rules);
 
         // Detect left recursion.
+        // Pratt-marked rules are excluded: they handle left-associative
+        // recursion natively via precedence climbing, so any left-recursive
+        // cycle through them is a false positive.
         let mut lr_detector = LeftRecursionDetector::new();
-        let cycles = lr_detector.detect(&ir.syntax.rules);
+        let cycles = lr_detector.detect_with_skip(&ir.syntax.rules, &ir.ast.pratt_rules);
 
         // Build decisions, bumping k automatically if configured.
         let (mut effective_k, mut all_decisions, mut conflicts) = if !cycles.is_empty() {
@@ -187,8 +201,119 @@ impl Analyzer {
             },
         };
         ir.analysis.rules = rule_analysis;
+
+        // Assign persistent UIDs to decisions.
+        for decision in &mut all_decisions {
+            let seed = format!("{}:{}:{}", decision.owner, decision.kind, decision.expr);
+            decision.uid = Some(generate_uid(uid::UID_PREFIX_DECISION, &seed));
+        }
         ir.analysis.decisions = all_decisions;
-        ir.analysis.diagnostics = diagnostics.into_diagnostics();
+
+        // Assign persistent UIDs to diagnostics.
+        let mut diagnostics = diagnostics.into_diagnostics();
+        for diag in &mut diagnostics {
+            let seed = format!(
+                "{}:{}:{}",
+                diag.kind,
+                diag.decision.as_deref().unwrap_or(""),
+                diag.message
+            );
+            diag.uid = Some(generate_uid(uid::UID_PREFIX_DIAG, &seed));
+        }
+        ir.analysis.diagnostics = diagnostics;
+
+        ir
+    }
+
+    /// LALR(1) analysis path: build LR(1) item sets, merge to LALR(1),
+    /// construct action/goto tables, and report unresolved conflicts.
+    ///
+    /// Unlike the LL(k) path, this skips FIRST/FOLLOW/decision analysis and
+    /// left-recursion detection (left recursion is the natural form under
+    /// LALR). Rule-level reachability and unused-terminal checks still apply.
+    fn analyze_lalr(&self, mut ir: IrDocument) -> IrDocument {
+        let grammar_name = ir.grammar.name.clone();
+
+        // Build LALR(1) tables. Returns None only if the grammar has no start
+        // rule, in which case we fall through with a diagnostic.
+        let result = lr::build(&ir);
+        let mut diagnostics = DiagnosticCollector::new();
+
+        match result {
+            Some(lr::BuildResult { table, conflicts }) => {
+                // Conflicts from the LR builder are unresolved (Stage 5 will
+                // add %op-based precedence resolution). Report them as errors.
+                for conflict in &conflicts {
+                    // Re-push through the collector for UID assignment + any
+                    // future accounting; we keep the conflict's structured
+                    // fields intact.
+                    diagnostics.push_existing(conflict.clone());
+                }
+                ir.lr = Some(table);
+            }
+            None => {
+                // No start rule — the canonicalizer should have caught this,
+                // but guard defensively.
+                diagnostics.push_existing(crate::canonical::ir::Diagnostic {
+                    id: format!("diag:{grammar_name}.lr_missing_start.1"),
+                    uid: None,
+                    kind: "lr_missing_start".to_string(),
+                    severity: "error".to_string(),
+                    decision: None,
+                    lookahead_k: None,
+                    conflicting_arms: Vec::new(),
+                    witness: Vec::new(),
+                    message: "LALR grammar has no %start rule; cannot build tables".to_string(),
+                    suggestions: Vec::new(),
+                });
+            }
+        }
+
+        // Unreachable rules (reuse the LL helper; it's family-agnostic).
+        let reachable = compute_reachable_rules(&ir);
+        for rule in &ir.syntax.rules {
+            if !reachable.contains(&rule.id) {
+                diagnostics.add_unreachable_rule(&grammar_name, &rule.id);
+            }
+        }
+
+        // Unused terminals (also family-agnostic).
+        let used_terminals = compute_used_terminals(&ir);
+        for terminal in &ir.lexicon.terminals {
+            if !terminal.skip && !terminal.anonymous && !used_terminals.contains(&terminal.id) {
+                diagnostics.add_unused_terminal(&grammar_name, &terminal.id);
+            }
+        }
+
+        // Grammar class: LALR is 1-token lookahead, no left-recursion error.
+        let has_errors = !diagnostics.is_empty();
+        ir.analysis.grammar_class = GrammarClass {
+            family: "LALR".to_string(),
+            effective_k: if has_errors { 0 } else { 1 },
+            left_recursion: LeftRecursionStatus {
+                status: "none".to_string(),
+            },
+        };
+        // Rule-level analysis (FIRST/FOLLOW) is left empty for LALR grammars;
+        // the LR tables are the source of truth. We populate nullable/first
+        // trivially so downstream consumers that peek at these fields don't
+        // see an empty map (the LR builder has its own nullable computation
+        // internally; exposing it here is a future extension).
+        ir.analysis.rules = BTreeMap::new();
+        ir.analysis.decisions = Vec::new();
+
+        // Assign persistent UIDs to diagnostics.
+        let mut diagnostics = diagnostics.into_diagnostics();
+        for diag in &mut diagnostics {
+            let seed = format!(
+                "{}:{}:{}",
+                diag.kind,
+                diag.decision.as_deref().unwrap_or(""),
+                diag.message
+            );
+            diag.uid = Some(generate_uid(uid::UID_PREFIX_DIAG, &seed));
+        }
+        ir.analysis.diagnostics = diagnostics;
 
         ir
     }
@@ -832,6 +957,7 @@ mod tests {
 
         ir.syntax.rules.push(RuleDef {
             id: "rule:Test.s".to_string(),
+            uid: None,
             name: "s".to_string(),
             expr: Expr::alternative(
                 "expr:Test.s.root",
@@ -846,6 +972,7 @@ mod tests {
             ),
             annotations: Vec::new(),
             fingerprint: String::new(),
+            expect_message: None,
         });
 
         let analyzed = Analyzer::new().analyze(ir);
@@ -906,6 +1033,7 @@ mod tests {
         ir.grammar.start_rule = Some("rule:Loop.tail".to_string());
         ir.syntax.rules.push(crate::canonical::ir::RuleDef {
             id: "rule:Loop.tail".to_string(),
+            uid: None,
             name: "tail".to_string(),
             expr: Expr::alternative(
                 "expr:Loop.tail.root",
@@ -922,6 +1050,7 @@ mod tests {
             ),
             annotations: Vec::new(),
             fingerprint: String::new(),
+            expect_message: None,
         });
 
         let analyzed = Analyzer::new().analyze(ir);

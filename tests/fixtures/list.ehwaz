@@ -1,0 +1,8 @@
+%grammar List
+%start list
+%skip WHITESPACE
+
+@import std.NUMBER
+@import std.WHITESPACE
+
+list = "[" (items:NUMBER ("," items:NUMBER)*)? "]"
