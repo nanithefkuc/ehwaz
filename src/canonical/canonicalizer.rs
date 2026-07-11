@@ -1068,6 +1068,10 @@ impl<'a> Context<'a> {
             }
         }?;
 
+        result.span = Some(Span {
+            start_byte: expr.span.start,
+            end_byte: expr.span.end,
+        });
         // Assign a persistent UID derived from the structural expression ID.
         result.uid = Some(generate_uid(uid::UID_PREFIX_EXPR, &result.id));
         Ok(result)
@@ -1118,7 +1122,8 @@ impl<'a> Context<'a> {
             let rule_name = rule.name.clone();
 
             // Collect all labels from this rule's expression tree.
-            let mut labels: Vec<(String, String, LabelCardinality, String)> = Vec::new();
+            let mut labels: Vec<(String, String, LabelCardinality, String, Option<Span>)> =
+                Vec::new();
             collect_labels_from_expr(&rule.expr, &mut labels, LabelCardinality::One);
 
             if labels.is_empty() {
@@ -1128,32 +1133,15 @@ impl<'a> Context<'a> {
             self.doc.ast.annotations_enabled = true;
 
             // Group labels by name.
-            let mut by_name: BTreeMap<String, Vec<(String, LabelCardinality, String)>> =
-                BTreeMap::new();
-            for (name, expr_id, cardinality, element) in labels {
+            let mut by_name: BTreeMap<
+                String,
+                Vec<(String, LabelCardinality, String, Option<Span>)>,
+            > = BTreeMap::new();
+            for (name, expr_id, cardinality, element, span) in labels {
                 by_name
                     .entry(name)
                     .or_default()
-                    .push((expr_id, cardinality, element));
-            }
-
-            // Check for duplicate names that aren't valid many-groups.
-            for (name, occurrences) in &by_name {
-                if occurrences.len() > 1 {
-                    // Multiple occurrences → merge into `many`.
-                    // All occurrences must have the same element type.
-                    let first_element = &occurrences[0].2;
-                    for (_, _, element) in &occurrences[1..] {
-                        if element != first_element {
-                            return Err(CanonicalizeError::InvalidDirectiveValue {
-                                name: "label".to_string(),
-                                message: format!(
-                                    "label '{name}' on rule '{rule_name}' has inconsistent element types: '{first_element}' vs '{element}'"
-                                ),
-                            });
-                        }
-                    }
-                }
+                    .push((expr_id, cardinality, element, span));
             }
 
             // Build AstNode and AstField entries.
@@ -1167,12 +1155,15 @@ impl<'a> Context<'a> {
                     occurrences[0].1
                 };
                 let element = occurrences[0].2.clone();
-                let from: Vec<String> = occurrences.iter().map(|(id, _, _)| id.clone()).collect();
+                let from: Vec<String> =
+                    occurrences.iter().map(|(id, _, _, _)| id.clone()).collect();
 
                 fields.push(AstField {
                     name: name.clone(),
                     kind: format_label_cardinality(cardinality),
                     element,
+                    resolved_type: None,
+                    span: occurrences[0].3.clone(),
                     from,
                 });
             }
@@ -1261,6 +1252,8 @@ impl<'a> Context<'a> {
                     name: fname.clone(),
                     kind,
                     element,
+                    resolved_type: None,
+                    span: None,
                     from: ffrom,
                 };
                 // @field wins over labels for same name
@@ -1539,7 +1532,7 @@ fn format_label_cardinality(c: LabelCardinality) -> String {
 /// `context` tracks the cardinality imposed by ancestor `repeat` nodes.
 fn collect_labels_from_expr(
     expr: &Expr,
-    out: &mut Vec<(String, String, LabelCardinality, String)>,
+    out: &mut Vec<(String, String, LabelCardinality, String, Option<Span>)>,
     context: LabelCardinality,
 ) {
     // Determine this node's contribution to cardinality from its own shape.
@@ -1562,7 +1555,13 @@ fn collect_labels_from_expr(
         if let Some(label_name) = ann.args.first() {
             let body = expr.body.as_deref();
             let element = infer_label_element(body);
-            out.push((label_name.clone(), expr.id.clone(), effective, element));
+            out.push((
+                label_name.clone(),
+                expr.id.clone(),
+                effective,
+                element,
+                expr.span.clone(),
+            ));
         }
     }
 
@@ -2100,13 +2099,22 @@ term = NUMBER
         let infix = &doc.ast.op_groups[0];
         assert_eq!(infix.name, "infix");
         assert_eq!(infix.mappings.len(), 2);
-        assert_eq!(infix.mappings.get("+").map(|m| m.op_name.as_str()), Some("Add"));
-        assert_eq!(infix.mappings.get("-").map(|m| m.op_name.as_str()), Some("Sub"));
+        assert_eq!(
+            infix.mappings.get("+").map(|m| m.op_name.as_str()),
+            Some("Add")
+        );
+        assert_eq!(
+            infix.mappings.get("-").map(|m| m.op_name.as_str()),
+            Some("Sub")
+        );
 
         let prefix = &doc.ast.op_groups[1];
         assert_eq!(prefix.name, "prefix");
         assert_eq!(prefix.mappings.len(), 1);
-        assert_eq!(prefix.mappings.get("!").map(|m| m.op_name.as_str()), Some("Not"));
+        assert_eq!(
+            prefix.mappings.get("!").map(|m| m.op_name.as_str()),
+            Some("Not")
+        );
     }
 
     #[test]
@@ -2647,7 +2655,7 @@ NUMBER = /[0-9]+/
     }
 
     #[test]
-    fn label_with_inconsistent_element_types_is_error() {
+    fn label_with_inconsistent_element_types_is_deferred_to_analysis() {
         let source = r#"
         %grammar Test
         %start expr
@@ -2658,9 +2666,13 @@ NUMBER = /[0-9]+/
 
         expr = x:NUMBER x:IDENT
         "#;
-        let err = canonicalize(source).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("inconsistent element types"));
+        let doc = canonicalize(source).unwrap();
+        let analyzed = crate::analyze::analyzer::Analyzer::new().analyze(doc);
+        assert!(analyzed.analysis.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == "unsupported_ast_shape"
+                && diagnostic.message.contains("inconsistent element types")
+                && diagnostic.span.is_some()
+        }));
     }
 
     #[test]

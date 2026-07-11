@@ -44,6 +44,7 @@ impl DiagnosticCollector {
                     rule: None,
                 },
             ],
+            span: None,
         });
     }
 
@@ -77,6 +78,7 @@ impl DiagnosticCollector {
                     rule: cycle.first().cloned(),
                 },
             ],
+            span: None,
         });
     }
 
@@ -93,6 +95,7 @@ impl DiagnosticCollector {
             witness: Vec::new(),
             message: format!("Rule '{rule_id}' is unreachable from the start rule."),
             suggestions: vec![],
+            span: None,
         });
     }
 
@@ -109,6 +112,7 @@ impl DiagnosticCollector {
             witness: Vec::new(),
             message: format!("Terminal '{terminal_id}' is not used by any rule."),
             suggestions: vec![],
+            span: None,
         });
     }
 
@@ -127,6 +131,7 @@ impl DiagnosticCollector {
                 "Alternative arm '{arm_expr_id}' can never be selected and was pruned."
             ),
             suggestions: vec![],
+            span: None,
         });
     }
 

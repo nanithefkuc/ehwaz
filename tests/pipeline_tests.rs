@@ -29,6 +29,35 @@ fn write_grammar(dir: &std::path::Path, name: &str, source: &str) -> PathBuf {
 }
 
 #[test]
+fn unsupported_ast_shape_reports_source_span_before_codegen() {
+    let temp = TempDir::new().expect("temp dir");
+    let source = "%grammar BadAst\n%start root\nroot = value:ONE | TWO\nONE = \"1\"\nTWO = \"2\"\n";
+    let grammar = write_grammar(temp.path(), "bad-ast.ehwaz", source);
+    let args = make_args(grammar, temp.path().join("out"), "rust", false, None);
+
+    let error = ehwaz::pipeline::run(&args).expect_err("unsupported AST must fail analysis");
+    let message = error.to_string();
+    assert!(message.contains("labeled in only some alternatives"));
+    assert!(message.contains("bytes 35..44"), "{message}");
+    assert!(!temp.path().join("out/parser.rs").exists());
+}
+
+#[test]
+fn labeled_lalr_ast_is_rejected_for_every_target() {
+    let source = "%grammar BadLalr\n%type LALR\n%start root\nroot = value:TOKEN\nTOKEN = \"x\"\n";
+    for target in ["rust", "kotlin"] {
+        let temp = TempDir::new().expect("temp dir");
+        let grammar = write_grammar(temp.path(), "bad-lalr.ehwaz", source);
+        let args = make_args(grammar, temp.path().join("out"), target, false, None);
+
+        let error = ehwaz::pipeline::run(&args).expect_err("labeled LALR must fail analysis");
+        let message = error.to_string();
+        assert!(message.contains("AST fields are not supported for LALR"));
+        assert!(message.contains("bytes "), "{message}");
+    }
+}
+
+#[test]
 fn pipeline_run_generates_rust_parser() {
     let temp = TempDir::new().expect("temp dir");
     let grammar = write_grammar(

@@ -1,5 +1,5 @@
 use crate::backend::symbols::{Language, NameCase, SymbolAllocator, string_literal};
-use crate::canonical::ir::{AstField, AstNode, IrDocument};
+use crate::canonical::ir::{AstField, AstFieldType, AstNode, IrDocument};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -546,12 +546,47 @@ fn generate_ast_conversion_fn(
 }
 
 fn ast_field_type(field: &AstField, ir: &IrDocument, needs_lifetime: &BTreeSet<String>) -> String {
+    if let Some(resolved) = &field.resolved_type {
+        return render_resolved_field_type(resolved, ir, needs_lifetime);
+    }
+
     let element_type = ast_element_type(&field.element, ir, needs_lifetime);
     match field.kind.as_str() {
         "one" => element_type,
         "optional" => format!("Option<{element_type}>"),
         "many" => format!("Vec<{element_type}>"),
         _ => element_type,
+    }
+}
+
+fn render_resolved_field_type(
+    field_type: &AstFieldType,
+    ir: &IrDocument,
+    needs_lifetime: &BTreeSet<String>,
+) -> String {
+    match field_type {
+        AstFieldType::TokenText => "String".to_string(),
+        AstFieldType::Node { node_id } => {
+            let node = ir
+                .ast
+                .nodes
+                .iter()
+                .find(|node| node.id == *node_id)
+                .expect("analyzed AST field references a missing node");
+            if needs_lifetime.contains(&node.name) {
+                format!("{}<'a>", node.name)
+            } else {
+                node.name.clone()
+            }
+        }
+        AstFieldType::Optional { inner } => format!(
+            "Option<{}>",
+            render_resolved_field_type(inner, ir, needs_lifetime)
+        ),
+        AstFieldType::List { inner } => format!(
+            "Vec<{}>",
+            render_resolved_field_type(inner, ir, needs_lifetime)
+        ),
     }
 }
 
@@ -658,6 +693,8 @@ mod tests {
             name: name.to_string(),
             kind: kind.to_string(),
             element: element.to_string(),
+            resolved_type: None,
+            span: None,
             from: Vec::new(),
         }
     }

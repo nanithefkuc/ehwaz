@@ -1,3 +1,4 @@
+use super::ast_schema::finalize_ast_schema;
 use super::decisions::{Conflict, DecisionBuilder, detect_conflicts};
 use super::diagnostics::DiagnosticCollector;
 use super::first_follow::FirstFollow;
@@ -30,12 +31,13 @@ impl Analyzer {
     }
 
     fn analyze_internal(&self, mut ir: IrDocument, run_passes: bool) -> IrDocument {
+        let ast_diagnostics = finalize_ast_schema(&mut ir);
         // LALR(1) grammars take a separate path: LR table construction instead
         // of LL(k) FIRST/FOLLOW/decision analysis. Left recursion is fine
         // under LALR (it's the natural form), so the left-recursion detector
         // is skipped entirely. See `.plans/10-lalr-parser-backend.md`.
         if ir.grammar.parser_type.family == ParserFamily::Lalr {
-            return self.analyze_lalr(ir);
+            return self.analyze_lalr(ir, ast_diagnostics);
         }
 
         let mut first_follow = FirstFollow::new();
@@ -139,6 +141,9 @@ impl Analyzer {
 
         // Build diagnostics.
         let mut diagnostics = DiagnosticCollector::new();
+        for diagnostic in ast_diagnostics {
+            diagnostics.push_existing(diagnostic);
+        }
         for cycle in &cycles {
             diagnostics.add_left_recursion(&ir.grammar.name, cycle);
         }
@@ -231,13 +236,20 @@ impl Analyzer {
     /// Unlike the LL(k) path, this skips FIRST/FOLLOW/decision analysis and
     /// left-recursion detection (left recursion is the natural form under
     /// LALR). Rule-level reachability and unused-terminal checks still apply.
-    fn analyze_lalr(&self, mut ir: IrDocument) -> IrDocument {
+    fn analyze_lalr(
+        &self,
+        mut ir: IrDocument,
+        ast_diagnostics: Vec<crate::canonical::ir::Diagnostic>,
+    ) -> IrDocument {
         let grammar_name = ir.grammar.name.clone();
 
         // Build LALR(1) tables. Returns None only if the grammar has no start
         // rule, in which case we fall through with a diagnostic.
         let result = lr::build(&ir);
         let mut diagnostics = DiagnosticCollector::new();
+        for diagnostic in ast_diagnostics {
+            diagnostics.push_existing(diagnostic);
+        }
 
         match result {
             Some(lr::BuildResult { table, conflicts }) => {
@@ -265,6 +277,7 @@ impl Analyzer {
                     witness: Vec::new(),
                     message: "LALR grammar has no %start rule; cannot build tables".to_string(),
                     suggestions: Vec::new(),
+                    span: None,
                 });
             }
         }

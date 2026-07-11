@@ -145,6 +145,9 @@ fn fail_on_error_diagnostics(ir: &crate::canonical::ir::IrDocument) -> Result<()
     for diagnostic in errors {
         message.push_str("- ");
         message.push_str(&diagnostic.message);
+        if let Some(span) = &diagnostic.span {
+            message.push_str(&format!(" (bytes {}..{})", span.start_byte, span.end_byte));
+        }
         message.push('\n');
     }
 
@@ -382,6 +385,7 @@ mod tests {
                 witness: Vec::new(),
                 message: "unused".to_string(),
                 suggestions: Vec::new(),
+                span: None,
             });
         assert!(fail_on_error_diagnostics(&ir).is_ok());
     }
@@ -402,6 +406,7 @@ mod tests {
                 witness: Vec::new(),
                 message: "conflict".to_string(),
                 suggestions: Vec::new(),
+                span: None,
             });
         let err = fail_on_error_diagnostics(&ir).unwrap_err();
         let msg = err.to_string();
@@ -425,6 +430,7 @@ mod tests {
                 witness: Vec::new(),
                 message: "first error".to_string(),
                 suggestions: Vec::new(),
+                span: None,
             });
         ir.analysis
             .diagnostics
@@ -439,6 +445,7 @@ mod tests {
                 witness: Vec::new(),
                 message: "second error".to_string(),
                 suggestions: Vec::new(),
+                span: None,
             });
         let err = fail_on_error_diagnostics(&ir).unwrap_err();
         let msg = err.to_string();

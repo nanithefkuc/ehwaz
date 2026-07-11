@@ -1,6 +1,6 @@
 use crate::backend::kotlin::token::to_pascal_case;
 use crate::backend::symbols::{Language, NameCase, SymbolAllocator, string_literal};
-use crate::canonical::ir::{AstField, IrDocument};
+use crate::canonical::ir::{AstField, AstFieldType, IrDocument};
 use std::collections::BTreeMap;
 
 /// Region markers for the Kotlin AST section.
@@ -348,12 +348,35 @@ fn generate_cst_to_ast(
 
 /// Map an AstField to its Kotlin type.
 fn ast_field_type(field: &AstField, ir: &IrDocument) -> String {
+    if let Some(resolved) = &field.resolved_type {
+        return render_resolved_field_type(resolved, ir);
+    }
+
     let element_type = ast_element_type(&field.element, ir);
     match field.kind.as_str() {
         "one" => element_type,
         "optional" => format!("{element_type}?"),
         "many" => format!("List<{element_type}>"),
         _ => element_type,
+    }
+}
+
+fn render_resolved_field_type(field_type: &AstFieldType, ir: &IrDocument) -> String {
+    match field_type {
+        AstFieldType::TokenText => "String".to_string(),
+        AstFieldType::Node { node_id } => ir
+            .ast
+            .nodes
+            .iter()
+            .find(|node| node.id == *node_id)
+            .map(|node| node.name.clone())
+            .expect("analyzed AST field references a missing node"),
+        AstFieldType::Optional { inner } => {
+            format!("{}?", render_resolved_field_type(inner, ir))
+        }
+        AstFieldType::List { inner } => {
+            format!("List<{}>", render_resolved_field_type(inner, ir))
+        }
     }
 }
 
@@ -426,6 +449,8 @@ mod tests {
             name: name.to_string(),
             kind: kind.to_string(),
             element: element.to_string(),
+            resolved_type: None,
+            span: None,
             from: Vec::new(),
         }
     }

@@ -14,10 +14,10 @@
 //! reported but precedence resolution is a no-op (unresolved conflicts become
 //! errors).
 
+use super::LrSymbol;
 use super::bnf::{BnfGrammar, Origin};
 use super::lalr::MergedStates;
 use super::precedence::PrecedenceTable;
-use super::LrSymbol;
 use crate::canonical::ir::{Diagnostic, LrAction, LrProduction, LrTable};
 
 /// Output of table construction.
@@ -39,8 +39,7 @@ pub fn build(
     let n_term = grammar.terminals.len() + 1; // +1 for EOF
     let n_nonterm = grammar.nonterminals.len();
 
-    let mut action: Vec<Vec<LrAction>> =
-        vec![vec![LrAction::Error; n_term]; states.states.len()];
+    let mut action: Vec<Vec<LrAction>> = vec![vec![LrAction::Error; n_term]; states.states.len()];
     let mut goto: Vec<Vec<Option<u32>>> = vec![vec![None; n_nonterm]; states.states.len()];
     let mut conflicts: Vec<Diagnostic> = Vec::new();
 
@@ -201,13 +200,8 @@ fn set_action(
         }
         existing => {
             // Conflict. Attempt precedence resolution for shift/reduce.
-            let resolved = try_resolve_conflict(
-                existing,
-                &new,
-                grammar,
-                prec_table,
-                trigger_symbol,
-            );
+            let resolved =
+                try_resolve_conflict(existing, &new, grammar, prec_table, trigger_symbol);
 
             match resolved {
                 Some(winning) => {
@@ -287,6 +281,7 @@ fn conflict_diagnostic(
         witness: vec![format!("state:{state} terminal_index:{col}")],
         message,
         suggestions: Vec::new(),
+        span: None,
     }
 }
 
@@ -325,9 +320,9 @@ fn conflicts_so_far() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::bnf::test_support::{alt, flatten_one_rule, term};
     use super::super::{items, lalr};
+    use super::*;
     use crate::canonical::ir::Expr;
 
     fn build_table(expr: Expr) -> TableResult {
@@ -375,10 +370,14 @@ mod tests {
         let e_ref = Expr::rule("expr:r.e", e.clone());
 
         let expr = alt(vec![
-            Expr::sequence("expr:s1", vec![if_t.clone(), e_ref.clone(), then.clone(), s_ref.clone()]),
-            Expr::sequence("expr:s2", vec![
-                if_t, e_ref, then, s_ref.clone(), else_t, s_ref,
-            ]),
+            Expr::sequence(
+                "expr:s1",
+                vec![if_t.clone(), e_ref.clone(), then.clone(), s_ref.clone()],
+            ),
+            Expr::sequence(
+                "expr:s2",
+                vec![if_t, e_ref, then, s_ref.clone(), else_t, s_ref],
+            ),
             x,
         ]);
 
@@ -410,7 +409,11 @@ mod tests {
             !r.conflicts.is_empty(),
             "dangling-else should produce at least one conflict"
         );
-        assert!(r.conflicts.iter().any(|c| c.kind == "lr_shift_reduce_conflict"));
+        assert!(
+            r.conflicts
+                .iter()
+                .any(|c| c.kind == "lr_shift_reduce_conflict")
+        );
     }
 
     #[test]

@@ -1,0 +1,9 @@
+%grammar AstSchema
+%start root
+%skip WS
+
+root = child:item
+item = value:IDENT
+
+IDENT = /[a-z]+/
+WS = /[ \t\r\n]+/

@@ -296,6 +296,21 @@ define_fixture_test!("lalr-prec-expr", "rust", false);
 define_fixture_test!("lalr-prec-expr", "kotlin", false);
 
 #[test]
+fn generated_ast_schema_is_equivalent_across_backends() {
+    let rust = run_fixture("ast-schema", "rust", true);
+    assert!(rust.contains("RootNode"));
+    assert!(rust.contains("ItemNode"));
+    assert!(rust.contains("hello"));
+
+    if kotlin_available() {
+        let kotlin = run_fixture("ast-schema", "kotlin", true);
+        assert!(kotlin.contains("RootNode"));
+        assert!(kotlin.contains("ItemNode"));
+        assert!(kotlin.contains("hello"));
+    }
+}
+
+#[test]
 fn generated_rust_compiles_hostile_identifiers() {
     let output = run_fixture("identifier-hygiene", "rust", true);
     assert!(output.contains("alpha"));

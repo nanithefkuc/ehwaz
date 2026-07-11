@@ -350,6 +350,8 @@ pub struct Expr {
     pub max: Option<u32>,
     pub body: Option<Box<Expr>>,
     pub annotation: Option<ExprAnnotation>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub span: Option<Span>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -512,11 +514,24 @@ pub struct AstNode {
     pub fields: Vec<AstField>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AstFieldType {
+    TokenText,
+    Node { node_id: String },
+    Optional { inner: Box<AstFieldType> },
+    List { inner: Box<AstFieldType> },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AstField {
     pub name: String,
     pub kind: String,
     pub element: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resolved_type: Option<AstFieldType>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub span: Option<Span>,
     /// Expression IDs of the labeled sub-expressions that produce this field.
     /// For labels, this is the ID(s) of the `annotation` expr node(s) with
     /// `name: "label"`. For `@field` annotations, this is a single-element vec
@@ -601,6 +616,8 @@ pub struct Diagnostic {
     pub witness: Vec<String>,
     pub message: String,
     pub suggestions: Vec<Suggestion>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub span: Option<Span>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -839,13 +856,9 @@ pub enum LrAction {
     #[default]
     Error,
     /// Shift to the given state on the input terminal.
-    Shift {
-        state: u32,
-    },
+    Shift { state: u32 },
     /// Reduce by the production at the given index.
-    Reduce {
-        production: u32,
-    },
+    Reduce { production: u32 },
     /// Accept the input.
     Accept,
 }
