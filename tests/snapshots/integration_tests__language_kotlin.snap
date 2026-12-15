@@ -1,9 +1,0 @@
----
-source: tests/integration_tests.rs
-assertion_line: 290
-expression: output
----
-minimal.cst={"kind":"module","children":[{"kind":"declaration","children":[{"kind":"term:Language._lit_let","text":"let"},{"kind":"term:Language.IDENT","text":"answer"},{"kind":"term:Language._lit_semi","text":";"}]}]}
-minimal.ast=ModuleNodeWrapper(node=ModuleNode(declarations=[DeclarationNode(annotation=null, items=[], name=answer, value=null)]))
-module.cst={"kind":"module","children":[{"kind":"declaration","children":[{"kind":"term:Language._lit_let","text":"let"},{"kind":"term:Language.IDENT","text":"answer"},{"kind":"term:Language._lit_colon","text":":"},{"kind":"term:Language.IDENT","text":"int"},{"kind":"term:Language._lit_equals","text":"="},{"kind":"term:Language.NUMBER","text":"42"},{"kind":"term:Language._lit_semi","text":";"}]},{"kind":"declaration","children":[{"kind":"term:Language._lit_let","text":"let"},{"kind":"term:Language.IDENT","text":"values"},{"kind":"term:Language._lit_with","text":"with"},{"kind":"term:Language._lit_lbracket","text":"["},{"kind":"term:Language.NUMBER","text":"1"},{"kind":"term:Language._lit_comma","text":","},{"kind":"term:Language.NUMBER","text":"2"},{"kind":"term:Language._lit_comma","text":","},{"kind":"term:Language.NUMBER","text":"3"},{"kind":"term:Language._lit_rbracket","text":"]"},{"kind":"term:Language._lit_semi","text":";"}]}]}
-module.ast=ModuleNodeWrapper(node=ModuleNode(declarations=[DeclarationNode(annotation=int, items=[], name=answer, value=42), DeclarationNode(annotation=null, items=[1, 2, 3], name=values, value=null)]))

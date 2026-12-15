@@ -1,0 +1,164 @@
+%grammar Lua
+%start chunk
+%skip WHITESPACE
+%skip COMMENT_SL
+%skip COMMENT_LONG
+%skip SHEBANG
+
+@import std.WHITESPACE
+@import std.IDENT
+
+// ---------------------------------------------------------------------------
+// Lua 5.5 grammar for Ehwaz.
+//
+// Structure follows the reference manual's "Complete Syntax of Lua" (§9),
+// rewritten into LL form (Ehwaz auto-selects LL(2) for this grammar):
+//   * prefixexp/var/functioncall left-recursion is collapsed into
+//     `suffixedexp = primaryprefix suffix*`;
+//   * operator precedence is expressed as an explicit precedence cascade
+//     (or_exp .. pow_exp) so no %op table / Pratt pass is needed and the
+//     unary/`^` interaction (-2^2 == -(2^2), 2^-3 == 2^(-3)) is exact.
+// The natural LL(2) shapes of `field`, `parlist`, and `fieldlist` are used
+// directly (they rely on the F1 FIRST_k / k>1 codegen fix).
+//
+// Known intentional divergences from luac (see .plans plan for rationale):
+//   * long brackets are enumerated for levels 0..2 only (a DFA cannot count
+//     the `=` fill of an arbitrary-level bracket);
+//   * an expression statement that is not a call (e.g. `a.b`) parses here but
+//     is rejected by luac's semantic check;
+//   * short-string escape validity and same-line-after-long-comment are not
+//     modelled (longest-match lexer limits).
+// ---------------------------------------------------------------------------
+
+chunk = block
+
+block = stat* retstat?
+
+stat = ";"
+     | label
+     | "break"
+     | "goto" name
+     | "do" block "end"
+     | "while" exp "do" block "end"
+     | "repeat" block "until" exp
+     | "if" exp "then" block ("elseif" exp "then" block)* ("else" block)? "end"
+     | "for" name for_tail
+     | "function" funcname funcbody
+     | "local" local_tail
+     | "global" global_tail
+     | assign_or_call
+
+for_tail = "=" exp "," exp ("," exp)? "do" block "end"
+         | ("," name)* "in" explist "do" block "end"
+
+local_tail = "function" name funcbody
+           | attnamelist ("=" explist)?
+
+global_tail = "function" name funcbody
+            | attrib ("*" | attnames ("=" explist)?)
+            | "*"
+            | attnames ("=" explist)?
+
+attnamelist = attrib? attnames
+attnames = name attrib? ("," name attrib?)*
+attrib = "<" IDENT ">"
+
+retstat = "return" explist? ";"?
+
+label = "::" name "::"
+
+funcname = name ("." name)* (":" name)?
+
+// `global` is a contextual keyword in Lua 5.5: it introduces a declaration at
+// statement start, but is a normal identifier everywhere else. It is admitted
+// in name positions here — but deliberately NOT in `primaryprefix`, so a
+// statement beginning with `global` is unambiguously a declaration (a bare
+// `global` rvalue statement, e.g. `global = 1`, is the rare unsupported case).
+name = IDENT | "global"
+
+assign_or_call = suffixedexp (("," suffixedexp)* "=" explist)?
+
+explist = exp ("," exp)*
+
+exp = or_exp
+or_exp     = and_exp   ("or" and_exp)*
+and_exp    = rel_exp   ("and" rel_exp)*
+rel_exp    = bor_exp   (("<" | ">" | "<=" | ">=" | "~=" | "==") bor_exp)*
+bor_exp    = bxor_exp  ("|" bxor_exp)*
+bxor_exp   = band_exp  ("~" band_exp)*
+band_exp   = shift_exp ("&" shift_exp)*
+shift_exp  = concat_exp (("<<" | ">>") concat_exp)*
+concat_exp = add_exp   (".." concat_exp)?
+add_exp    = mul_exp   (("+" | "-") mul_exp)*
+mul_exp    = unary_exp (("*" | "/" | "//" | "%") unary_exp)*
+unary_exp  = ("not" | "#" | "-" | "~") unary_exp | pow_exp
+pow_exp    = primary_exp ("^" unary_exp)?
+
+primary_exp = "nil"
+            | "true"
+            | "false"
+            | "..."
+            | NUMBER
+            | STRING_DQ
+            | STRING_SQ
+            | LONGSTRING
+            | functiondef
+            | tableconstructor
+            | suffixedexp
+
+suffixedexp   = primaryprefix suffix*
+primaryprefix = IDENT | "(" exp ")"
+suffix = "." name
+       | "[" exp "]"
+       | ":" name args
+       | args
+
+args = "(" explist? ")"
+     | tableconstructor
+     | STRING_DQ
+     | STRING_SQ
+     | LONGSTRING
+
+functiondef = "function" funcbody
+funcbody = "(" parlist? ")" block "end"
+parlist = name ("," name)* ("," varargparam)? | varargparam
+varargparam = "..." name?
+
+tableconstructor = "{" fieldlist? "}"
+fieldlist = field (fieldsep field)* fieldsep?
+field = "[" exp "]" "=" exp
+      | name "=" exp
+      | exp
+fieldsep = "," | ";"
+
+// ---------------------------------------------------------------------------
+// Terminals
+// ---------------------------------------------------------------------------
+
+// Decimal and hexadecimal numerals, integer and float, with e/p exponents.
+// No leading sign: `-` is always the unary operator in Lua.
+NUMBER = /0[xX](?:[0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/
+
+// Short strings: no unescaped newline; a backslash escapes any single byte,
+// and `\z` skips the following run of whitespace (including newlines), Lua's
+// line-continuation escape.
+STRING_DQ = /"(?:\\z[ \t\r\n]*|[^"\\\n]|\\[\s\S])*"/
+STRING_SQ = /'(?:\\z[ \t\r\n]*|[^'\\\n]|\\[\s\S])*'/
+
+// Long-bracket strings, levels 0..2. Each level's body forbids its own closing
+// sequence (`]=^n]`) and includes the close, so longest-match stops at the FIRST
+// matching close — as Lua does — even when content ends in `]` (e.g. `[=[t[]]=]`).
+// Bodies were derived from a KMP automaton and exhaustively verified.
+LONGSTRING = /\[\[(?:[^\]]|\][^\]])*\]\]|\[=\[(?:[^\]]|\]+[^\]=]|\]+=[^\]])*\]+=\]|\[==\[(?:(?:(?:[^\]]|\]+[^\]=])|\]+=(?:\]+=)*(?:[^\]=]|\]+[^\]=]))|\]+=(?:\]+=)*=[^\]])*\]+=(?:\]+=)*=\]/
+
+// Comments. A short comment may not begin a long-bracket open (`[=*[`); with
+// that carved out, an inline long comment like `x --[[@as T]])` wins by
+// longest-match instead of the short comment running to end-of-line. A single
+// `[` (e.g. `--[NOT DONE]`) is still an ordinary short comment.
+COMMENT_LONG = /--\[\[(?:[^\]]|\][^\]])*\]\]|--\[=\[(?:[^\]]|\]+[^\]=]|\]+=[^\]])*\]+=\]|--\[==\[(?:(?:(?:[^\]]|\]+[^\]=])|\]+=(?:\]+=)*(?:[^\]=]|\]+[^\]=]))|\]+=(?:\]+=)*=[^\]])*\]+=(?:\]+=)*=\]/
+COMMENT_SL = /--(?:[^\[\n][^\n]*|\[=*[^\[=\n][^\n]*|\[=*)?/
+
+// A `#!` shebang line. Lua skips a leading `#` line; `#!` never begins valid
+// Lua (`#` is the length operator, `!` is not a token), so skipping it anywhere
+// is safe in practice.
+SHEBANG = /#![^\n]*/
