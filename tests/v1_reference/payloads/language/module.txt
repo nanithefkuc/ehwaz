@@ -1,3 +1,0 @@
-// Optional fields, repeated declarations, and repeated list items.
-let answer: int = 42;
-let values with [1, 2, 3];

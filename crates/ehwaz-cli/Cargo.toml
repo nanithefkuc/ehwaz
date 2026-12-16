@@ -1,0 +1,28 @@
+[package]
+name = "ehwaz-cli"
+description = "Command-line interface for the Ehwaz parser generator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ehwaz"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ehwaz = { version = "0.2.0", path = "../ehwaz" }
+
+[dev-dependencies]
+tempfile = "3"

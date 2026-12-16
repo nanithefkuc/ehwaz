@@ -1,0 +1,101 @@
+# Limitations, Guarantees & Project Conventions
+
+This document records Ehwaz v2's hard capacity bounds, known design/implementation limitations, runtime guarantees, and repository engineering conventions.
+
+---
+
+## 1. Hard Capacity Bounds
+
+| Resource | Limit | Where Enforced |
+|---|---|---|
+| Grammar source file size | 4 GiB (`u32::MAX` bytes) | `syntax::lexer` (`LEX000`) |
+| Runtime parsed input size | 4 GiB (`u32::MAX` bytes) | `Token::{start, end}` are `u32` byte offsets |
+| Terminals per grammar | 65,535 (`u16::MAX`) | `lex::dfa` (`E_LEX_TOO_MANY_TERMINALS`); `eof_kind = terminals.len() as u16`; `accept` stores `term_idx + 1` in `u16` |
+| CST nodes or tokens per `Tree` | `2^31 - 1` (~2.14 billion each) | `ElementId` reserves bit 31 as the node/token tag |
+| Arena entities (rules, exprs, fields, types, etc.) | `2^32 - 1` (`u32::MAX - 1`) | `arena.rs` reserves `u32::MAX` as `INVALID` / `FieldId::NONE` |
+| LL lookahead depth (`max_k`) | `4` (`DEFAULT_MAX_K`) | Hardcoded constant in `crates/ehwaz/src/lib.rs` (not yet CLI-configurable) |
+| Precedence tiers per `OpRule` (LL engine) | 254 (`u8::MAX - 1`) | `engine::ll` (`E_LL_TOO_MANY_TIERS`); Pratt binding powers are `u8` with `rbp = p + 1` |
+| LR states & productions | `2^30 - 1` (~1.07 billion each) | `engine::lr::table` (`E_LR_CAPACITY`); 2-bit action tag at shift 30 |
+| Symbols per BNF production RHS | 65,535 (`u16::MAX`) | `engine::lr::bnf` (`E_LR_CAPACITY`); `LrProduction::rhs_len` is `u16` |
+
+---
+
+## 2. Current Limitations
+
+### Lexer Limitations
+
+- **Single lexer mode only**: `LexPlan::modes` currently always contains exactly one `ModeDfa`. Stateful/modal lexing (such as nested block comments, raw string delimiters, or string interpolation) is not yet supported.
+- **No empty-matching terminals**: Any terminal whose pattern matches the empty string is rejected (`E_LEX_EMPTY_MATCH`).
+- **No word-boundary assertions**: `\b` and `\B` are rejected (`E_LEX_WORD_BOUNDARY`) because dense byte DFAs cannot reliably track Unicode word boundaries across lookbehind/lookahead.
+- **Regular languages only**: Backreferences and arbitrary lookahead/lookbehind assertions are unsupported by `regex-automata` dense DFAs.
+- **No lazy quantifiers under maximal munch**: The DFA runs maximal munch (`MatchKind::All`), so `*?` matches the same longest span as `*`. Write block-comment patterns with explicit negated terminators (or import `std.comment.C_BLOCK`).
+- **No user-defined terminal priorities or declaration-order fallback**: Priorities are fixed by origin (`200` literals, `100` user/anonymous regexes, `50`–`60` `std.*`). Equal-priority, equal-kind overlaps are hard compile errors (`E_LEX_AMBIGUOUS`).
+- **`trivia` channel attachment**: `trivia` tokens are preserved in `Tree::tokens` with `trivia_mask[i] == true`, but they are **not** inserted as child `Edge`s on CST nodes and are omitted by `format_sexpr()`. `skip` tokens are discarded completely and do not appear in `Tree::tokens`.
+
+### Grammar & Schema Limitations
+
+- **No surface glob imports**: Although `hir::lower` contains internal support for `*` module items, `syntax::parser` currently requires explicit imported names (`use std.num.UINT` or `use std.num.{UINT, DECIMAL}`).
+- **No surface bounded repetitions**: `ExprKind::Repeat { min, max }` and both engines support arbitrary `{min, max}` bounds internally, but `.ehwaz` surface syntax currently exposes `?`, `*`, and `+` only.
+- **Strict `inline` rules**:
+  - Precedence rules cannot be `inline` (`E_SCHEMA_INLINE_OP`).
+  - `inline` rules cannot be directly labeled (`E_SCHEMA_LABEL_INLINE`); reference them bare to forward their internal fields.
+- **Strict label targets**: Labels cannot directly capture sequences, empty expressions, nested labels, or heterogeneous alternations (`E_SCHEMA_COMPLEX_LABEL`). Captures of the same field name in one struct/variant must agree on `FieldType` (`E_SCHEMA_HETEROGENEOUS_FIELD`).
+- **All-or-none variant tagging**: Either every top-level arm (and every atom + tier arm in a precedence rule) has `-> Variant`, or none of them do (`E_SCHEMA_MIXED_VARIANTS`). Duplicate delegating targets within the same enum are disallowed (`E_SCHEMA_DUP_DELEGATE`).
+- **No embedded semantic actions**: Grammars declare syntax and AST structure only; custom host-language action code blocks are intentionally excluded to preserve engine and backend independence.
+- **Context-free scope**: Context-sensitive constructs (such as indentation-sensitive off-side blocks, C `typedef` disambiguation, or JavaScript automatic semicolon insertion) cannot be expressed directly in `.ehwaz` without external pre/post-processing.
+- **Monomorphization restriction**: Parameterized rule templates cannot be `start` (`E2009`) and cannot recurse with diverging type arguments (`E2019`).
+
+### Parser Strategy Limitations
+
+- **LL(k) + Pratt**:
+  - Direct and mutual left recursion outside `>` precedence tiers is rejected (`E_LL_LEFT_RECURSION`).
+  - Lookahead is capped at `k = 4` (`E_LL_CONFLICT`).
+  - `led` operator start tokens must be disjoint from the rule's external `FOLLOW_1` set (`E_LL_OP_FOLLOW_CONFLICT`).
+- **LALR(1)**:
+  - Strictly 1-token lookahead; grammars requiring `k >= 2` lookahead or canonical LR(1) state splitting (LR(1) \ LALR(1)) will fail with `E_LR_CONFLICT`.
+  - No ad-hoc `%left`/`%right` conflict suppression on arbitrary shift/reduce or reduce/reduce conflicts—all operator precedence must be expressed structurally via `>` tiers, and remaining conflicts are hard errors (`E_LR_CONFLICT`).
+
+### Error Recovery & AST Fallbacks
+
+- **Recovery shapes are engine-specific**: 4-way S-expression parity (`interpret(LL) == interpret(LALR) == rust(LL) == rust(LALR)`) is guaranteed for **valid inputs**. On invalid inputs, LL and LALR error recovery use different synchronization heuristics and may produce different `Error` node shapes.
+- **`max_errors: 0` difference**: Generated Rust `parse_recovering` records `0` errors when `RecoveryOptions { max_errors: 0 }` is passed, whereas the `ehwaz::parse_source_recovering` interpreter clamps `max_errors` to at least `1`.
+- **Non-panicking AST getters on recovered trees**: To keep typed AST traversal safe on error-recovered trees, `Cardinality::One` getters never panic if a child is missing—token getters return `""`, child node getters fall back to `self.0`, and enum `.kind()` returns `ErrorVariant(node)`. Always check `report.has_errors()` (or inspect `NodeKind::Error` / `ErrorVariant`) when handling recovered trees.
+
+### Backend Limitations
+
+- **Rust only in v2**: `TargetKind::Rust` (Rust Edition 2024, MSRV 1.88) is currently the only implemented code-generation backend. `emit::symbols::Language::Kotlin` is already present for keyword/string-literal hygiene, ready for a future Kotlin emitter.
+- **Generated parser borrowing lifetime**: Generated Rust `Tree<'src>` and `Parsed<'src>` borrow `&'src str` from the input string; the source buffer must outlive the parsed tree and all typed AST views.
+
+---
+
+## 3. Guarantees
+
+When compilation succeeds without errors, Ehwaz v2 guarantees:
+
+1. **Deterministic compilation**: Identical inputs produce byte-for-byte identical plans, tables, and generated Rust output.
+2. **4-way CST parity on valid inputs**: `interpret(LL)`, `interpret(LALR)`, `emit_rust(LL)`, and `emit_rust(LALR)` produce identical canonical S-expressions whenever both engines accept the grammar.
+3. **Zero-dependency, warning-free Rust output**: Every generated Rust file passes `syn::parse_file`, is formatted with `prettyplease`, and compiles cleanly with `rustc --edition 2024 -D warnings` (both `--crate-type lib` and empty `bin`).
+4. **Termination & UTF-8 safety**: Both strict and recovering lexers/parsers always advance on valid UTF-8 scalar boundaries and guarantee termination without panicking on arbitrary valid UTF-8 inputs.
+
+---
+
+## 4. Repository & Engineering Conventions
+
+Contributors working on `ehwaz` and `ehwaz-cli` should follow these conventions:
+
+### Rust Toolchain & Lints
+
+- **Edition**: Rust **2024**, MSRV **1.88** (enforced in workspace `Cargo.toml` and CI).
+- **Zero-warning policy**: Both crates inherit `[workspace.lints]`:
+  - `rust.warnings = "deny"`
+  - `clippy.all = "deny"`
+  - CI also enforces `cargo fmt --all -- --check` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.
+- **Minimal runtime dependencies**: Keep `crates/ehwaz` lean—test-only crates (such as `regex` and `tempfile`) belong strictly under `[dev-dependencies]`.
+
+### Compiler & Codegen Conventions
+
+- **Arena IDs everywhere**: Reference grammar entities by strongly-typed `u32` IDs from `arena.rs`, never raw `usize` indices or string lookups in hot paths.
+- **Deterministic iteration**: Use `FxHashMap` / `FxHashSet` for fast internal membership and caching, but never depend on hash iteration order for emitted code, tables, diagnostics, or lookahead sets (sort explicitly or use `BTreeMap` / `BTreeSet` / arena order).
+- **Diagnostic quality**: Every compile error should carry a stable code, a primary span label, secondary spans for conflicting/prior definitions where applicable, and concrete witnesses (e.g. conflicting lookahead tuple or shortest LR witness prefix).
+- **Grammar formatting**: Format `.ehwaz` files with `ehwaz fmt --width 100`.
+- **Self-contained crates**: Keep integration test fixtures inside `crates/<crate>/tests/fixtures/` rather than reaching outside crate boundaries so `cargo package` tarballs build and pass all tests standalone.

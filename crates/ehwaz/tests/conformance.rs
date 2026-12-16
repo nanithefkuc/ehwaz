@@ -1,0 +1,1460 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use ehwaz::{
+    CompiledGrammar, EngineKind, EnginePlan, MemorySourceProvider, RecoveryOptions, compile_source,
+    emit_rust, format_sexpr, format_source, parse_source, parse_source_recovering,
+};
+
+fn compile_all_five(
+    grammar_src: &str,
+) -> (
+    CompiledGrammar,
+    CompiledGrammar,
+    CompiledGrammar,
+    CompiledGrammar,
+    CompiledGrammar,
+) {
+    let provider = MemorySourceProvider::new();
+    let ll = compile_source("test", "test.ehwaz", grammar_src, EngineKind::Ll, &provider)
+        .unwrap_or_else(|(sm, d)| panic!("LL compile failed:\n{}", d.render_human(&sm, false)));
+    let lr = compile_source(
+        "test",
+        "test.ehwaz",
+        grammar_src,
+        EngineKind::Lalr,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| panic!("LALR compile failed:\n{}", d.render_human(&sm, false)));
+    let ielr = compile_source(
+        "test",
+        "test.ehwaz",
+        grammar_src,
+        EngineKind::Ielr,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| panic!("IELR compile failed:\n{}", d.render_human(&sm, false)));
+    let glr = compile_source(
+        "test",
+        "test.ehwaz",
+        grammar_src,
+        EngineKind::Glr,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| panic!("GLR compile failed:\n{}", d.render_human(&sm, false)));
+    let packrat = compile_source(
+        "test",
+        "test.ehwaz",
+        grammar_src,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| panic!("Packrat compile failed:\n{}", d.render_human(&sm, false)));
+    (ll, lr, ielr, glr, packrat)
+}
+
+fn compile_pair(grammar_src: &str) -> (CompiledGrammar, CompiledGrammar) {
+    let (ll, lr, _, _, _) = compile_all_five(grammar_src);
+    (ll, lr)
+}
+
+fn compile_and_run_rust(generated_rs: &str, driver_rs: &str) -> String {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let parser_path = dir.path().join("parser.rs");
+    let main_path = dir.path().join("main.rs");
+    let rlib_path = dir.path().join("libparser.rlib");
+    let bin_path = dir.path().join("test_bin");
+
+    fs::write(&parser_path, generated_rs).expect("write parser.rs");
+    fs::write(&main_path, format!("mod parser;\n\n{driver_rs}")).expect("write main.rs");
+
+    let lib_out = Command::new("rustc")
+        .arg("--edition")
+        .arg("2024")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&parser_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output()
+        .expect("invoke rustc lib");
+    assert!(
+        lib_out.status.success(),
+        "rustc --crate-type lib failed:\n{}",
+        String::from_utf8_lossy(&lib_out.stderr)
+    );
+    assert!(
+        lib_out.stderr.is_empty(),
+        "unexpected rustc lib stderr:\n{}",
+        String::from_utf8_lossy(&lib_out.stderr)
+    );
+
+    let bin_out = Command::new("rustc")
+        .arg("--edition")
+        .arg("2024")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&main_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke rustc bin");
+    assert!(
+        bin_out.status.success(),
+        "rustc bin failed:\n{}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    assert!(
+        bin_out.stderr.is_empty(),
+        "unexpected rustc bin stderr:\n{}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+
+    let run_out = Command::new(&bin_path).output().expect("run test_bin");
+    assert!(
+        run_out.status.success(),
+        "test_bin failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    String::from_utf8(run_out.stdout).expect("utf-8 stdout")
+}
+
+fn rust_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn assert_four_way_equal(
+    grammar_src: &str,
+    accept_samples: &[&str],
+    reject_samples: &[&str],
+    recover_sample: Option<&str>,
+    extra_driver_checks: &str,
+) -> Vec<String> {
+    let (ll, lr, ielr, glr, packrat) = compile_all_five(grammar_src);
+    let engines = [
+        ("LL", &ll),
+        ("LALR", &lr),
+        ("IELR", &ielr),
+        ("GLR", &glr),
+        ("Packrat", &packrat),
+    ];
+
+    let mut expected_sexprs = Vec::with_capacity(accept_samples.len());
+    for &sample in accept_samples {
+        let ll_tree =
+            parse_source(&ll, sample).unwrap_or_else(|e| panic!("LL failed on `{sample}`: {e}"));
+        let ll_sexpr = format_sexpr(&ll_tree, &ll.hir, &ll.schema);
+        for &(label, compiled) in &engines[1..] {
+            let tree = parse_source(compiled, sample)
+                .unwrap_or_else(|e| panic!("{label} failed on `{sample}`: {e}"));
+            let sexpr = format_sexpr(&tree, &compiled.hir, &compiled.schema);
+            assert_eq!(
+                ll_sexpr, sexpr,
+                "LL vs {label} interpreter mismatch on `{sample}`"
+            );
+        }
+        expected_sexprs.push(ll_sexpr);
+    }
+
+    for &sample in reject_samples {
+        for &(label, compiled) in &engines {
+            parse_source(compiled, sample)
+                .expect_err(&format!("{label} interpreter should reject `{sample}`"));
+        }
+    }
+
+    if let Some(bad) = recover_sample {
+        for &(label, compiled) in &engines {
+            let rep = parse_source_recovering(compiled, bad, RecoveryOptions::default());
+            assert!(
+                !rep.errors.is_empty(),
+                "{label} recover should record errors on `{bad}`"
+            );
+        }
+    }
+
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (idx, (&sample, exp)) in accept_samples.iter().zip(&expected_sexprs).enumerate() {
+        let s_lit = rust_escape(sample);
+        let e_lit = rust_escape(exp);
+        driver.push_str(&format!(
+            "    let parsed_{idx} = parse({s_lit}).expect(\"valid sample {idx}\");\n    assert_eq!(parsed_{idx}.tree().format_sexpr(), {e_lit});\n"
+        ));
+    }
+    for (idx, &sample) in reject_samples.iter().enumerate() {
+        let s_lit = rust_escape(sample);
+        driver.push_str(&format!(
+            "    assert!(parse({s_lit}).is_err(), \"should reject bad sample {idx}\");\n"
+        ));
+    }
+    if let Some(bad) = recover_sample {
+        let b_lit = rust_escape(bad);
+        driver.push_str(&format!(
+            "    let rep = parse_recovering({b_lit}, RecoveryOptions::default());\n    assert!(!rep.errors.is_empty());\n    assert!(!rep.tree().nodes.is_empty());\n"
+        ));
+    }
+    driver.push_str(extra_driver_checks);
+    driver.push_str("\n    println!(\"ok\");\n}\n");
+
+    for &(label, compiled) in &engines {
+        let rs =
+            emit_rust(compiled).unwrap_or_else(|d| panic!("emit Rust failed for {label}: {d:?}"));
+        assert_eq!(
+            compile_and_run_rust(&rs, &driver).trim(),
+            "ok",
+            "generated Rust driver failed for {label}"
+        );
+    }
+
+    expected_sexprs
+}
+
+#[test]
+fn conformance_full_operator_precedence_matrix_and_borrowed_ast() {
+    let grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+use std.comment.C_BLOCK
+
+skip WHITESPACE
+trivia C_BLOCK
+
+start program = stmts:stmt*
+
+stmt = "let" name:IDENT "=" value:expr ";" -> Let
+     | value:expr ";"                     -> Expr
+
+expr = UINT                               -> Int
+     | IDENT                              -> Var
+     | "(" inner:expr ")"                 -> Paren
+     > postfix
+       callee:expr "(" (args:expr ("," args:expr)*)? ")" -> Call
+     | arr:expr "[" idx:expr "]"          -> Index
+     > right
+       lhs:expr "^" rhs:expr              -> Pow
+     > prefix
+       "-" operand:expr                   -> Neg
+     > left
+       lhs:expr "*" rhs:expr              -> Mul
+     | lhs:expr "/" rhs:expr              -> Div
+     > left
+       lhs:expr "+" rhs:expr              -> Add
+     | lhs:expr "-" rhs:expr              -> Sub
+     > nonassoc
+       lhs:expr "<" rhs:expr              -> Lt
+     | lhs:expr "<=" rhs:expr             -> Le
+     > right
+       cond:expr "?" then_val:expr ":" else_val:expr -> Ternary
+"#;
+
+    let valid = [
+        "2 + 3 * 4;",
+        "2 * 3 + 4;",
+        "2 - 3 - 4;",
+        "2 ^ 3 ^ 4;",
+        "-2 ^ 2;",
+        "2 ^ -3;",
+        "-2 ^ -3 ^ 4;",
+        "(a < b) < c;",
+        "f()();",
+        "f(a, b)[i];",
+        "a ? b : c ? d : e;",
+        "2-3;",
+        "letter + 1;",
+        "let letter = 2-3;",
+    ];
+    let invalid = ["a < b < c;", "a < b <= c;", "1 + * 2;", "let + 1;"];
+
+    let ast_checks = r#"
+    let parsed_ast = parse("let x = -2^2; 2-3; a ? b : c ? d : e;").expect("ast check");
+    let prog = parsed_ast.root();
+    let stmts: Vec<_> = prog.stmts().collect();
+    assert_eq!(stmts.len(), 3);
+    match stmts[0].kind() {
+        StmtKind::Let(let_s) => {
+            assert_eq!(let_s.name(), "x");
+            match let_s.value().kind() {
+                ExprKind::Neg(neg) => match neg.operand().kind() {
+                    ExprKind::Pow(pow) => {
+                        assert_eq!(pow.lhs().text(), "2");
+                        assert_eq!(pow.rhs().text(), "2");
+                    }
+                    other => panic!("expected Pow under Neg, got {other:?}"),
+                },
+                other => panic!("expected Neg, got {other:?}"),
+            }
+        }
+        other => panic!("expected Let, got {other:?}"),
+    }
+    match stmts[1].kind() {
+        StmtKind::Expr(e) => {
+            assert_eq!(e.value().text(), "2-3");
+            let non_trivia: Vec<_> = parsed_ast.tree().tokens.iter().map(|t| t.kind).collect();
+            assert!(non_trivia.contains(&TokenKind::Uint));
+        }
+        other => panic!("expected Expr, got {other:?}"),
+    }
+    match stmts[2].kind() {
+        StmtKind::Expr(e) => match e.value().kind() {
+            ExprKind::Ternary(t) => {
+                assert_eq!(t.cond().text(), "a");
+                assert_eq!(t.then_val().text(), "b");
+                assert!(matches!(t.else_val().kind(), ExprKind::Ternary(_)));
+            }
+            other => panic!("expected Ternary, got {other:?}"),
+        },
+        other => panic!("expected Expr, got {other:?}"),
+    }
+    // Check 2-3 token count (UINT, "-", UINT, ";")
+    let two_minus_three = parse("2-3;").expect("2-3 parses");
+    assert_eq!(two_minus_three.tree().tokens.len(), 4);
+"#;
+
+    let sexprs = assert_four_way_equal(grammar, &valid, &invalid, Some("1 + * 2;"), ast_checks);
+
+    // Explicit sanity checks on precedence/associativity shapes.
+    assert_eq!(
+        sexprs[0],
+        "(Program stmts=(StmtExpr value=(ExprAdd lhs=(ExprInt \"2\") \"+\" rhs=(ExprMul lhs=(ExprInt \"3\") \"*\" rhs=(ExprInt \"4\"))) \";\"))"
+    );
+    assert_eq!(
+        sexprs[2],
+        "(Program stmts=(StmtExpr value=(ExprSub lhs=(ExprSub lhs=(ExprInt \"2\") \"-\" rhs=(ExprInt \"3\")) \"-\" rhs=(ExprInt \"4\")) \";\"))"
+    );
+    assert_eq!(
+        sexprs[3],
+        "(Program stmts=(StmtExpr value=(ExprPow lhs=(ExprInt \"2\") \"^\" rhs=(ExprPow lhs=(ExprInt \"3\") \"^\" rhs=(ExprInt \"4\"))) \";\"))"
+    );
+    assert_eq!(
+        sexprs[4],
+        "(Program stmts=(StmtExpr value=(ExprNeg \"-\" operand=(ExprPow lhs=(ExprInt \"2\") \"^\" rhs=(ExprInt \"2\"))) \";\"))"
+    );
+    assert_eq!(
+        sexprs[5],
+        "(Program stmts=(StmtExpr value=(ExprPow lhs=(ExprInt \"2\") \"^\" rhs=(ExprNeg \"-\" operand=(ExprInt \"3\"))) \";\"))"
+    );
+}
+
+#[test]
+fn conformance_json_corpus_and_borrowed_ast() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sample_path = manifest_dir.join("tests/fixtures/json/sample.txt");
+    let sample = fs::read_to_string(&sample_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", sample_path.display()));
+
+    let json_grammar = r#"
+use std.json.{NUMBER, STRING, WHITESPACE}
+
+skip WHITESPACE
+
+start value = object              -> Obj
+            | array               -> Arr
+            | raw:STRING          -> Str
+            | raw:NUMBER          -> Num
+            | "true"              -> True
+            | "false"             -> False
+            | "null"              -> Null
+
+object = "{" (pairs:pair ("," pairs:pair)*)? "}"
+pair = key:STRING ":" val:value
+array = "[" (items:value ("," items:value)*)? "]"
+"#;
+
+    let nested =
+        r#"{"empty_obj": {}, "empty_arr": [], "flag": false, "none": null, "num": -12.5e2}"#;
+    let ast_checks = r#"
+    let parsed_json = parse("{\"a\": [1, 2, 3], \"ok\": true}").expect("sample json");
+    match parsed_json.root().kind() {
+        ValueKind::Obj(obj) => {
+            let pairs: Vec<_> = obj.pairs().collect();
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(pairs[0].key(), "\"a\"");
+            match pairs[0].val().kind() {
+                ValueKind::Arr(arr) => {
+                    let items: Vec<_> = arr.items().collect();
+                    assert_eq!(items.len(), 3);
+                    assert_eq!(items[0].text(), "1");
+                    assert_eq!(items[2].text(), "3");
+                }
+                other => panic!("expected Arr, got {other:?}"),
+            }
+            assert_eq!(pairs[1].key(), "\"ok\"");
+            assert!(matches!(pairs[1].val().kind(), ValueKind::True(_)));
+        }
+        other => panic!("expected Obj, got {other:?}"),
+    }
+"#;
+
+    assert_four_way_equal(
+        json_grammar,
+        &[sample.trim(), nested],
+        &["{\"a\": [1, }", "{\"a\": }"],
+        Some("{\"a\": [1, ], \"b\": }"),
+        ast_checks,
+    );
+}
+
+#[test]
+fn conformance_language_delegating_inline_trivia_and_borrowed_ast() {
+    let grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+use std.comment.C_BLOCK
+
+skip WHITESPACE
+trivia C_BLOCK
+
+start program = stmts:stmt*
+
+stmt = let_stmt            -> Let
+     | return_stmt         -> Return
+     | value:expr semi     -> ExprStmt
+
+inline semi = ";"
+inline type_ann = ":" ty:IDENT
+
+let_stmt = "let" name:IDENT type_ann? ("=" value:expr)? semi
+return_stmt = "return" value:expr? semi
+
+expr = UINT                -> Lit
+     | IDENT               -> Var
+     > left
+       lhs:expr "+" rhs:expr -> Add
+"#;
+
+    let sample = "/* lead */ let x: int = 1 + 2; /* mid */ return x; /* tail */";
+    let (ll, lr) = compile_pair(grammar);
+    let ll_tree = parse_source(&ll, sample).expect("LL parse");
+    let lr_tree = parse_source(&lr, sample).expect("LR parse");
+
+    let ll_trivia = ll_tree
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| ll_tree.trivia_mask[*i])
+        .count();
+    let lr_trivia = lr_tree
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| lr_tree.trivia_mask[*i])
+        .count();
+    assert_eq!(ll_trivia, 3);
+    assert_eq!(lr_trivia, 3);
+
+    let ast_checks = &format!(
+        r#"
+    let parsed_lang = parse({s_lit}).expect("language sample");
+    let trivia_texts: Vec<&str> = parsed_lang
+        .tree()
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| parsed_lang.tree().is_trivia(*i))
+        .map(|(_, t)| t.text(parsed_lang.tree().source))
+        .collect();
+    assert_eq!(trivia_texts, vec!["/* lead */", "/* mid */", "/* tail */"]);
+    let stmts: Vec<_> = parsed_lang.root().stmts().collect();
+    assert_eq!(stmts.len(), 2);
+    match stmts[0].kind() {{
+        StmtKind::Let(let_s) => {{
+            assert_eq!(let_s.name(), "x");
+            assert_eq!(let_s.ty(), Some("int"));
+            let val = let_s.value().expect("initializer present");
+            assert!(matches!(val.kind(), ExprKind::Add(_)));
+        }}
+        other => panic!("expected zero-wrapper Let(LetStmt), got {{other:?}}"),
+    }}
+    match stmts[1].kind() {{
+        StmtKind::Return(ret_s) => {{
+            assert_eq!(ret_s.value().expect("ret val").text(), "x");
+        }}
+        other => panic!("expected Return(ReturnStmt), got {{other:?}}"),
+    }}
+"#,
+        s_lit = rust_escape(sample)
+    );
+
+    assert_four_way_equal(
+        grammar,
+        &[sample, "let z; 42;"],
+        &["let = 1;"],
+        None,
+        ast_checks,
+    );
+}
+
+#[test]
+fn conformance_unified_javascript_payload_four_way_equal() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let payload_path = manifest_dir.join("tests/fixtures/javascript/sample_payload.js");
+    let payload = fs::read_to_string(&payload_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", payload_path.display()));
+
+    let js_grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+use std.comment.{C_LINE, C_BLOCK}
+use std.string.{DOUBLE_QUOTED, SINGLE_QUOTED}
+
+skip WHITESPACE, C_LINE, C_BLOCK
+
+start program = items:stmt*
+
+stmt = var_decl    -> VarDecl
+     | fn_decl     -> FnDecl
+     | if_stmt     -> IfStmt
+     | while_stmt  -> WhileStmt
+     | return_stmt -> ReturnStmt
+     | block       -> BlockStmt
+     | value:expr ";" -> ExprStmt
+
+inline var_kw = "const" | "let" | "var"
+
+var_decl = var_kw name:IDENT ("=" init:expr)? ";"
+fn_decl = "function" name:IDENT "(" (params:IDENT ("," params:IDENT)*)? ")" body:block
+if_stmt = "if" "(" cond:expr ")" then_body:block ("else" else_body:block)?
+while_stmt = "while" "(" cond:expr ")" body:block
+return_stmt = "return" value:expr? ";"
+block = "{" stmts:stmt* "}"
+
+expr = UINT                  -> Num
+     | DOUBLE_QUOTED         -> DoubleStr
+     | SINGLE_QUOTED         -> SingleStr
+     | IDENT                 -> Var
+     | "(" inner:expr ")"    -> Group
+     > postfix
+       callee:expr "(" (args:expr ("," args:expr)*)? ")" -> Call
+     > prefix
+       "-" operand:expr      -> Neg
+     > left
+       lhs:expr "*" rhs:expr -> Mul
+     | lhs:expr "/" rhs:expr -> Div
+     > left
+       lhs:expr "+" rhs:expr -> Add
+     | lhs:expr "-" rhs:expr -> Sub
+     > nonassoc
+       lhs:expr "<=" rhs:expr -> Le
+     | lhs:expr "<" rhs:expr  -> Lt
+     | lhs:expr ">=" rhs:expr -> Ge
+     | lhs:expr ">" rhs:expr  -> Gt
+     > right
+       lhs:expr "=" rhs:expr  -> Assign
+"#;
+
+    let ast_checks = &format!(
+        r#"
+    let parsed_js = parse({p_lit}).expect("sample_payload.js parses");
+    let items: Vec<_> = parsed_js.root().items().collect();
+    assert_eq!(items.len(), 7);
+    match items[0].kind() {{
+        StmtKind::VarDecl(v) => {{
+            assert_eq!(v.name(), "x");
+            assert_eq!(v.init().expect("init").text(), "42");
+        }}
+        other => panic!("expected VarDecl, got {{other:?}}"),
+    }}
+    match items[4].kind() {{
+        StmtKind::FnDecl(f) => {{
+            assert_eq!(f.name(), "fib");
+            let params: Vec<_> = f.params().collect();
+            assert_eq!(params, vec!["n"]);
+        }}
+        other => panic!("expected FnDecl, got {{other:?}}"),
+    }}
+"#,
+        p_lit = rust_escape(&payload)
+    );
+
+    assert_four_way_equal(
+        js_grammar,
+        &[&payload],
+        &["const x = ;", "function f(a,) {}"],
+        Some("const x = 1 + * 2; let y = 3;"),
+        ast_checks,
+    );
+}
+
+#[test]
+fn conformance_ll2_guarded_cycle() {
+    let grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+
+skip WHITESPACE
+
+start program = stmts:stmt*
+
+stmt = name:IDENT "=" value:term ";"          -> Assign
+     | callee:IDENT "(" arg:term? ")" ";"     -> CallStmt
+     | "{" inner:stmt* "}"                    -> Block
+
+term = target:IDENT "(" nested:term ")"       -> Wrap
+     | target:IDENT "=" val:UINT              -> InlineAssign
+     | raw:UINT                               -> Int
+     | raw:IDENT                              -> Var
+"#;
+
+    let valid = [
+        "x = 1; log(y); { a = wrap(b = 2); inner(); }",
+        "outer(f(k = 9));",
+    ];
+    assert_four_way_equal(grammar, &valid, &["x + 1;"], None, "");
+}
+
+#[test]
+fn conformance_rust_identifier_hygiene_and_raw_sexpr_names() {
+    let grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+
+skip WHITESPACE
+
+start tree = items:type*
+
+type = "fn" fn:IDENT "in" in:match ";"   -> Fn
+     | "match" node:IDENT "=" match:UINT ";" -> Match
+
+match = type:IDENT -> Type
+      | Self:UINT  -> Self
+"#;
+
+    let sample = "fn foo in bar; match x = 42; fn baz in 7;";
+    let ast_checks = r#"
+    let parsed_kw = parse("fn foo in bar; match x = 42; fn baz in 7;").expect("keyword sample");
+    let items: Vec<_> = parsed_kw.root().items().collect();
+    assert_eq!(items.len(), 3);
+    match items[0].kind() {
+        TypeKind::Fn(f) => {
+            assert_eq!(f.fn_(), "foo");
+            match f.in_().kind() {
+                MatchKind::Type(t) => assert_eq!(t.type_(), "bar"),
+                other => panic!("expected MatchKind::Type, got {other:?}"),
+            }
+        }
+        other => panic!("expected TypeKind::Fn, got {other:?}"),
+    }
+    match items[1].kind() {
+        TypeKind::Match(m) => {
+            assert_eq!(m.node_2(), "x");
+            assert_eq!(m.match_(), "42");
+        }
+        other => panic!("expected TypeKind::Match, got {other:?}"),
+    }
+    match items[2].kind() {
+        TypeKind::Fn(f) => match f.in_().kind() {
+            MatchKind::Self_(s) => assert_eq!(s.self_(), "7"),
+            other => panic!("expected MatchKind::Self_, got {other:?}"),
+        },
+        other => panic!("expected TypeKind::Fn, got {other:?}"),
+    }
+"#;
+
+    let sexprs = assert_four_way_equal(grammar, &[sample], &["fn foo;"], None, ast_checks);
+    assert!(sexprs[0].contains("(TypeFn \"fn\" fn=\"foo\" \"in\" in=(MatchType type=\"bar\")"));
+    assert!(sexprs[0].contains("(TypeMatch \"match\" node=\"x\" \"=\" match=\"42\""));
+    assert!(sexprs[0].contains("in=(MatchSelf Self=\"7\")"));
+}
+
+#[test]
+fn conformance_formatter_alignment_wrapping_comments_idempotency_and_compile() {
+    let messy = r#"
+// Header comment
+use std.ascii.IDENT; use std.num.UINT; use std.ws.WHITESPACE;
+skip WHITESPACE
+/* start rule */
+start expr = a:IDENT -> Var | n:UINT -> Num
+           | "(" first_long_field:expr "," second_long_field:expr "," third_long_field:expr ")" -> TripleTuple // trailing note
+           > left lhs:expr "+" rhs:expr -> Add | lhs:expr "-" rhs:expr -> Sub;
+"#;
+
+    let wide = format_source(messy, 120).expect("format wide");
+    assert_eq!(
+        format_source(&wide, 120).expect("reformat wide"),
+        wide,
+        "wide formatting must be idempotent"
+    );
+    assert!(wide.contains("// Header comment"));
+    assert!(wide.contains("/* start rule */"));
+    assert!(wide.contains("// trailing note"));
+
+    // Verify `->` column alignment across consecutive short arms `-> Var` and `-> Num`.
+    let var_arrow_col = wide
+        .lines()
+        .find(|l| l.contains("-> Var"))
+        .and_then(|l| l.find("->"))
+        .expect("Var arrow line");
+    let num_arrow_col = wide
+        .lines()
+        .find(|l| l.contains("-> Num"))
+        .and_then(|l| l.find("->"))
+        .expect("Num arrow line");
+    assert_eq!(var_arrow_col, num_arrow_col, "arrows should align:\n{wide}");
+
+    let narrow = format_source(messy, 50).expect("format narrow");
+    assert_eq!(
+        format_source(&narrow, 50).expect("reformat narrow"),
+        narrow,
+        "narrow formatting must be idempotent"
+    );
+    // Labels must never be split across `field:\nexpr`.
+    assert!(!narrow.contains(":\n"));
+
+    // Round-trip compilation after formatting produces identical trees.
+    let provider = MemorySourceProvider::new();
+    let orig_lr = compile_source("fmt_test", "orig.ehwaz", messy, EngineKind::Lalr, &provider)
+        .expect("orig compiles");
+    let fmt_lr = compile_source(
+        "fmt_test",
+        "fmt.ehwaz",
+        &narrow,
+        EngineKind::Lalr,
+        &provider,
+    )
+    .expect("formatted compiles");
+    let input = "(1, 2, x) + y";
+    let t1 = format_sexpr(
+        &parse_source(&orig_lr, input).unwrap(),
+        &orig_lr.hir,
+        &orig_lr.schema,
+    );
+    let t2 = format_sexpr(
+        &parse_source(&fmt_lr, input).unwrap(),
+        &fmt_lr.hir,
+        &fmt_lr.schema,
+    );
+    assert_eq!(t1, t2);
+}
+
+#[test]
+fn conformance_stress_large_lr_grammar_beyond_1000_states_and_prods() {
+    use std::fmt::Write as _;
+
+    let count = 550usize;
+    let mut grammar = String::from("use std.ws.WHITESPACE\nskip WHITESPACE\n\nstart program = ");
+    for i in 0..count {
+        if i > 0 {
+            grammar.push_str(" | ");
+        }
+        let _ = write!(grammar, "r_{i:04} -> Arm{i:04}");
+    }
+    grammar.push_str("\n\n");
+    for i in 0..count {
+        let _ = writeln!(
+            grammar,
+            "r_{i:04} = \"kw_{i:04}\" a:\"a_{i:04}\" b:\"b_{i:04}\""
+        );
+    }
+
+    let provider = MemorySourceProvider::new();
+    let lr = compile_source("big_lr", "big.ehwaz", &grammar, EngineKind::Lalr, &provider)
+        .expect("large LR grammar compiles");
+    match &lr.engine {
+        EnginePlan::Lr(plan) => {
+            assert!(
+                plan.num_states > 1000,
+                "expected > 1000 LR states, got {}",
+                plan.num_states
+            );
+            assert!(
+                plan.productions.len() > 1000,
+                "expected > 1000 LR productions, got {}",
+                plan.productions.len()
+            );
+        }
+        other => panic!("expected Lr plan, got {other:?}"),
+    }
+
+    let sample_first = "kw_0000 a_0000 b_0000";
+    let sample_last = "kw_0549 a_0549 b_0549";
+    let exp_first = format_sexpr(
+        &parse_source(&lr, sample_first).expect("interp first"),
+        &lr.hir,
+        &lr.schema,
+    );
+    let exp_last = format_sexpr(
+        &parse_source(&lr, sample_last).expect("interp last"),
+        &lr.hir,
+        &lr.schema,
+    );
+
+    let lr_rs = emit_rust(&lr).expect("emit Rust for >1000-state LR grammar");
+    let driver = format!(
+        r#"
+fn main() {{
+    use parser::*;
+    let p1 = parse("{sample_first}").expect("first arm");
+    assert_eq!(p1.tree().format_sexpr(), {exp_first});
+    let p2 = parse("{sample_last}").expect("last arm");
+    assert_eq!(p2.tree().format_sexpr(), {exp_last});
+    assert!(parse("kw_0000 a_0349 b_0000").is_err());
+    println!("ok");
+}}
+"#,
+        exp_first = rust_escape(&exp_first),
+        exp_last = rust_escape(&exp_last),
+    );
+    assert_eq!(compile_and_run_rust(&lr_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_mutual_left_recursion_ll_rejects_lalr_and_rust_parse() {
+    let grammar = r#"
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start s = root:a
+a = left:b x:"x" -> Ax
+  | y:"y"        -> Ay
+b = left:a z:"z" -> Bz
+  | w:"w"        -> Bw
+"#;
+
+    let provider = MemorySourceProvider::new();
+    let (_sm, ll_diags) = compile_source("lrec", "lrec.ehwaz", grammar, EngineKind::Ll, &provider)
+        .expect_err("LL must reject mutual left recursion");
+    assert!(
+        ll_diags.iter().any(|d| d.code == "E_LL_LEFT_RECURSION"),
+        "expected E_LL_LEFT_RECURSION, got {:?}",
+        ll_diags.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+
+    let lr = compile_source("lrec", "lrec.ehwaz", grammar, EngineKind::Lalr, &provider)
+        .expect("LALR handles mutual left recursion");
+    let sample = "w x z x";
+    let interp_sexpr = format_sexpr(
+        &parse_source(&lr, sample).expect("LALR interp parses"),
+        &lr.hir,
+        &lr.schema,
+    );
+    assert_eq!(
+        interp_sexpr,
+        "(S root=(AAx left=(BBz left=(AAx left=(BBw w=\"w\") x=\"x\") z=\"z\") x=\"x\"))"
+    );
+
+    let lr_rs = emit_rust(&lr).expect("emit mutual-left-rec LALR Rust");
+    let driver = format!(
+        r#"
+fn main() {{
+    use parser::*;
+    let p = parse("w x z x").expect("Rust LALR parses");
+    assert_eq!(p.tree().format_sexpr(), {exp});
+    println!("ok");
+}}
+"#,
+        exp = rust_escape(&interp_sexpr)
+    );
+    assert_eq!(compile_and_run_rust(&lr_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_multibyte_utf8_lex_error_span_and_line_col() {
+    let grammar = r#"
+use std.num.UINT
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start expr = val:UINT -> Num
+           > left
+             lhs:expr "+" rhs:expr -> Add
+"#;
+
+    let input = "1 + 🚀";
+    let (ll, lr) = compile_pair(grammar);
+
+    for (label, compiled) in [("LL", &ll), ("LR", &lr)] {
+        let err = parse_source(compiled, input)
+            .expect_err(&format!("{label} interpreter should fail on emoji"));
+        assert_eq!(err.code, "E_LEX_UNEXPECTED");
+        assert_eq!(err.start, 4, "{label} start byte");
+        assert_eq!(err.end, 8, "{label} end byte (4-byte UTF-8 scalar)");
+        assert_eq!(err.line_col(input), (1, 5), "{label} line_col");
+    }
+
+    let driver = r#"
+fn main() {
+    use parser::*;
+    let input = "1 + 🚀";
+    let err = parse(input).expect_err("generated parser should fail on emoji");
+    assert_eq!(err.code, "E_LEX_UNEXPECTED");
+    assert_eq!(err.start, 4);
+    assert_eq!(err.end, 8);
+    assert_eq!(&input[err.start as usize..err.end as usize], "🚀");
+    assert_eq!(err.line_col(input), (1, 5));
+    println!("ok");
+}
+"#;
+    let ll_rs = emit_rust(&ll).expect("emit LL");
+    let lr_rs = emit_rust(&lr).expect("emit LR");
+    assert_eq!(compile_and_run_rust(&ll_rs, driver).trim(), "ok");
+    assert_eq!(compile_and_run_rust(&lr_rs, driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_ielr_resolves_lr1_not_lalr1_and_emits_rust() {
+    // Contextual declaration prefix grammar that requires LR(1) state splitting:
+    // - Rejected by LL(4) (distinguishing delimiter appears after 5 tokens)
+    // - Rejected by LALR(1) (shared RHS merges `target_a` and `target_b` lookaheads into R/R conflict)
+    // - Accepted by IELR(1) with minimal split states
+    let grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+
+skip WHITESPACE
+
+start unit = items:item*
+
+item = "pub" decl:pub_target ";" -> PubItem
+     | "prv" decl:prv_target ";" -> PrvItem
+     | "pub" decl:prv_target "!" -> PubAlt
+     | "prv" decl:pub_target "?" -> PrvAlt
+
+pub_target = "fn" name:IDENT "=" val:UINT
+prv_target = "fn" name:IDENT "=" val:UINT
+"#;
+
+    let provider = MemorySourceProvider::new();
+    let (_sm, lalr_diags) = compile_source(
+        "ielr_only",
+        "ielr_only.ehwaz",
+        grammar,
+        EngineKind::Lalr,
+        &provider,
+    )
+    .expect_err("LALR(1) must reject LR(1)\\LALR(1) grammar");
+    assert!(
+        lalr_diags.iter().any(|d| d.code == "E_LR_CONFLICT"),
+        "expected E_LR_CONFLICT, got {:?}",
+        lalr_diags.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+
+    let ielr = compile_source(
+        "ielr_only",
+        "ielr_only.ehwaz",
+        grammar,
+        EngineKind::Ielr,
+        &provider,
+    )
+    .expect("IELR(1) must compile LR(1)\\LALR(1) grammar");
+    match &ielr.engine {
+        EnginePlan::Lr(plan) => {
+            assert_eq!(plan.kind, ehwaz::LrKind::Ielr);
+            assert!(
+                plan.num_states > plan.lr0_states,
+                "expected split states, got num_states={} lr0_states={}",
+                plan.num_states,
+                plan.lr0_states
+            );
+        }
+        other => panic!("expected Lr plan, got {other:?}"),
+    }
+
+    let sample = "pub fn alpha = 1; prv fn beta = 2; pub fn gamma = 3! prv fn delta = 4?";
+    let interp_tree = parse_source(&ielr, sample).expect("IELR interpreter parses");
+    let interp_sexpr = format_sexpr(&interp_tree, &ielr.hir, &ielr.schema);
+    assert_eq!(
+        interp_sexpr,
+        "(Unit items=(ItemPubItem \"pub\" decl=(PubTarget \"fn\" name=\"alpha\" \"=\" val=\"1\") \";\") items=(ItemPrvItem \"prv\" decl=(PrvTarget \"fn\" name=\"beta\" \"=\" val=\"2\") \";\") items=(ItemPubAlt \"pub\" decl=(PrvTarget \"fn\" name=\"gamma\" \"=\" val=\"3\") \"!\") items=(ItemPrvAlt \"prv\" decl=(PubTarget \"fn\" name=\"delta\" \"=\" val=\"4\") \"?\"))"
+    );
+
+    parse_source(&ielr, "pub fn bad = 1?").expect_err("invalid delimiter for pub must fail");
+    let rec_rep = parse_source_recovering(
+        &ielr,
+        "pub fn bad = ?; prv fn ok = 7;",
+        RecoveryOptions::default(),
+    );
+    assert!(!rec_rep.errors.is_empty());
+
+    let ielr_rs = emit_rust(&ielr).expect("emit Rust for IELR");
+    let driver = format!(
+        r#"
+fn main() {{
+    use parser::*;
+    let parsed = parse({sample_lit}).expect("generated IELR Rust parser parses");
+    assert_eq!(parsed.tree().format_sexpr(), {exp_lit});
+
+    let items: Vec<_> = parsed.root().items().collect();
+    assert_eq!(items.len(), 4);
+    match items[0].kind() {{
+        ItemKind::PubItem(p) => assert_eq!(p.decl().name(), "alpha"),
+        other => panic!("expected PubItem, got {{other:?}}"),
+    }}
+    match items[1].kind() {{
+        ItemKind::PrvItem(p) => assert_eq!(p.decl().val(), "2"),
+        other => panic!("expected PrvItem, got {{other:?}}"),
+    }}
+    match items[2].kind() {{
+        ItemKind::PubAlt(p) => assert_eq!(p.decl().name(), "gamma"),
+        other => panic!("expected PubAlt, got {{other:?}}"),
+    }}
+    match items[3].kind() {{
+        ItemKind::PrvAlt(p) => assert_eq!(p.decl().val(), "4"),
+        other => panic!("expected PrvAlt, got {{other:?}}"),
+    }}
+
+    assert!(parse("pub fn bad = 1?").is_err());
+    let rep = parse_recovering("pub fn bad = ?; prv fn ok = 7;", RecoveryOptions::default());
+    assert!(rep.has_errors());
+    let _ = rep.root().items().count();
+    println!("ok");
+}}
+"#,
+        sample_lit = rust_escape(sample),
+        exp_lit = rust_escape(&interp_sexpr),
+    );
+    assert_eq!(compile_and_run_rust(&ielr_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_typescript_unbounded_lookahead_glr_and_packrat() {
+    let ts_grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+
+skip WHITESPACE
+
+start program = stmts:stmt*
+
+stmt = "let" name:IDENT (":" ty:type_expr)? "=" value:expr ";" -> LetStmt
+     | value:expr ";"                                        -> ExprStmt
+
+type_expr = base:IDENT ("<" args:type_expr ("," args:type_expr)* ">")?
+
+expr = val:UINT                                                                                      -> Int
+     | name:IDENT                                                                                    -> Var
+     | "(" inner:expr ")"                                                                            -> Paren
+     > postfix
+       callee:expr "<" type_args:type_expr ("," type_args:type_expr)* ">" "(" (args:expr ("," args:expr)*)? ")" -> GenericCall
+     | callee:expr "(" (args:expr ("," args:expr)*)? ")"                                             -> Call
+     > left
+       lhs:expr "+" rhs:expr                                                                         -> Add
+     > nonassoc
+       lhs:expr "<" rhs:expr                                                                         -> Lt
+     > right
+       lhs:expr "=" rhs:expr                                                                         -> Assign
+     > prefix
+       "(" (params:param ("," params:param)*)? ")" (":" ret:type_expr)? "=>" body:expr               -> Arrow
+
+param = name:IDENT (":" ty:type_expr)?
+"#;
+
+    let provider = MemorySourceProvider::new();
+    for engine in [EngineKind::Ll, EngineKind::Lalr, EngineKind::Ielr] {
+        assert!(
+            compile_source("ts", "ts.ehwaz", ts_grammar, engine, &provider).is_err(),
+            "deterministic bounded-lookahead engine {engine:?} should reject unbounded TS grammar"
+        );
+    }
+
+    let glr = compile_source("ts", "ts.ehwaz", ts_grammar, EngineKind::Glr, &provider)
+        .unwrap_or_else(|(sm, d)| panic!("GLR compile failed:\n{}", d.render_human(&sm, false)));
+    let packrat = compile_source("ts", "ts.ehwaz", ts_grammar, EngineKind::Packrat, &provider)
+        .unwrap_or_else(|(sm, d)| {
+            panic!("Packrat compile failed:\n{}", d.render_human(&sm, false))
+        });
+
+    let samples = [
+        "let id = (x: Num, y: Num, z: Num): Num => x + y;",
+        "let empty = () => 1;",
+        "let grouped = (1 + 2);",
+        "let res: Box<Item> = map<Key, Val>(1, (a) => a + 1);",
+        "a + b < f(c);",
+    ];
+    let invalid = ["let x = ;", "a < b < c;", "(a, b);", "f<A, B>;"];
+
+    let mut expected_sexprs = Vec::with_capacity(samples.len());
+    for &sample in &samples {
+        let g_tree =
+            parse_source(&glr, sample).unwrap_or_else(|e| panic!("GLR failed on `{sample}`: {e}"));
+        let p_tree = parse_source(&packrat, sample)
+            .unwrap_or_else(|e| panic!("Packrat failed on `{sample}`: {e}"));
+        let g_sexpr = format_sexpr(&g_tree, &glr.hir, &glr.schema);
+        let p_sexpr = format_sexpr(&p_tree, &packrat.hir, &packrat.schema);
+        assert_eq!(
+            g_sexpr, p_sexpr,
+            "GLR vs Packrat TS S-expr mismatch on `{sample}`"
+        );
+        expected_sexprs.push(g_sexpr);
+    }
+
+    for &bad in &invalid {
+        parse_source(&glr, bad).expect_err(&format!("GLR should reject `{bad}`"));
+        parse_source(&packrat, bad).expect_err(&format!("Packrat should reject `{bad}`"));
+    }
+
+    let bad_rec = "let x = ; let ok = (a, b) => a + b;";
+    assert!(
+        !parse_source_recovering(&glr, bad_rec, RecoveryOptions::default())
+            .errors
+            .is_empty()
+    );
+    assert!(
+        !parse_source_recovering(&packrat, bad_rec, RecoveryOptions::default())
+            .errors
+            .is_empty()
+    );
+
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (idx, (&sample, exp)) in samples.iter().zip(&expected_sexprs).enumerate() {
+        driver.push_str(&format!(
+            "    let p_{idx} = parse({s}).expect(\"ts valid {idx}\");\n    assert_eq!(p_{idx}.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for &bad in &invalid {
+        driver.push_str(&format!(
+            "    assert!(parse({b}).is_err());\n",
+            b = rust_escape(bad)
+        ));
+    }
+    driver.push_str(
+        r#"
+    let checked = parse("let res: Box<Item> = map<Key, Val>(1, (a) => a + 1);").unwrap();
+    let stmts: Vec<_> = checked.root().stmts().collect();
+    assert_eq!(stmts.len(), 1);
+    match stmts[0].kind() {
+        StmtKind::LetStmt(ls) => {
+            assert_eq!(ls.name(), "res");
+            assert_eq!(ls.ty().unwrap().base(), "Box");
+            match ls.value().kind() {
+                ExprKind::GenericCall(gc) => {
+                    assert_eq!(gc.callee().text(), "map");
+                    let targs: Vec<_> = gc.type_args().map(|t| t.base()).collect();
+                    assert_eq!(targs, vec!["Key", "Val"]);
+                    let args: Vec<_> = gc.args().collect();
+                    assert_eq!(args.len(), 2);
+                    assert!(matches!(args[1].kind(), ExprKind::Arrow(_)));
+                }
+                other => panic!("expected GenericCall, got {other:?}"),
+            }
+        }
+        other => panic!("expected LetStmt, got {other:?}"),
+    }
+    let rep = parse_recovering("let x = ; let ok = (a, b) => a + b;", RecoveryOptions::default());
+    assert!(rep.has_errors());
+    let _ = rep.root().stmts().count();
+    println!("ok");
+}
+"#,
+    );
+
+    let glr_rs = emit_rust(&glr).expect("emit Rust for TS GLR");
+    let packrat_rs = emit_rust(&packrat).expect("emit Rust for TS Packrat");
+    assert_eq!(compile_and_run_rust(&glr_rs, &driver).trim(), "ok");
+    assert_eq!(compile_and_run_rust(&packrat_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_kotlin_function_types_and_modifiers_glr_and_packrat() {
+    let kt_grammar = r#"
+use std.ascii.IDENT
+use std.num.UINT
+use std.ws.WHITESPACE
+
+skip WHITESPACE
+
+start file = decls:decl*
+
+decl = modifier* "fun" name:k_ident "(" (params:param ("," params:param)*)? ")" (":" ret:type_ref)? ";" -> FunDecl
+     | modifier* "val" name:k_ident ":" ty:type_ref "=" value:expr ";"                                     -> ValDecl
+     | target:k_ident "=" value:expr ";"                                                                   -> AssignDecl
+
+inline modifier = mods:("data" | "open" | "suspend")
+
+k_ident = IDENT     -> Id
+        | "data"    -> KwData
+        | "open"    -> KwOpen
+        | "suspend" -> KwSuspend
+
+param = name:k_ident ":" ty:type_ref
+
+type_ref = "(" (params:type_ref ("," params:type_ref)*)? ")" "->" ret:type_ref -> FnType
+         | "(" inner:type_ref ")"                                              -> ParenType
+         | name:IDENT                                                          -> NamedType
+
+expr = UINT              -> Int
+     | name:k_ident      -> Var
+     | "(" inner:expr ")" -> Group
+     > left
+       lhs:expr "+" rhs:expr -> Add
+"#;
+
+    let provider = MemorySourceProvider::new();
+    for engine in [EngineKind::Ll, EngineKind::Lalr, EngineKind::Ielr] {
+        assert!(
+            compile_source("kt", "kt.ehwaz", kt_grammar, engine, &provider).is_err(),
+            "engine {engine:?} should reject Kotlin modifier/fn-type lookahead"
+        );
+    }
+
+    let glr = compile_source("kt", "kt.ehwaz", kt_grammar, EngineKind::Glr, &provider)
+        .unwrap_or_else(|(sm, d)| panic!("GLR compile failed:\n{}", d.render_human(&sm, false)));
+    let packrat = compile_source("kt", "kt.ehwaz", kt_grammar, EngineKind::Packrat, &provider)
+        .unwrap_or_else(|(sm, d)| {
+            panic!("Packrat compile failed:\n{}", d.render_human(&sm, false))
+        });
+
+    let samples = [
+        "suspend open data fun run(cb: (Int, (String) -> Unit) -> Unit): (Unit);",
+        "open val suspend: (Int) = (1 + 2);",
+        "data = suspend + open;",
+    ];
+    let invalid = ["fun (x: Int);", "val x: (Int, String) = 1;"];
+
+    let mut expected_sexprs = Vec::with_capacity(samples.len());
+    for &sample in &samples {
+        let g_tree =
+            parse_source(&glr, sample).unwrap_or_else(|e| panic!("GLR failed on `{sample}`: {e}"));
+        let p_tree = parse_source(&packrat, sample)
+            .unwrap_or_else(|e| panic!("Packrat failed on `{sample}`: {e}"));
+        let g_sexpr = format_sexpr(&g_tree, &glr.hir, &glr.schema);
+        let p_sexpr = format_sexpr(&p_tree, &packrat.hir, &packrat.schema);
+        assert_eq!(
+            g_sexpr, p_sexpr,
+            "GLR vs Packrat Kotlin S-expr mismatch on `{sample}`"
+        );
+        expected_sexprs.push(g_sexpr);
+    }
+
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (idx, (&sample, exp)) in samples.iter().zip(&expected_sexprs).enumerate() {
+        driver.push_str(&format!(
+            "    let p_{idx} = parse({s}).expect(\"kt valid {idx}\");\n    assert_eq!(p_{idx}.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for &bad in &invalid {
+        driver.push_str(&format!(
+            "    assert!(parse({b}).is_err());\n",
+            b = rust_escape(bad)
+        ));
+    }
+    driver.push_str(
+        r#"
+    let p = parse("suspend open data fun run(cb: (Int, (String) -> Unit) -> Unit): (Unit); data = 1;").unwrap();
+    let decls: Vec<_> = p.root().decls().collect();
+    assert_eq!(decls.len(), 2);
+    match decls[0].kind() {
+        DeclKind::FunDecl(f) => {
+            let mods: Vec<_> = f.mods().collect();
+            assert_eq!(mods, vec!["suspend", "open", "data"]);
+            assert_eq!(f.name().text(), "run");
+            let params: Vec<_> = f.params().collect();
+            assert_eq!(params.len(), 1);
+            assert!(matches!(params[0].ty().kind(), TypeRefKind::FnType(_)));
+            assert!(matches!(f.ret().unwrap().kind(), TypeRefKind::ParenType(_)));
+        }
+        other => panic!("expected FunDecl, got {other:?}"),
+    }
+    match decls[1].kind() {
+        DeclKind::AssignDecl(a) => {
+            assert_eq!(a.target().text(), "data");
+            assert_eq!(a.value().text(), "1");
+        }
+        other => panic!("expected AssignDecl, got {other:?}"),
+    }
+    println!("ok");
+}
+"#,
+    );
+
+    let glr_rs = emit_rust(&glr).expect("emit Rust for Kotlin GLR");
+    let packrat_rs = emit_rust(&packrat).expect("emit Rust for Kotlin Packrat");
+    assert_eq!(compile_and_run_rust(&glr_rs, &driver).trim(), "ok");
+    assert_eq!(compile_and_run_rust(&packrat_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_glr_strict_ambiguity_and_hidden_left_recursion() {
+    let provider = MemorySourceProvider::new();
+
+    // 1. Strict E_PARSE_AMBIGUOUS on genuine CFG ambiguity + deterministic recovery
+    let ambig_grammar = r#"
+use std.num.UINT
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start expr = val:UINT -> Num
+           | lhs:expr "+" rhs:expr -> Add
+"#;
+    let glr = compile_source(
+        "ambig",
+        "ambig.ehwaz",
+        ambig_grammar,
+        EngineKind::Glr,
+        &provider,
+    )
+    .expect("GLR compiles ambiguous CFG");
+    let unambiguous = parse_source(&glr, "1 + 2").expect("1 + 2 is unambiguous");
+    assert_eq!(
+        format_sexpr(&unambiguous, &glr.hir, &glr.schema),
+        "(ExprAdd lhs=(ExprNum val=\"1\") \"+\" rhs=(ExprNum val=\"2\"))"
+    );
+    let err =
+        parse_source(&glr, "1 + 2 + 3").expect_err("ambiguous parse must fail in strict mode");
+    assert_eq!(err.code, "E_PARSE_AMBIGUOUS");
+
+    let rec = parse_source_recovering(&glr, "1 + 2 + 3", RecoveryOptions::default());
+    assert!(rec.errors.iter().any(|e| e.code == "E_PARSE_AMBIGUOUS"));
+    assert!(!rec.tree.nodes.is_empty());
+
+    let glr_rs = emit_rust(&glr).expect("emit Rust for ambiguous GLR");
+    let driver = r#"
+fn main() {
+    use parser::*;
+    let ok = parse("1 + 2").expect("unambiguous");
+    assert_eq!(
+        ok.tree().format_sexpr(),
+        "(ExprAdd lhs=(ExprNum val=\"1\") \"+\" rhs=(ExprNum val=\"2\"))"
+    );
+    let err = parse("1 + 2 + 3").expect_err("strict ambiguous must return Err");
+    assert_eq!(err.code, "E_PARSE_AMBIGUOUS");
+    let rep = parse_recovering("1 + 2 + 3", RecoveryOptions::default());
+    assert!(rep.errors().iter().any(|e| e.code == "E_PARSE_AMBIGUOUS"));
+    assert!(!rep.tree().nodes.is_empty());
+    println!("ok");
+}
+"#;
+    assert_eq!(compile_and_run_rust(&glr_rs, driver).trim(), "ok");
+
+    // 2. Hidden left recursion (`s = a s "b" | "x"; a = ;`)
+    let hidden_lrec = r#"
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start s = pad:a inner:s "b" -> Rec
+        | x:"x"              -> Base
+a = ;
+"#;
+    let h_glr = compile_source(
+        "hrec",
+        "hrec.ehwaz",
+        hidden_lrec,
+        EngineKind::Glr,
+        &provider,
+    )
+    .expect("GLR compiles hidden left recursion");
+    let h_tree = parse_source(&h_glr, "x b b b").expect("hidden left recursion parses");
+    let h_sexpr = format_sexpr(&h_tree, &h_glr.hir, &h_glr.schema);
+    assert_eq!(
+        h_sexpr,
+        "(SRec pad=(A) inner=(SRec pad=(A) inner=(SRec pad=(A) inner=(SBase x=\"x\") \"b\") \"b\") \"b\")"
+    );
+
+    let h_rs = emit_rust(&h_glr).expect("emit Rust for hidden lrec GLR");
+    let h_driver = format!(
+        r#"
+fn main() {{
+    use parser::*;
+    let parsed = parse("x b b b").expect("hidden left recursion parses");
+    assert_eq!(parsed.tree().format_sexpr(), {exp});
+    println!("ok");
+}}
+"#,
+        exp = rust_escape(&h_sexpr)
+    );
+    assert_eq!(compile_and_run_rust(&h_rs, &h_driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_packrat_ordered_choice_and_linear_memoization() {
+    let provider = MemorySourceProvider::new();
+
+    // 1. Ordered choice resolution & W_PEG_SHADOWED_ARM lint
+    let shadowed_grammar = r#"
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start s = "a" -> Short
+        | "a" "b" -> Long
+"#;
+    let shadowed = compile_source(
+        "shadow",
+        "shadow.ehwaz",
+        shadowed_grammar,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .expect("warnings do not fail Packrat compilation");
+    match &shadowed.engine {
+        EnginePlan::Packrat(plan) => {
+            assert!(
+                plan.warnings
+                    .warnings()
+                    .any(|w| w.code == "W_PEG_SHADOWED_ARM"),
+                "expected W_PEG_SHADOWED_ARM warning"
+            );
+        }
+        other => panic!("expected Packrat plan, got {other:?}"),
+    }
+    // First arm commits to `"a"` so `"a b"` fails at trailing `"b"`.
+    parse_source(&shadowed, "a b").expect_err("ordered choice shadows second arm");
+
+    // 2. Depth-30 exponential backtracking killer runs in linear time with Rust parity
+    let killer = r#"
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start entry = val:a
+a = "(" inner:a ")" "x" -> X
+  | "(" inner:a ")" "y" -> Y
+  | "z"                 -> Z
+"#;
+    let pk = compile_source(
+        "killer",
+        "killer.ehwaz",
+        killer,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .expect("killer grammar compiles");
+    let depth = 30usize;
+    let mut input = "(".repeat(depth);
+    input.push('z');
+    for _ in 0..depth {
+        input.push_str(")y");
+    }
+    let tree = parse_source(&pk, &input).expect("depth-30 backtracking parses linearly");
+    let exp = format_sexpr(&tree, &pk.hir, &pk.schema);
+
+    let pk_rs = emit_rust(&pk).expect("emit Rust for depth-30 Packrat");
+    let driver = format!(
+        r#"
+fn main() {{
+    use parser::*;
+    let parsed = parse({inp}).expect("generated depth-30 Packrat parses linearly");
+    assert_eq!(parsed.tree().format_sexpr(), {exp});
+    println!("ok");
+}}
+"#,
+        inp = rust_escape(&input),
+        exp = rust_escape(&exp),
+    );
+    assert_eq!(compile_and_run_rust(&pk_rs, &driver).trim(), "ok");
+}

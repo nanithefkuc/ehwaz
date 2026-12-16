@@ -1,0 +1,197 @@
+# Developing & Understanding Parser Strategies
+
+One of Ehwaz v2's defining architectural principles is **engine independence**: the same `.ehwaz` grammar, `Hir`, `LexPlan`, `Schema`, and `TreePlan` drive multiple parsing strategies, and every strategy is required to produce **identical CSTs** (as measured by canonical `format_sexpr()`) on all valid inputs.
+
+This guide explains how the two built-in strategies—**LL(k) + Pratt** and **LALR(1)**—work internally, how to choose between them, and how to design and integrate a new parsing strategy (such as GLR, GLL, Earley, IELR(1), or PEG/Packrat).
+
+---
+
+## 1. The Strategy Contract
+
+Every parser strategy sits between the shared middle-end and the execution/emission layer:
+
+```text
+Inputs:  (&Hir, &GrammarFacts, &Schema, &TreePlan)
+Output:  Result<StrategyPlan, Diagnostics>   (wrapped as an EnginePlan variant)
+```
+
+Every strategy **must** satisfy five invariants:
+
+1. **Exact `TreePlan` adherence**:
+   - Emit `TreeRecipe::Construct { kind, .. }` nodes for struct rules (`trees.rule_node_kind(rule)`), inline enum variants (`trees.variant_node_kind(rule, arm)`), inline op atoms (`trees.atom_node_kind(op, idx)`), and op tier arms (`trees.op_arm_recipe(op, tier, arm)`).
+   - Emit **zero** wrapper nodes for `inline` rules, delegating enum variants, and `TreeRecipe::Transparent` recipes.
+   - Preserve exact field-edge labels (`FieldId`) with **write-once** semantics (`tag_range` never overwrites an existing inner label).
+2. **Exact operator-precedence semantics**:
+   - Tiers `0..T` in `OpRule::tiers` are ordered tightest to loosest.
+   - `prefix`, `postfix`, `left`, `right`, `nonassoc` (unary, binary, and ternary, with ternary `mid` parsed at loosest precedence `expr`) must produce identical parse trees across strategies.
+   - Coupled `right`-associative + contiguous looser `prefix` tiers (e.g. `^` tighter than unary `-`) must parse `-2 ^ 2` as `-(2 ^ 2)` and `2 ^ -3` as `2 ^ (-3)`.
+   - Chaining operators in the same `nonassoc` tier must be rejected.
+3. **Channel discipline**:
+   - Parse over non-trivia tokens only while preserving original indices into `Tree::tokens` (where `trivia` tokens remain stored with `trivia_mask[i] == true`).
+4. **Strict & recovering execution**:
+   - Strict mode returns the first `ParseError` (including trailing tokens before EOF).
+   - Recovering mode always terminates without panicking, caps recorded errors with `RecoveryOptions.max_errors`, wraps skipped/broken regions in `NodeKindId(0)` (`Error`), and returns a valid `Tree<'src>`.
+5. **Deterministic diagnostics**:
+   - Compile-time grammar rejections (conflicts, unsupported recursion, capacity limits) emit clear `Diagnostic`s with primary/secondary spans and concrete counterexample witnesses.
+
+---
+
+## 2. Built-in Strategy 1: LL(k) + Pratt (`analysis::ll_k`, `engine::ll`)
+
+### Phase A: Grammar Facts (`analysis::facts`)
+
+`compute_facts(&hir)` computes bit-vector fixed points over all rules:
+
+- `nullable`, `productive`, `reachable` (`FixedBitSet` indexed by `RuleId`)
+- `first1`, `follow1` (`Vec<FixedBitSet>` with `eof_bit = hir.terminals.len()`)
+- `left_recursive_cycles`: directed left-corner graph over EBNF rules and `OpRule::atoms` (**deliberately excluding** `OpRule::tiers`, which Pratt handles iteratively!). Any cycle in this graph is reported as `E_LL_LEFT_RECURSION`.
+
+### Phase B: Per-Decision Auto-`k` Lookahead (`analysis::ll_k`)
+
+`analyze_ll(hir, facts, DEFAULT_MAX_K /* 4 */)` performs:
+
+1. **Sanity gates**: Rejects reachable unproductive rules (`E_GRAMMAR_UNPRODUCTIVE`), warns on unreachable rules (`W_GRAMMAR_UNREACHABLE`), and rejects left-recursive cycles (`E_LL_LEFT_RECURSION`).
+2. **Continuation-threaded decision analysis**:
+   - Walks every reachable rule maintaining a suffix continuation stack `tail: &[ContItem]` (`Expr`, `Star`, `Opt`, `Rule`) so that nullable arms and loop-exit conditions know their exact caller-local continuation before falling back to `FOLLOW_k(owner)`.
+   - For each `ExprKind::Alt` (alternatives) and non-exact `ExprKind::Repeat` (continue vs. exit), tries `k = 1..=max_k`, lazily computing `FIRST_k` / `FOLLOW_k` tables on demand.
+   - Stops at the **smallest `k`** where all arms (or continue vs. exit) have pairwise disjoint lookahead tuple sets.
+   - Preserves **short tuples** terminating at `LookaheadSym::Eof` (for example, at `k = 2`, `[IDENT, Eof]` is distinct from `[IDENT, COLON]`).
+   - If conflict persists at `k = max_k`, emits `E_LL_CONFLICT` with the exact conflicting lookahead tuple witness.
+3. **Pratt `nud` / `led` & External `FOLLOW` analysis**:
+   - **`nud` arms** (all `atoms` + all `Prefix` arms across tiers): finds minimal `nud_k` (`1..=4`) making `nud` lookahead sets disjoint.
+   - **`led` arms** (all `Postfix`, `Binary`, `Ternary` arms across tiers): finds minimal `led_k` (`1..=4`) making `led` lookahead sets disjoint.
+   - **External `FOLLOW_1` check (`check_op_external_follow`)**: Computes `FOLLOW_1` of the precedence rule excluding its own internal `Postfix`/`Binary`/`Ternary` `lhs` transitions (while *including* ternary's `second` delimiter `:` since `mid` is parsed at `bp = 0`!). If any `led` arm's `FIRST_1` overlaps this external `FOLLOW_1`, emits `E_LL_OP_FOLLOW_CONFLICT` (preventing ambiguous premature consumption vs. expression exit).
+
+### Phase C: Lowering to `PredictivePlan` (`engine::ll`)
+
+`build_ll_plan` translates each rule into a compact instruction sequence `Vec<LlOp>` and each `OpRule` into a `PrattPlan`:
+
+- **Binding power assignment** (for `tier_count = op_rule.tiers.len()`, max 254 tiers so `p + 1` fits in `u8`; `E_LL_TOO_MANY_TIERS` otherwise):
+  For tier index `t` (`0` = tightest, `tier_count - 1` = loosest), let `p = (tier_count - t) as u8`:
+
+| Tier Fixity | `bp` / `(lbp, rbp)` | `nonassoc` | Behavior |
+|---|---|---|---|
+| `Prefix` | `bp = p` | — | Always dispatched in `nud` regardless of caller's `min_bp`; parses operand at `min_bp = p`. Thus a looser prefix `-` (`p = 3`) inside a tighter right-assoc `^` (`rbp = 4`) is still accepted in `nud` (`2 ^ -3`), while `-2 ^ 2` parses `2 ^ 2` inside `-` (`lbp(^) = 4 >= 3`)! |
+| `Postfix` | `(p, p + 1)` | `false` | Consumes suffix while `p >= min_bp` |
+| `Left` | `(p, p + 1)` | `false` | Right operand rejects same tier (`p < p + 1`), producing left-associative trees |
+| `Right` | `(p, p)` | `false` | Right operand accepts same tier (`p >= p`), producing right-associative trees |
+| `Nonassoc` | `(p, p + 1)` | `true` | Runtime tracks `locked_nonassoc = Some(tier_id)` in the `led` loop and raises `E_PARSE_NONASSOC` if another arm from the same `tier_id` appears immediately |
+
+---
+
+## 3. Built-in Strategy 2: LALR(1) (`engine::lr`)
+
+`build_lr_plan` compiles `Hir` + `TreePlan` in three clean stages:
+
+### Stage 1: BNF Lowering & Structural Precedence Stratification (`engine::lr::bnf`)
+
+`lower_to_bnf` flattens all reachable rules from `hir.start_rule` into pure context-free productions (`BnfGrammar`) with attached `TreeRecipe`s:
+
+- **Augmented start**: Nonterminal `0` is always `__start -> start_rule` (transparent).
+- **EBNF repeats use left recursion** for `O(1)` LR stack depth:
+  - `e?`: `opt -> e | ε`
+  - `e*`: `star -> star e | ε` (with `SlotRecipe` indices shifted by `+1` via `shift_slots`!)
+  - `e+`: `plus -> plus e | e`
+  - Bounded repeats `{min, max}`: `min` concatenated copies followed by `max - min` optional helpers (or `plus` when unbounded).
+- **Structural Precedence Stratification**:
+  Rather than generating an ambiguous `E -> E op E` grammar and patching shift/reduce conflicts with `%left`/`%right` precedence hacks, Ehwaz stratifies every `OpRule` with `T` tiers into an **unambiguous** cascade of nonterminals:
+  - `atom_nt` (`rule::atom`) holds all base atoms.
+  - `tier_nts[0..T-1]` (`rule::tier0 .. rule::tier{T-2}`), and `tier_nts[T-1] == rule_nt` (loosest tier *is* the rule itself).
+  - Every tier `t` gets a transparent fallthrough `T_t -> T_{t-1}` (with `T_{-1} = atom_nt`).
+  - Operator productions at tier `t` (with `cur = T_t`, `prev = T_{t-1}`):
+    - `Prefix`: `cur -> head cur`
+    - `Postfix`: `cur -> cur suffix`
+    - `Left` binary: `cur -> cur op prev`
+    - `Right` binary: `cur -> prev op right_nt`
+    - `Nonassoc` binary: `cur -> prev op prev`
+    - Ternary: same `(left_nt, right_nt)` as binary, with the middle operand always using `rule_nt` (loosest precedence `expr`).
+  - **Coupled Right-assoc + contiguous looser Prefix rule**: If tier `t` is `Right` and tiers `t+1 ..= p_end` are contiguous `Prefix` tiers, `right_nt` is `T_{p_end}` instead of `T_t`. This allows `2 ^ -3` and `-2 ^ -3 ^ 4` without any shift/reduce conflict, matching Pratt's `nud` semantics identically!
+
+### Stage 2: Direct LALR(1) Automaton (`engine::lr::lalr`)
+
+`build_lalr_automaton` implements the Dragon Book Algorithm 4.62 / 4.63 (DeRemer/Pennello-style direct lookahead propagation) directly over LR(0) kernels—**without** ever building the canonical LR(1) state explosion:
+
+1. Compute BNF `nullable` and `FIRST_1` bit-vectors (`FixedBitSet`).
+2. Build the LR(0) automaton (`build_lr0_automaton`) storing sorted kernel items `(prod_id, dot)`, `term_shifts`, and `nt_gotos`.
+3. For each kernel item `[A -> α . X β]` in state `s`:
+   - Fast path when `X` is a terminal: add a direct propagation edge to `[A -> α X . β]` in `goto(s, X)`.
+   - General path when `X` is a nonterminal: run LR(1) closure seeded with a synthetic dummy marker `#` (`dummy_bit = num_terminals`). Every real terminal in a shifted closure item becomes a **spontaneous** lookahead on the target kernel item; presence of `#` creates a **propagation edge** from the source kernel item to the target kernel item.
+4. Propagate `FixedBitSet` lookahead sets along propagation edges to fixed point with a worklist queue.
+5. Expand final state closures once to populate deduplicated `(term_col, prod_id)` reductions and deterministic `context_rules: Vec<RuleId>` (kernel rules first, then closure rules) for rich runtime error messages.
+
+Correctness is mathematically verified in unit tests (`engine::lr::mod::tests`) against an independent **canonical LR(1) -> core-merged LALR(1) oracle**, covering non-SLR grammars, epsilon chains, and LR(1)\LALR(1) conflict detection.
+
+### Stage 3: Table Encoding & Witness Counterexamples (`engine::lr::table`)
+
+- Encodes `ACTION` into flat row-major `Vec<u32>` (`ACTION_TAG_SHIFT = 30`, supporting up to `2^30 - 1` states and productions) and `GOTO` into `Vec<u32>` (`u32::MAX` sentinel).
+- Any shift/reduce or reduce/reduce collision emits `E_LR_CONFLICT`.
+- To make conflicts immediately actionable, `table.rs` computes shortest terminal yields for every BNF nonterminal and runs a Dijkstra search (`compute_witness_tree`) over the LR(0) automaton from state 0 to each conflicting state, reconstructing the **shortest witness terminal prefix** leading to the conflict.
+
+---
+
+## 4. Choosing Between LL(k)+Pratt and LALR(1)
+
+| Use Case | Recommended Engine | Why |
+|---|---|---|
+| Grammars needing 2–4 tokens of lookahead (e.g. `IDENT ":" ...` vs `IDENT "=" ...`, guarded cycles) | `ll` | Auto-`k` resolves multi-token lookahead automatically up to `k = 4`; LALR(1) only has 1 token of lookahead |
+| Direct or mutual left recursion outside expressions (e.g. `a = b "x" \| "y"; b = a "z" \| "w"`) | `lalr` | LL rejects non-`OpRule` left recursion (`E_LL_LEFT_RECURSION`) |
+| Expression-heavy grammars where `led` tokens also appear in `FOLLOW(expr)` | `lalr` | LL Pratt rejects `E_LL_OP_FOLLOW_CONFLICT`; LALR(1) uses state-specific lookahead context |
+| Readable recursive-descent generated code | `ll` | Emits straightforward `parse_rule_N` methods and `match self.peek0()` switches |
+| Constant stack depth on huge flat lists / deep left-recursive inputs | `lalr` | Explicit heap `Vec` stack + left-recursive repeats prevent call-stack overflow |
+| Maximum portability | Check both (`ehwaz check`) | Checking `--engine ll,lalr` ensures your grammar stays clean and compatible with both engines |
+
+---
+
+## 5. Step-by-Step Guide: Implementing a New Parser Strategy
+
+Suppose you want to add a new strategy—for example, **GLR**, **Earley**, **IELR(1)**, **LR(k)**, or **Packrat/PEG**. Follow these steps:
+
+### Step 1: Define the Plan Types (`crates/ehwaz/src/plan.rs`)
+
+1. Add a variant to `EngineKind` (e.g., `EngineKind::Glr`).
+2. Define a self-contained, serializable/inspectable plan struct (e.g., `pub struct GlrPlan { ... }`) using only arena IDs, `TreeRecipe`s, and flat arrays/vectors—never references to `Hir` AST internals that backends shouldn't have to re-analyze.
+3. Add the variant to `EnginePlan` (e.g., `EnginePlan::Glr(GlrPlan)`).
+
+### Step 2: Implement the Strategy Planner (`crates/ehwaz/src/engine/<strategy>.rs`)
+
+1. Create `crates/ehwaz/src/engine/<strategy>.rs` (or a subdirectory like `engine/lr/`) and export it from `crates/ehwaz/src/engine/mod.rs`.
+2. Expose `pub fn build_<strategy>_plan(hir: &Hir, facts: &GrammarFacts, schema: &Schema, trees: &TreePlan) -> Result<<Strategy>Plan, Diagnostics>`.
+3. Reuse existing building blocks wherever possible:
+   - `analysis::facts::compute_facts` for `nullable`, `productive`, `reachable`, `first1`, `follow1`, `left_recursive_cycles`.
+   - `analysis::ll_k::{expr_first_k, seq_first_k}` for multi-token lookahead utilities.
+   - `engine::lr::bnf` if your strategy operates on BNF (e.g., GLR, IELR(1), Earley, CYK)—note how `bnf.rs` already handles structural precedence stratification, `inline` transparency, and `SlotRecipe` shifting!
+4. Emit descriptive `Diagnostic`s with a dedicated prefix (e.g. `E_GLR_*`) and spans pointing back to `hir.rules[rid].span` / `hir.exprs[eid].span`.
+
+### Step 3: Wire `compile_engine` (`crates/ehwaz/src/lib.rs`)
+
+Add the new match arm in `compile_engine` inside `crates/ehwaz/src/lib.rs`. Decide whether `check_source` with empty `engines` should continue defaulting to `[Ll, Lalr]` or include the new engine.
+
+### Step 4: Implement the Reference Interpreter (`crates/ehwaz/src/interpret/<strategy>.rs`)
+
+1. Add `crates/ehwaz/src/interpret/<strategy>.rs` implementing:
+   - `parse_<strategy>(compiled, plan, source, lex) -> Result<Tree<'src>, ParseError>`
+   - `parse_<strategy>_recovering(compiled, plan, source, lex, max_errors) -> ParseReport<'src>`
+2. Build trees strictly through `crate::cst::TreeBuilder` using the exact `TreeRecipe`s in your plan.
+3. Dispatch to it in `crates/ehwaz/src/interpret/mod.rs`.
+4. **Why write the interpreter first?** It lets you immediately test 100% CST parity against `interpret::ll` and `interpret::lr` via `ehwaz::format_sexpr` before writing a single line of target codegen!
+
+### Step 5: Implement Target Codegen (`crates/ehwaz/src/emit/<target>/parser_<strategy>.rs`)
+
+1. Add `parser_<strategy>.rs` to `crates/ehwaz/src/emit/rust/` (and any other targets).
+2. Validate the new `EnginePlan` variant in `emit/rust/mod.rs::validate_plan`.
+3. Dispatch on `EnginePlan::<Strategy>(plan)` in `emit/rust/mod.rs::emit_rust`.
+4. Expose the exact same generated public surface (`parse`, `parse_recovering`, `Parsed`, `ParseReport`, `RecoveryOptions`, `ParseError`, `Tree`, `Node`, typed AST wrappers) so callers can switch engines with a single CLI flag and zero application code changes.
+
+### Step 6: Wire CLI & Inspector (`crates/ehwaz-cli/src/main.rs`)
+
+1. Add the variant to `EngineCli` and `From<EngineCli> for EngineKind`.
+2. Add a branch in `write_states` so `ehwaz inspect --states --engine <strategy>` prints meaningful strategy metrics.
+
+### Step 7: Verify Parity & Stress Tests
+
+Extend `crates/ehwaz/tests/conformance.rs` and unit tests:
+
+- **S-expression parity**: Verify `interpret(<strategy>) == generated_rust(<strategy>) == interpret(LL/LALR)` on the full operator precedence matrix, JSON, language/delegates/trivia, JavaScript, LL(2) guarded cycle, and keyword-hygiene grammars.
+- **Ambiguity/conflict behavior**: Document and test how the new strategy resolves or reports conflicts (e.g., GLR forest/disambiguation vs. IELR(1) split states).
+- **Recovery & termination**: Fuzz/malformed inputs must never panic or infinite-loop and must honor `RecoveryOptions.max_errors`.
+- **Scaling**: Verify large grammars (`> 1000` rules/states) and large inputs do not overflow index widths or stack space.
