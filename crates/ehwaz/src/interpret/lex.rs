@@ -37,7 +37,7 @@ pub(crate) fn lex_recovering(
         non_trivia: Vec::new(),
         errors: Vec::new(),
     };
-    let _ = scan(compiled, source, true, max_errors.max(1), &mut out);
+    let _ = scan(compiled, source, true, max_errors, &mut out);
     out
 }
 

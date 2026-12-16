@@ -7,7 +7,7 @@ use crate::analysis::facts::{
 };
 use crate::analysis::{DecisionAnalysis, GrammarFacts, LlAnalysis, OpArmLookahead, OpRuleAnalysis};
 use crate::arena::{ExprId, Idx, OpRuleId, RuleId};
-use crate::diagnostic::{Diagnostic, Diagnostics};
+use crate::diagnostic::{Diagnostic, Diagnostics, Severity};
 use crate::hir::{ExprKind, Hir, OpForm, RuleBody};
 use crate::plan::{DecisionKind, LookaheadSym};
 use crate::span::Span;
@@ -110,6 +110,11 @@ pub fn analyze_ll(hir: &Hir, facts: &GrammarFacts, max_k: u8) -> Result<LlAnalys
     if diags.has_errors() {
         Err(diags)
     } else {
+        for diag in diags.into_vec() {
+            if diag.severity == Severity::Warning {
+                ctx.analysis.warnings.push(diag);
+            }
+        }
         Ok(ctx.analysis)
     }
 }
@@ -171,6 +176,7 @@ impl<'a> LlCtx<'a> {
                 decisions: Default::default(),
                 expr_to_decision: Default::default(),
                 op_rules: vec![None; hir.op_rules.len()],
+                warnings: Diagnostics::new(),
             },
             errors: Vec::new(),
         }

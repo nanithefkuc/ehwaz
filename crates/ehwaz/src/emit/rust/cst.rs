@@ -747,6 +747,11 @@ impl<'src> TreeBuilder<'src> {{
         }};
         self.finish(root)
     }}
+
+    #[inline]
+    pub fn into_tokens(self) -> (Vec<Token>, Vec<bool>) {{
+        (self.tokens, self.trivia_mask)
+    }}
 }}
 
 #[allow(dead_code)]

@@ -1,12 +1,12 @@
 # Ehwaz
 
-Ehwaz v2 is an **engine-independent EBNF parser generator** written in Rust. A single `.ehwaz` grammar compiles to either an **LL(k) + Pratt** recursive-descent parser or a table-driven **LALR(1)** parser, producing **identical concrete syntax trees (CSTs)** and **zero-copy borrowed typed ASTs** with zero runtime dependencies.
+Ehwaz v2 is an **engine-independent EBNF parser generator** written in Rust. A single `.ehwaz` grammar compiles to **LL(k) + Pratt**, **LALR(1)**, **IELR(1)**, **RNGLR**, or **Packrat + Pratt** parsers, producing **identical concrete syntax trees (CSTs)** on unambiguous valid inputs and **zero-copy borrowed typed ASTs** with zero runtime dependencies.
 
 ## Highlights
 
-- **One grammar, multiple engines**: Switch between `--engine ll` (auto-`k` LL up to `k = 4` with Pratt operator precedence) and `--engine lalr` (direct DeRemer/Pennello LALR(1) with structural precedence stratification) without rewriting rules or AST types.
+- **One grammar, five engines**: Switch between `--engine ll` (auto-`k` LL up to `k = 4` with Pratt operator precedence), `--engine lalr` (direct DeRemer/Pennello LALR(1)), `--engine ielr` (Denny & Malloy minimal LR(1) state splitting), `--engine glr` (right-nulled GLR over IELR(1)), and `--engine packrat` (ordered-choice memoized PEG + Pratt) without rewriting AST types.
 - **Zero-dependency generated Rust**: Emits a single self-contained Rust Edition 2024 module with a byte-class DFA lexer, compact flat CST, zero-copy borrowed typed AST wrappers, and both fail-fast (`parse`) and error-recovering (`parse_recovering`) entry points.
-- **Built-in interpreter & tooling**: Check grammars across engines (`ehwaz check`), parse sample files immediately without codegen (`ehwaz parse --tree`), inspect facts/states/DFA/schema (`ehwaz inspect`), and format grammars idempotently (`ehwaz fmt`).
+- **Built-in interpreter & tooling**: Check grammars across engines (`ehwaz check --engine all`), parse sample files immediately without codegen (`ehwaz parse --tree`), inspect facts/states/DFA/schema (`ehwaz inspect`), and format grammars idempotently (`ehwaz fmt`). Compile warnings (such as unreachable rules or shadowed PEG arms) are reported on `stderr`.
 - **First-class precedence & templates**: Express prefix, postfix, left-, right-, and non-associative binary/ternary operators inline using `>` tiers, and reuse parameterized grammar templates such as `std.sep_by<T, SEP>`.
 
 ## Requirements
@@ -18,15 +18,16 @@ Ehwaz v2 is an **engine-independent EBNF parser generator** written in Rust. A s
 Build and run the CLI from the repository root (or install `ehwaz-cli` with `cargo install --path crates/ehwaz-cli`):
 
 ```sh
-# 1. Check a grammar against both LL and LALR engines
-cargo run -p ehwaz-cli -- check my_lang.ehwaz
+# 1. Check a grammar against default engines (ll,lalr) or all five engines
+cargo run -p ehwaz-cli -- check my_lang.ehwaz --engine all
 
 # 2. Format the grammar in place
 cargo run -p ehwaz-cli -- fmt my_lang.ehwaz --write
 
-# 3. Parse a sample file directly with the built-in interpreter
+# 3. Parse a sample file directly with any built-in interpreter
 cargo run -p ehwaz-cli -- parse my_lang.ehwaz sample.txt --engine ll --tree
 cargo run -p ehwaz-cli -- parse my_lang.ehwaz sample.txt --engine lalr --tree
+cargo run -p ehwaz-cli -- parse my_lang.ehwaz sample.txt --engine packrat --tree
 
 # 4. Inspect grammar facts, states, lexer DFA, and inferred AST schema
 cargo run -p ehwaz-cli -- inspect my_lang.ehwaz --engine lalr
@@ -102,7 +103,7 @@ fn main() {
         }
     }
 
-    // Canonical S-expression CST (identical between LL and LALR)
+    // Canonical S-expression CST (identical across all accepting engines)
     println!("{}", parsed.tree().format_sexpr());
 
     // Best-effort error recovery
@@ -147,24 +148,24 @@ assert!(rust_module.contains("pub fn parse"));
 
 ## Choosing a parser engine
 
-| Aspect | `--engine ll` (LL(k) + Pratt) | `--engine lalr` (LALR(1)) |
-|---|---|---|
-| Lookahead | Per-decision auto-`k` (`k` in `1..=4`) | Strict 1-token lookahead |
-| Left recursion | Rejected outside `>` operator tiers | Direct & mutual left recursion supported |
-| Operator precedence | Pratt parser with `u8` binding powers | Structural precedence stratification (zero ad-hoc conflict hacks) |
-| Repeats (`*`, `+`) | Iterative loops | Left-recursive BNF (`O(1)` stack depth) |
-| Multi-token lookahead | Supported natively up to `k = 4` | Requires factoring if 1-token lookahead conflicts |
-| CST & AST output | **Identical on all valid inputs** | **Identical on all valid inputs** |
+| Aspect | `--engine ll` (LL(k) + Pratt) | `--engine lalr` (LALR(1)) | `--engine ielr` (IELR(1)) | `--engine glr` (RNGLR) | `--engine packrat` (Packrat + Pratt) |
+|---|---|---|---|---|---|
+| Lookahead / Splitting | Per-decision auto-`k` (`k` in `1..=4`) | Strict 1-token LALR(1) | Minimal LR(1) state splitting | Unbounded across parallel GSS heads over IELR(1) | Unbounded ordered-choice backtracking (memoized `O(n)`) |
+| Left recursion | Rejected outside `>` operator tiers | Direct & mutual left recursion supported | Direct & mutual left recursion supported | Arbitrary left, right & hidden left recursion | Rejected outside `>` operator tiers |
+| Operator precedence | Pratt parser with `u8` binding powers | Structural precedence stratification | Structural precedence stratification | Structural precedence stratification | Pratt parser with `u8` binding powers |
+| Repeats (`*`, `+`) | Iterative loops | Left-recursive BNF (`O(1)` stack depth) | Left-recursive BNF (`O(1)` stack depth) | Right-nulled BNF / SPPF | Iterative greedy loops |
+| Conflicts / Ambiguity | Compile error at `k = 4` (`E_LL_CONFLICT`) | Compile error (`E_LR_CONFLICT`) | Splits LALR-inadequate LR(1) states; fails only if non-LR(1) | Compiles general CFG; strict runtime `E_PARSE_AMBIGUOUS` on multi-parse inputs | Ordered-choice resolution (warns on unreachable arms `W_PEG_SHADOWED_ARM`) |
+| CST & AST output | **Identical on valid unambiguous inputs** | **Identical on valid unambiguous inputs** | **Identical on valid unambiguous inputs** | **Identical on valid unambiguous inputs** | **Identical when ordered choice agrees with CFG** |
 
 ## CLI at a glance
 
 | Command | Purpose |
 |---|---|
-| `ehwaz generate <INPUT> --engine <ll\|lalr> [--target rust] [--out <FILE> \| --out-dir <DIR>] [--name <NAME>]` | Compile a grammar and emit parser source code |
-| `ehwaz check <INPUT> [--engine ll,lalr] [--diagnostic-format human\|json]` | Validate a grammar across one or more engines |
+| `ehwaz generate <INPUT> --engine <ll\|lalr\|ielr\|glr\|packrat> [--target rust] [--out <FILE> \| --out-dir <DIR>] [--name <NAME>]` | Compile a grammar and emit parser source code (warnings on `stderr`) |
+| `ehwaz check <INPUT> [--engine ll,lalr\|...\|all] [--diagnostic-format human\|json]` | Validate a grammar across selected engines (warnings and errors on `stderr`) |
 | `ehwaz fmt <INPUT> [--check \| --write] [--width 100]` | Format an `.ehwaz` grammar file |
-| `ehwaz parse <INPUT> <SAMPLE> [--engine ll\|lalr] [--tree] [--recover]` | Interpret a grammar directly against a sample input |
-| `ehwaz inspect <INPUT> [--engine ll\|lalr] [--facts] [--states] [--dfa] [--schema]` | Dump grammar facts, parser tables, lexer DFA, and inferred AST schema |
+| `ehwaz parse <INPUT> <SAMPLE> [--engine <ll\|lalr\|ielr\|glr\|packrat>] [--tree] [--recover]` | Interpret a grammar directly against a sample input |
+| `ehwaz inspect <INPUT> [--engine <ll\|lalr\|ielr\|glr\|packrat>] [--facts] [--states] [--dfa] [--schema]` | Dump grammar facts, parser tables/warnings, lexer DFA, and inferred AST schema |
 
 ## Verification
 
@@ -180,8 +181,8 @@ cargo test --workspace --all-targets --locked
 - [Grammar Reference & Conventions](docs/grammar.md) — `.ehwaz` v2 syntax, standard library, fragments, templates, channels, variants, operator precedence tiers, and formatting conventions
 - [CLI, Library & Generated API Reference](docs/cli-and-api.md) — all CLI commands, `ehwaz` crate entry points, and the generated Rust parser/CST/AST API
 - [Architecture, Pipeline & IR](docs/architecture.md) — compiler stages, arena IDs, `Hir`, `LexPlan`, `Schema`, `TreePlan`, `EnginePlan`, and diagnostic codes
-- [Developing Parser Strategies](docs/parser-strategies.md) — internals of LL(k)+Pratt and LALR(1), CST parity invariants, and a step-by-step guide to adding a new parsing strategy
-- [Implementing a New Language Backend](docs/implementing-a-backend.md) — complete guide to building a new target code generator (identifier hygiene, lexer DFA, CST builder, LL/LR emitters, typed ASTs, and conformance testing)
+- [Developing Parser Strategies](docs/parser-strategies.md) — internals of LL(k)+Pratt, LALR(1), IELR(1), RNGLR, and Packrat+Pratt, CST parity invariants, and a guide to adding new strategies
+- [Implementing a New Language Backend](docs/implementing-a-backend.md) — complete guide to building a new target code generator (identifier hygiene, lexer DFA, CST builder, engine emitters, typed ASTs, and conformance testing)
 - [Limitations, Guarantees & Conventions](docs/limitations-and-conventions.md) — hard capacity bounds, lexer/grammar/strategy/backend limitations, and repository engineering conventions
 
 ## License

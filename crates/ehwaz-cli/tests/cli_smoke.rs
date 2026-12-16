@@ -407,3 +407,86 @@ start expr = "(" (params:IDENT ("," params:IDENT)*)? ")" "=>" body:expr -> Arrow
     let tree = String::from_utf8_lossy(&glr_parse.stdout);
     assert!(tree.contains("ExprArrow"));
 }
+
+#[test]
+fn cli_check_engine_all_and_stderr_warnings() {
+    let grammar = r#"
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start entry = opt | "tail" ;
+opt = "head"? ;
+unused = "never" ;
+"#;
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let grammar_path = dir.path().join("warnings.ehwaz");
+    fs::write(&grammar_path, grammar).expect("write warnings.ehwaz");
+
+    let bin = env!("CARGO_BIN_EXE_ehwaz");
+
+    let chk_all = Command::new(bin)
+        .args(["check"])
+        .arg(&grammar_path)
+        .args(["--engine", "all"])
+        .output()
+        .expect("run check --engine all");
+    assert!(
+        chk_all.status.success(),
+        "check --engine all failed: {}",
+        String::from_utf8_lossy(&chk_all.stderr)
+    );
+    let stdout_all = String::from_utf8_lossy(&chk_all.stdout);
+    assert!(
+        stdout_all.contains("checked: ll, lalr, ielr, glr, packrat"),
+        "unexpected stdout: {stdout_all}"
+    );
+    let stderr_all = String::from_utf8_lossy(&chk_all.stderr);
+    assert!(stderr_all.contains("W_GRAMMAR_UNREACHABLE"));
+    assert!(stderr_all.contains("W_PEG_SHADOWED_ARM"));
+
+    let chk_json = Command::new(bin)
+        .args(["check"])
+        .arg(&grammar_path)
+        .args(["--engine", "packrat", "--diagnostic-format", "json"])
+        .output()
+        .expect("run check --diagnostic-format json");
+    assert!(chk_json.status.success());
+    let stderr_json = String::from_utf8_lossy(&chk_json.stderr);
+    assert!(stderr_json.contains("\"W_GRAMMAR_UNREACHABLE\""));
+    assert!(stderr_json.contains("\"W_PEG_SHADOWED_ARM\""));
+
+    let gen_pk = Command::new(bin)
+        .args(["generate"])
+        .arg(&grammar_path)
+        .args(["--engine", "packrat"])
+        .output()
+        .expect("run generate --engine packrat");
+    assert!(gen_pk.status.success());
+    let gen_stdout = String::from_utf8_lossy(&gen_pk.stdout);
+    let gen_stderr = String::from_utf8_lossy(&gen_pk.stderr);
+    assert!(gen_stdout.contains("pub fn parse"));
+    assert!(!gen_stdout.contains("W_GRAMMAR_UNREACHABLE"));
+    assert!(gen_stderr.contains("W_GRAMMAR_UNREACHABLE"));
+    assert!(gen_stderr.contains("W_PEG_SHADOWED_ARM"));
+
+    let insp = Command::new(bin)
+        .args(["inspect"])
+        .arg(&grammar_path)
+        .args(["--engine", "packrat", "--states"])
+        .output()
+        .expect("run inspect --states");
+    assert!(insp.status.success());
+    let insp_stdout = String::from_utf8_lossy(&insp.stdout);
+    assert!(
+        insp_stdout.contains("warnings: 2"),
+        "unexpected inspect output:\n{insp_stdout}"
+    );
+    assert!(
+        insp_stdout.contains("W_GRAMMAR_UNREACHABLE"),
+        "unexpected inspect output:\n{insp_stdout}"
+    );
+    assert!(
+        insp_stdout.contains("W_PEG_SHADOWED_ARM"),
+        "unexpected inspect output:\n{insp_stdout}"
+    );
+}

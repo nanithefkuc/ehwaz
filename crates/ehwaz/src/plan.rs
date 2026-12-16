@@ -574,6 +574,7 @@ pub struct CompiledGrammar {
     pub schema: Schema,
     pub trees: TreePlan,
     pub engine: EnginePlan,
+    pub warnings: Diagnostics,
 }
 
 #[cfg(test)]

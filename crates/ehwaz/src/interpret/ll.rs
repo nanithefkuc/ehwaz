@@ -45,7 +45,7 @@ pub(crate) fn parse_ll_recovering<'src>(
     lex: LexOutput,
     max_errors: usize,
 ) -> ParseReport<'src> {
-    let mut driver = LlDriver::new(compiled, plan, source, lex, true, max_errors.max(1));
+    let mut driver = LlDriver::new(compiled, plan, source, lex, true, max_errors);
     let res = driver.call_rule(plan.start, &[]);
     match res {
         Ok(()) => {

@@ -1,4 +1,5 @@
 use crate::arena::{Arena, DecisionId, ExprId, Idx, RuleId};
+use crate::diagnostic::Diagnostics;
 use crate::plan::{DecisionKind, LookaheadSym};
 use fixedbitset::FixedBitSet;
 use rustc_hash::FxHashMap;
@@ -73,4 +74,5 @@ pub struct LlAnalysis {
     pub decisions: Arena<DecisionId, DecisionAnalysis>,
     pub expr_to_decision: FxHashMap<ExprId, DecisionId>,
     pub op_rules: Vec<Option<OpRuleAnalysis>>,
+    pub warnings: Diagnostics,
 }

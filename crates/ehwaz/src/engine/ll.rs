@@ -1562,6 +1562,7 @@ mod tests {
                     }],
                 ],
             })],
+            ..Default::default()
         };
 
         let facts = empty_facts(hir.rules.len(), hir.terminals.len());
@@ -1781,6 +1782,7 @@ mod tests {
                     }],
                 ],
             })],
+            ..Default::default()
         };
 
         let facts = empty_facts(hir.rules.len(), hir.terminals.len());
@@ -1895,6 +1897,7 @@ mod tests {
                     lookahead: vec![vec![LookaheadSym::Term(minus)]],
                 }]],
             })],
+            ..Default::default()
         };
         let facts = empty_facts(1, 2);
         let schema = Schema::default();

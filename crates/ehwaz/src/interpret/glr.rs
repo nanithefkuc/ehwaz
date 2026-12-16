@@ -31,7 +31,7 @@ pub(crate) fn parse_glr_recovering<'src>(
     lex: LexOutput,
     max_errors: usize,
 ) -> ParseReport<'src> {
-    match run_glr(compiled, plan, source, lex, true, max_errors.max(1)) {
+    match run_glr(compiled, plan, source, lex, true, max_errors) {
         Ok((tree, errors)) => ParseReport { tree, errors },
         Err(err) => unreachable!("recovering GLR parser never returns Err: {err}"),
     }
@@ -1332,7 +1332,7 @@ mod tests {
         }
 
         let r0 = parse_recovering(&glr, "🚀 @", RecoveryOptions { max_errors: 0 });
-        assert_eq!(r0.errors.len(), 1);
+        assert!(r0.errors.is_empty());
     }
 
     #[test]

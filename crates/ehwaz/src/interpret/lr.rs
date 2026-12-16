@@ -29,7 +29,7 @@ pub(crate) fn parse_lr_recovering<'src>(
     lex: LexOutput,
     max_errors: usize,
 ) -> ParseReport<'src> {
-    match run_lr(compiled, plan, source, lex, true, max_errors.max(1)) {
+    match run_lr(compiled, plan, source, lex, true, max_errors) {
         Ok((tree, errors)) => ParseReport { tree, errors },
         Err(err) => unreachable!("recovering LR parser never returns Err: {err}"),
     }

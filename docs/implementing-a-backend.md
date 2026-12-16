@@ -2,7 +2,7 @@
 
 This guide explains everything you need to know to add a new code-generation backend (for example, Kotlin, TypeScript, Go, Java, Python, or C) to Ehwaz v2.
 
-Because Ehwaz compiles every grammar into a single, language-agnostic **`CompiledGrammar`**, a new backend never parses `.ehwaz`, never builds DFAs, never runs LL(k) or LALR(1) analysis, and never infers AST schemas. Its sole job is to lower `CompiledGrammar` cleanly, safely, and idiomatically into the target language while preserving Ehwaz's exact CST, lexer, and AST contracts.
+Because Ehwaz compiles every grammar into a single, language-agnostic **`CompiledGrammar`**, a new backend never parses `.ehwaz`, never builds DFAs, never runs LL(k), LR/IELR/GLR, or Packrat analysis, and never infers AST schemas. Its sole job is to lower `CompiledGrammar` cleanly, safely, and idiomatically into the target language while preserving Ehwaz's exact CST, lexer, and AST contracts.
 
 Use the reference Rust backend in `crates/ehwaz/src/emit/rust/` as a concrete template alongside this guide.
 
@@ -25,14 +25,16 @@ To add a target `<lang>` (e.g., `kotlin` or `typescript`), touch these 5 locatio
    - Implement reserved keyword/identifier detection in `is_reserved(language, name)`.
    - Implement target string escaping in `string_literal(language, value)` (handling quotes, backslashes, control chars, Unicode line separators `\u{2028}`/`\u{2029}`, bidi overrides, and language-specific interpolations like `$` in Kotlin or `${` in JS/TS).
 3. **Create the emitter module** `crates/ehwaz/src/emit/<lang>/` and declare `pub mod <lang>;` in `crates/ehwaz/src/emit/mod.rs`.
-   Recommended 6-file structure mirroring `emit/rust/`:
-   - `mod.rs` — entry point `pub fn emit_<lang>(compiled: &CompiledGrammar) -> Result<String, Diagnostics>` (or multi-file bundle if the target requires it), plan validation, optional syntax check/formatting
+   Recommended module structure mirroring `emit/rust/`:
+   - `mod.rs` — entry point `pub fn emit_<lang>(compiled: &CompiledGrammar) -> Result<String, Diagnostics>` (or multi-file bundle if the target requires it), plan validation, direct source emission
    - `names.rs` — deterministic per-scope identifier allocation using `SymbolAllocator`
    - `cst.rs` — `TokenKind`, `NodeKind`, `FieldId`, `Span`, `Token`, `Tree`, `Node`, `TreeBuilder`, `ParseError`, `RecoveryOptions`, `ParseReport`, and canonical `format_sexpr`
    - `lexer.rs` — `ModeDfa` table emission and maximal-munch scanner
    - `ast.rs` — `Parsed` and typed Struct/Enum/Iterator wrappers over `Node`
    - `parser_ll.rs` — `PredictivePlan` (LL(k) + Pratt) code emitter
-   - `parser_lr.rs` — `LrPlan` (LALR(1) shift/reduce) code emitter
+   - `parser_lr.rs` — `LrPlan` (LALR(1) and IELR(1) shift/reduce) code emitter
+   - `parser_glr.rs` — `GlrPlan` (RNGLR GSS + SPPF) code emitter
+   - `parser_packrat.rs` — `PackratPlan` (ordered-choice memoized PEG + Pratt) code emitter
 4. **Re-export the entry point** in `crates/ehwaz/src/lib.rs`:
    ```rust
    pub fn emit_<lang>(compiled: &CompiledGrammar) -> Result<String, Diagnostics> {
@@ -52,11 +54,12 @@ A backend receives `&CompiledGrammar`:
 ```rust
 pub struct CompiledGrammar {
     pub name: String,
-    pub hir: Hir,           // rule names, field names, trivia_terms, start_rule
-    pub lex: LexPlan,       // modes[0]: ModeDfa, terminals: Vec<LexTerminalInfo>, eof_kind
-    pub schema: Schema,     // types (Struct/Enum), node_kinds (0 = Error), rule_to_type
-    pub trees: TreePlan,    // already baked into PredictivePlan & LrPlan
-    pub engine: EnginePlan, // Predictive(PredictivePlan) | Lr(LrPlan)
+    pub hir: Hir,              // rule names, field names, trivia_terms, start_rule
+    pub lex: LexPlan,          // modes[0]: ModeDfa, terminals: Vec<LexTerminalInfo>, eof_kind
+    pub schema: Schema,        // types (Struct/Enum), node_kinds (0 = Error), rule_to_type
+    pub trees: TreePlan,       // already baked into each engine plan
+    pub engine: EnginePlan,    // Predictive | Lr | Glr | Packrat
+    pub warnings: Diagnostics, // non-fatal compiler warnings (for CLI stderr / tooling)
 }
 ```
 
@@ -66,6 +69,8 @@ Before generating code, validate the structural invariants (as `emit/rust/mod.rs
 - `compiled.hir.start_rule.is_valid()` and exists in `compiled.hir.rules`
 - For `EnginePlan::Predictive(plan)`: `plan.rules.get(plan.start)` is `Some(Some(_))`
 - For `EnginePlan::Lr(plan)`: `plan.num_states > 0 && plan.num_terminals > 0`
+- For `EnginePlan::Glr(plan)`: `plan.num_states > 0 && plan.num_terminals > 0`
+- For `EnginePlan::Packrat(plan)`: `plan.rules.get(plan.start)` is `Some(Some(_))`
 
 ---
 
@@ -123,10 +128,10 @@ On languages without unsigned 32-bit integers (e.g. JVM/Kotlin/Java signed `Int`
 
 ### Exact `TreeBuilder` Protocol
 
-Both LL and LALR depend on these exact semantics—getting any one wrong breaks CST parity:
+All five parser strategies depend on these exact semantics—getting any one wrong breaks CST parity:
 
-1. **`mark() -> u32`**: returns current `pending.len()`.
-2. **`push_token(tok_idx, field)`**: pushes `(ElementId::token(tok_idx), field)` onto `pending`.
+1. **`mark() -> u32`** (`pending_len()`): returns current `pending.len()`.
+2. **`push_token(tok_idx, field)`** / **`push_edge(edge)`**: pushes `(ElementId::token(tok_idx), field)` or an existing cached `Edge` onto `pending`.
 3. **`tag_range(start, end, field)`**:
    - If `field.is_none()`, do nothing.
    - For every edge in `pending[start..min(end, pending.len())]`:
@@ -141,6 +146,10 @@ Both LL and LALR depend on these exact semantics—getting any one wrong breaks 
 5. **`finish_top() -> Tree`**:
    - If `pending.len() == 1` and `pending[0].child.is_node()`, pop it as `root`.
    - Otherwise call `wrap(0, NodeKind::Error)` as `root`.
+6. **`truncate_pending(mark)` & `pending_slice(start, end)`**:
+   - Required by Packrat backtracking (truncating uncommitted edges from failed alternatives) and Packrat memoization (copying a rule's produced child edges so memo hits replay them in order without re-parsing).
+7. **`into_tokens(self) -> (Vec<Token>, Vec<bool>)`** *(optional fast-path helper)*:
+   - Allows RNGLR deterministic fast-path fallback and Packrat's second error-tracking pass to reclaim `(tokens, trivia_mask)` without running the lexer a second time.
 
 ### `node_span` & Canonical `format_sexpr`
 
@@ -283,7 +292,9 @@ Emit `parse_pratt_<op_idx>(min_bp: u8)`:
 
 ---
 
-## 7. Implementing the LALR(1) Emitter (`LrPlan`)
+## 7. Implementing the LR Emitter (`LrPlan` — LALR(1) & IELR(1))
+
+`LrPlan` powers both **`EngineKind::Lalr`** (`LrKind::Lalr`) and **`EngineKind::Ielr`** (`LrKind::Ielr`) with the exact same shift/reduce table layout and runtime driver:
 
 `LrPlan` contains:
 
@@ -332,7 +343,33 @@ Maintain `stack: Vec<(state: u32, pending_mark: u32)>`, initialized with `[(0, 0
 
 ---
 
-## 8. Implementing the Typed AST Layer (`Schema`)
+## 8. Implementing the RNGLR Emitter (`GlrPlan`)
+
+`GlrPlan` encodes generalized right-nulled LR parsing over the IELR(1) automaton (`EngineKind::Glr`):
+
+- **Compact encoding**: Action entries use a 3-bit tag at bit 29 (`GLR_ACTION_TAG_SHIFT`: `Error`, `Shift`, `Reduce(rn_id)`, `Accept`, `Multi(conflict_range_idx)`). Backends can pack `ACTION`/`CONFLICT_ACTIONS` into `u16` when `num_states`, `rn_reductions.len()`, and `conflict_ranges.len()` are all `< 8,192`.
+- **Execution model**:
+  - Maintain a Graph-Structured Stack (`gss`), right-nulled reduction entries (`rn_reductions` with precomputed epsilon tail pools `eps_tail_pool`, `eps_nodes`, `eps_families`), and a Shared Packed Parse Forest (`sppf`).
+  - *(Fast path)*: When no epsilon node is ambiguous (`!has_ambiguous_eps`), a backend may run a deterministic single-head LR loop (`try_parse_deterministic`) and fall back zero-copy via `into_tokens()` on encountering `Multi` or `Error`.
+  - **Strict ambiguity**: Walk the accepted SPPF (and any referenced `EPS_NODES`) and raise `ParseError { code: "E_PARSE_AMBIGUOUS", .. }` if any node has multiple families or a cycle.
+  - **Recovering mode**: Record `E_PARSE_AMBIGUOUS` (within `options.max_errors`), skip unexpected tokens and reseed frontier states, and materialize the shortest/lowest-`prod_id` derivation (`compute_best_families`).
+
+---
+
+## 9. Implementing the Packrat + Pratt Emitter (`PackratPlan`)
+
+`PackratPlan` encodes ordered-choice memoized recursive descent with embedded Pratt parsing (`EngineKind::Packrat`):
+
+- **Memoization contract**: Key entries on `(rule_or_op_id, pos)` (plus `min_bp` for Pratt rules) and cache `Fail` or the slice of `Edge`s pushed to `TreeBuilder::pending` during a match (`pending_slice` -> `push_edge` replay). In recovery mode, read/write memo entries only while speculative or when no recovery error occurred inside the call (`!RECOVERING || speculative_depth > 0 || errors.len() == errors_before`).
+- **Operations (`PackratOp`)**: Lower `StartNode`/`FinishNode`, `TagField`, `Expect`, `Call`, `OrderedChoice` (backtracking on failure via `truncate_pending`), `Optional`, greedy non-advancing-guarded `Repeat`, and `Pratt(OpRuleId)` (same `nud`/`led`/`E_PARSE_NONASSOC` semantics as `PredictivePlan`).
+- **Backends optimization tips**:
+  - Compute `(nullable, FIRST_1)` over `PackratPlan` to emit `match peek0()` dispatch for `OrderedChoice`, `Optional`, `Repeat`, Pratt `nud`, and Pratt `led`.
+  - Skip memoizing non-recursive `start` rules.
+  - Compile two strict error modes (fast path without expected-token tracking; cold second pass reusing `into_tokens()` on error) to avoid allocation on valid parses while preserving furthest-failure diagnostics (`E_PARSE_UNEXPECTED`, `E_PARSE_NONASSOC`, `E_PARSE_TRAILING`).
+
+---
+
+## 10. Implementing the Typed AST Layer (`Schema`)
 
 Iterate over `compiled.schema.types`:
 
@@ -370,17 +407,18 @@ Pay close attention to `emit/rust/ast.rs::emit_enum_type`:
 
 ---
 
-## 9. Conformance & Verification Checklist
+## 11. Conformance & Verification Checklist
 
 Every new backend should have a test suite (modeled on `crates/ehwaz/src/emit/rust/mod.rs` and `crates/ehwaz/tests/conformance.rs`) that compiles and executes generated code with the target's real toolchain and verifies:
 
 - [ ] **Clean compilation**: Generated code compiles with zero warnings under strict compiler flags, both as a library and when referenced from an empty main entrypoint.
-- [ ] **Cross-engine & interpreter S-expr parity**: On valid inputs across LL and LALR, `generated(LL).format_sexpr() == generated(LALR).format_sexpr() == ehwaz::format_sexpr(interpret(LL)) == ehwaz::format_sexpr(interpret(LALR))`.
+- [ ] **Cross-engine & interpreter S-expr parity**: On unambiguous valid inputs across all supported engines (`ll`, `lalr`, `ielr`, `glr`, `packrat`), `generated(E).format_sexpr() == ehwaz::format_sexpr(interpret(E))` and matches across engines wherever strategies accept the grammar cleanly.
 - [ ] **Full operator precedence matrix**: Unary prefix, postfix (`Call`, `Index`), left-assoc, right-assoc (`2^3^4`), coupled right+prefix (`-2^2` vs `2^-3` vs `-2^-3^4`), nonassoc rejection (`a < b < c`, `a < b <= c`), and right-assoc ternary (`a ? b : c ? d : e`).
+- [ ] **IELR(1), RNGLR & Packrat specifics**: `LR(1) \ LALR(1)` splitting (IELR), hidden left recursion and strict `E_PARSE_AMBIGUOUS` (RNGLR), ordered-choice precedence & linear-time backtracking / deep recursion (Packrat).
 - [ ] **Trivia & skip channels**: `skip` tokens absent from `tokens`; `trivia` tokens present in `tokens` with `is_trivia == true` and omitted from `format_sexpr()`.
 - [ ] **Delegating variants & `inline` field forwarding**: Multi-hop delegating enums dispatch cleanly; `inline` rules forward fields without emitting extra CST nodes.
 - [ ] **Identifier hygiene & raw S-expr names**: Grammar using target keywords, built-in method names (`span`, `text`, `node`), and runtime type names (`Tree`, `Node`, `TokenKind`, `EOF`, `Error`, `None`) compiles cleanly while `format_sexpr()` prints unmodified raw grammar names.
 - [ ] **Multibyte UTF-8**: Lexing Unicode identifiers/strings and rejecting unexpected multibyte characters (e.g. `🚀`) produces valid character boundaries and accurate 1-based `(line, col)` without panicking.
 - [ ] **Empty grammar & OpStruct**: `start empty = ;` (zero terminals, zero fields) and untagged precedence rules (`OpStruct`) compile and run.
-- [ ] **Error recovery**: Malformed and truncated inputs terminate without panicking, respect `RecoveryOptions.max_errors`, and allow safe traversal of `report.root()`.
+- [ ] **Error recovery & `max_errors: 0`**: Malformed and truncated inputs terminate without panicking, respect `RecoveryOptions.max_errors` (including returning `0` errors when `max_errors == 0`), and allow safe traversal of `report.root()`.
 - [ ] **Scalability**: Grammars with `> 1000` LR states and `> 1000` productions compile and run without hitting table-encoding or bytecode-size limits.

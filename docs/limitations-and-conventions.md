@@ -14,9 +14,11 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 | CST nodes or tokens per `Tree` | `2^31 - 1` (~2.14 billion each) | `ElementId` reserves bit 31 as the node/token tag |
 | Arena entities (rules, exprs, fields, types, etc.) | `2^32 - 1` (`u32::MAX - 1`) | `arena.rs` reserves `u32::MAX` as `INVALID` / `FieldId::NONE` |
 | LL lookahead depth (`max_k`) | `4` (`DEFAULT_MAX_K`) | Hardcoded constant in `crates/ehwaz/src/lib.rs` (not yet CLI-configurable) |
-| Precedence tiers per `OpRule` (LL engine) | 254 (`u8::MAX - 1`) | `engine::ll` (`E_LL_TOO_MANY_TIERS`); Pratt binding powers are `u8` with `rbp = p + 1` |
-| LR states & productions | `2^30 - 1` (~1.07 billion each) | `engine::lr::table` (`E_LR_CAPACITY`); 2-bit action tag at shift 30 |
-| Symbols per BNF production RHS | 65,535 (`u16::MAX`) | `engine::lr::bnf` (`E_LR_CAPACITY`); `LrProduction::rhs_len` is `u16` |
+| Precedence tiers per `OpRule` (LL & Packrat) | 254 (`u8::MAX - 1`) | `engine::ll` (`E_LL_TOO_MANY_TIERS`), `engine::packrat` (`E_PACKRAT_TOO_MANY_TIERS`); Pratt binding powers are `u8` with `rbp = p + 1` |
+| LR states & productions (LALR / IELR) | `2^30 - 1` (~1.07 billion each) | `engine::lr::table` (`E_LR_CAPACITY`); 2-bit action tag at shift 30 |
+| GLR states, RN reductions & conflict ranges | `2^29 - 1` (~536.8 million each) | `engine::lr::glr` (`E_GLR_CAPACITY`); 3-bit action tag at shift 29 (Rust emitter packs into `u16` when all `< 8,192` and `GOTO` into `u16` when states `< 65,535`) |
+| Packrat generated memo key limits | `2^23` rules/`OpRule`s, `2^29 - 1` non-trivia tokens | `emit::rust::parser_packrat` (`MEMO_POS_BITS = 29`; degrades gracefully to unmemoized execution above key bounds) |
+| Symbols per BNF production RHS | `65,535` (`u16::MAX`) | `engine::lr::bnf` (`E_LR_CAPACITY`); `LrProduction::rhs_len` is `u16` |
 
 ---
 
@@ -54,11 +56,19 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 - **LALR(1)**:
   - Strictly 1-token lookahead; grammars requiring `k >= 2` lookahead or canonical LR(1) state splitting (LR(1) \ LALR(1)) will fail with `E_LR_CONFLICT`.
   - No ad-hoc `%left`/`%right` conflict suppression on arbitrary shift/reduce or reduce/reduce conflicts—all operator precedence must be expressed structurally via `>` tiers, and remaining conflicts are hard errors (`E_LR_CONFLICT`).
+- **IELR(1)**:
+  - Splits inadequate LR(0) states to accept all LR(1) grammars, but still uses 1-token lookahead; non-LR(1) ambiguities and unbounded lookahead constructs fail with `E_LR_CONFLICT`.
+- **RNGLR**:
+  - Compiles arbitrary context-free grammars over IELR(1) tables, but rejects multi-derivation ambiguous inputs strictly at runtime with `E_PARSE_AMBIGUOUS` (disambiguation predicates and custom ambiguity forests are not exposed in strict mode).
+  - Error recovery skips offending tokens and falls back deterministically (`compute_best_families`) without full panic-mode stack search.
+- **Packrat + Pratt**:
+  - Direct and mutual left recursion outside `>` precedence tiers is rejected (`E_PACKRAT_LEFT_RECURSION`).
+  - Alternatives use PEG ordered choice (`first match wins`) rather than CFG nondeterminism; nullable earlier arms emit `W_PEG_SHADOWED_ARM`.
 
 ### Error Recovery & AST Fallbacks
 
-- **Recovery shapes are engine-specific**: 4-way S-expression parity (`interpret(LL) == interpret(LALR) == rust(LL) == rust(LALR)`) is guaranteed for **valid inputs**. On invalid inputs, LL and LALR error recovery use different synchronization heuristics and may produce different `Error` node shapes.
-- **`max_errors: 0` difference**: Generated Rust `parse_recovering` records `0` errors when `RecoveryOptions { max_errors: 0 }` is passed, whereas the `ehwaz::parse_source_recovering` interpreter clamps `max_errors` to at least `1`.
+- **Recovery shapes are engine-specific**: Cross-engine S-expression parity (`interpret(E) == generated_rust(E)`) is guaranteed for **valid unambiguous inputs**. On invalid inputs, the strategies use different synchronization heuristics and may produce different `Error` node shapes.
+- **`max_errors: 0` consistency**: Both built-in interpreters (`parse_source_recovering`) and generated Rust `parse_recovering` honor `RecoveryOptions { max_errors: 0 }`, recording `0` errors when the cap is zero.
 - **Non-panicking AST getters on recovered trees**: To keep typed AST traversal safe on error-recovered trees, `Cardinality::One` getters never panic if a child is missing—token getters return `""`, child node getters fall back to `self.0`, and enum `.kind()` returns `ErrorVariant(node)`. Always check `report.has_errors()` (or inspect `NodeKind::Error` / `ErrorVariant`) when handling recovered trees.
 
 ### Backend Limitations
@@ -73,8 +83,8 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 When compilation succeeds without errors, Ehwaz v2 guarantees:
 
 1. **Deterministic compilation**: Identical inputs produce byte-for-byte identical plans, tables, and generated Rust output.
-2. **4-way CST parity on valid inputs**: `interpret(LL)`, `interpret(LALR)`, `emit_rust(LL)`, and `emit_rust(LALR)` produce identical canonical S-expressions whenever both engines accept the grammar.
-3. **Zero-dependency, warning-free Rust output**: Every generated Rust file passes `syn::parse_file`, is formatted with `prettyplease`, and compiles cleanly with `rustc --edition 2024 -D warnings` (both `--crate-type lib` and empty `bin`).
+2. **Cross-engine CST parity on valid unambiguous inputs**: `interpret(E)` and `emit_rust(E)` produce identical canonical S-expressions across all five engines (`ll`, `lalr`, `ielr`, `glr`, `packrat`) whenever each strategy accepts the grammar without ordered-choice divergence.
+3. **Zero-dependency, warning-free Rust output**: `emit_rust` formats standalone Rust Edition 2024 code directly with no runtime AST-parsing/formatting crate dependencies (`syn` is dev-only in `crates/ehwaz`), and every generated module compiles cleanly with `rustc --edition 2024 -D warnings` (both `--crate-type lib` and empty `bin`).
 4. **Termination & UTF-8 safety**: Both strict and recovering lexers/parsers always advance on valid UTF-8 scalar boundaries and guarantee termination without panicking on arbitrary valid UTF-8 inputs.
 
 ---
@@ -90,7 +100,7 @@ Contributors working on `ehwaz` and `ehwaz-cli` should follow these conventions:
   - `rust.warnings = "deny"`
   - `clippy.all = "deny"`
   - CI also enforces `cargo fmt --all -- --check` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.
-- **Minimal runtime dependencies**: Keep `crates/ehwaz` lean—test-only crates (such as `regex` and `tempfile`) belong strictly under `[dev-dependencies]`.
+- **Minimal runtime dependencies**: Keep `crates/ehwaz` lean—test-only crates (such as `regex`, `syn`, and `tempfile`) belong strictly under `[dev-dependencies]`.
 
 ### Compiler & Codegen Conventions
 

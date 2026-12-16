@@ -26,16 +26,21 @@ pub(super) fn emit_lexer(out: &mut String, compiled: &CompiledGrammar, names: &R
         && num_terms < (ACT_PURE_SKIP - ACT_SINGLE_BASE) as usize
         && dfa.accept[dfa.start as usize] == 0;
 
-    write!(
+    writeln!(
         out,
         "#[allow(dead_code)]\npub const LEX_CLASSES: [u8; 256] = ["
     )
     .ok();
     for (i, &cls) in dfa.classes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        if i % 16 == 0 {
+            out.push_str("    ");
         }
-        write!(out, "{cls}").ok();
+        write!(out, "{cls},").ok();
+        if i % 16 == 15 || i + 1 == dfa.classes.len() {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
     }
     writeln!(out, "];").ok();
 
@@ -57,14 +62,12 @@ pub const LEX_HAS_TRIVIA: bool = {};",
     if use_2d_u8 {
         let stride = class_count.next_power_of_two().max(1);
         let stride_mask = stride - 1;
-        write!(out, "#[allow(dead_code)]\nconst LEX_TRANS_RAW: &[u8] = &[").ok();
-        for (i, &next) in dfa.transitions.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write!(out, "{}", next as u8).ok();
-        }
-        writeln!(out, "];").ok();
+        write_wrapped_array(
+            out,
+            "#[allow(dead_code)]\nconst LEX_TRANS_RAW: &[u8]",
+            &dfa.transitions,
+            |v| *v as u8,
+        );
 
         writeln!(
             out,
@@ -89,42 +92,28 @@ const LEX_TRANSITIONS: [[u8; {stride}]; 256] = {{
         )
         .ok();
     } else if use_u16_states {
-        write!(
+        write_wrapped_array(
             out,
-            "#[allow(dead_code)]\npub const LEX_TRANSITIONS: &[u16] = &["
-        )
-        .ok();
-        for (i, &next) in dfa.transitions.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write!(out, "{}", next as u16).ok();
-        }
-        writeln!(out, "];").ok();
+            "#[allow(dead_code)]\npub const LEX_TRANSITIONS: &[u16]",
+            &dfa.transitions,
+            |v| *v as u16,
+        );
     } else {
-        write!(
+        write_wrapped_array(
             out,
-            "#[allow(dead_code)]\npub const LEX_TRANSITIONS: &[u32] = &["
-        )
-        .ok();
-        for (i, &next) in dfa.transitions.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write!(out, "{next}").ok();
-        }
-        writeln!(out, "];").ok();
+            "#[allow(dead_code)]\npub const LEX_TRANSITIONS: &[u32]",
+            &dfa.transitions,
+            |v| *v,
+        );
     }
 
     if use_2d_u8 && use_u8_accept {
-        write!(out, "#[allow(dead_code)]\nconst LEX_ACCEPT_RAW: &[u8] = &[").ok();
-        for (i, &acc) in dfa.accept.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write!(out, "{}", acc as u8).ok();
-        }
-        writeln!(out, "];").ok();
+        write_wrapped_array(
+            out,
+            "#[allow(dead_code)]\nconst LEX_ACCEPT_RAW: &[u8]",
+            &dfa.accept,
+            |v| *v as u8,
+        );
 
         writeln!(
             out,
@@ -141,18 +130,12 @@ const LEX_ACCEPT: [u8; 256] = {{
         )
         .ok();
     } else if use_2d_u8 {
-        write!(
+        write_wrapped_array(
             out,
-            "#[allow(dead_code)]\nconst LEX_ACCEPT_RAW: &[u16] = &["
-        )
-        .ok();
-        for (i, &acc) in dfa.accept.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write!(out, "{acc}").ok();
-        }
-        writeln!(out, "];").ok();
+            "#[allow(dead_code)]\nconst LEX_ACCEPT_RAW: &[u16]",
+            &dfa.accept,
+            |v| *v,
+        );
 
         writeln!(
             out,
@@ -169,18 +152,12 @@ const LEX_ACCEPT: [u16; 256] = {{
         )
         .ok();
     } else {
-        write!(
+        write_wrapped_array(
             out,
-            "#[allow(dead_code)]\npub const LEX_ACCEPT: &[u16] = &["
-        )
-        .ok();
-        for (i, &acc) in dfa.accept.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write!(out, "{acc}").ok();
-        }
-        writeln!(out, "];").ok();
+            "#[allow(dead_code)]\npub const LEX_ACCEPT: &[u16]",
+            &dfa.accept,
+            |v| *v,
+        );
     }
 
     write!(
@@ -212,7 +189,7 @@ pub const EOF_KIND: u16 = {};",
     if use_start_action {
         let start = dfa.start as usize;
         let dead = dfa.dead;
-        write!(
+        writeln!(
             out,
             "#[allow(dead_code)]
 const LEX_ACT_DEAD: u16 = {ACT_DEAD};
@@ -226,8 +203,8 @@ const LEX_START_ACTION: [u16; 256] = ["
         .ok();
 
         for b in 0..256usize {
-            if b > 0 {
-                out.push(',');
+            if b % 16 == 0 {
+                out.push_str("    ");
             }
             let c = dfa.classes[b] as usize;
             let s1 = dfa.transitions[start * class_count + c];
@@ -258,7 +235,12 @@ const LEX_START_ACTION: [u16; 256] = ["
                     s1 as u16
                 }
             };
-            write!(out, "{entry}").ok();
+            write!(out, "{entry},").ok();
+            if b % 16 == 15 || b + 1 == 256 {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
         }
         writeln!(out, "];").ok();
     }
@@ -545,4 +527,29 @@ impl<'src> Lexer<'src> {{
 }}"
     )
     .ok();
+}
+
+fn write_wrapped_array<T, U: std::fmt::Display>(
+    out: &mut String,
+    decl: &str,
+    values: &[T],
+    map: impl Fn(&T) -> U,
+) {
+    if values.is_empty() {
+        writeln!(out, "{decl} = &[];").ok();
+        return;
+    }
+    writeln!(out, "{decl} = &[").ok();
+    for (i, item) in values.iter().enumerate() {
+        if i % 20 == 0 {
+            out.push_str("    ");
+        }
+        write!(out, "{},", map(item)).ok();
+        if i % 20 == 19 || i + 1 == values.len() {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+    }
+    writeln!(out, "];").ok();
 }

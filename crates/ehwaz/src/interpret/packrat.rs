@@ -30,7 +30,7 @@ pub(crate) fn parse_packrat_recovering<'src>(
     lex: LexOutput,
     max_errors: usize,
 ) -> ParseReport<'src> {
-    let mut driver = PackratDriver::new(compiled, plan, source, lex, true, max_errors.max(1));
+    let mut driver = PackratDriver::new(compiled, plan, source, lex, true, max_errors);
     let start_ok = driver.call_rule(plan.start);
     if !start_ok || driver.pos < driver.non_trivia.len() {
         if driver.errors.len() < driver.max_errors {
@@ -1285,9 +1285,9 @@ mod tests {
             r_ok.errors
         );
 
-        // Lex + parse error recovery and max_errors clamping in interpret::parse_recovering
+        // Lex + parse error recovery and max_errors = 0 / bounded counts in interpret::parse_recovering
         let r0 = parse_recovering(&pk, "🚀 @ # $", RecoveryOptions { max_errors: 0 });
-        assert_eq!(r0.errors.len(), 1);
+        assert!(r0.errors.is_empty());
         let r2 = parse_recovering(&pk, "🚀 @ # $", RecoveryOptions { max_errors: 2 });
         assert_eq!(r2.errors.len(), 2);
         let r1_mix = parse_recovering(&pk, "1 + 🚀", RecoveryOptions { max_errors: 1 });

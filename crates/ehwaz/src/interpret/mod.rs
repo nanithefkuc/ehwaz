@@ -30,7 +30,7 @@ pub fn parse_recovering<'src>(
     source: &'src str,
     options: RecoveryOptions,
 ) -> ParseReport<'src> {
-    let max_errors = options.max_errors.max(1);
+    let max_errors = options.max_errors;
     let lex_out = lex::lex_recovering(compiled, source, max_errors);
     match &compiled.engine {
         EnginePlan::Predictive(plan) => {
@@ -447,10 +447,10 @@ expr = UINT                               -> Int
             assert_eq!(triv_report.tree.trivia_mask.last().copied(), Some(true));
         }
 
-        // max_errors clamping: 0 is treated as at least 1, and bound is respected.
+        // max_errors = 0 suppresses recording errors (matching generated Rust), while non-zero bounds are respected.
         for compiled in [&ll, &lr] {
             let r0 = parse_recovering(compiled, "🚀 @ # $", RecoveryOptions { max_errors: 0 });
-            assert_eq!(r0.errors.len(), 1);
+            assert!(r0.errors.is_empty(), "expected 0 errors when max_errors=0");
 
             let r2 = parse_recovering(compiled, "🚀 @ # $", RecoveryOptions { max_errors: 2 });
             assert_eq!(r2.errors.len(), 2);
@@ -574,6 +574,7 @@ start entry = ("a" "b") | ("a" "c") | "d"?
                 decisions,
                 pratt: crate::arena::Arena::new(),
             }),
+            warnings: crate::Diagnostics::new(),
         };
 
         let t_a = parse(&compiled, "a").expect("should match non-empty tuple arm first");
@@ -675,6 +676,7 @@ start entry = ("a" "b") | ("a" "c") | "d"?
                 decisions: crate::arena::Arena::new(),
                 pratt: crate::arena::Arena::new(),
             }),
+            warnings: crate::Diagnostics::new(),
         };
 
         let err = parse(&compiled, "🚀").expect_err("mid-UTF8 continuation fails");
@@ -769,6 +771,7 @@ start seq = items:"a"+ tail:"b"*
             schema: schema.clone(),
             trees: trees.clone(),
             engine: EnginePlan::Predictive(ll_plan),
+            warnings: crate::Diagnostics::new(),
         };
         let lr_compiled = CompiledGrammar {
             name: hir.name.clone(),
@@ -777,6 +780,7 @@ start seq = items:"a"+ tail:"b"*
             schema,
             trees,
             engine: EnginePlan::Lr(lr_plan),
+            warnings: crate::Diagnostics::new(),
         };
 
         for input in ["a a", "a a a", "a a b b", "a a a b"] {

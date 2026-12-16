@@ -41,6 +41,16 @@ enum EngineCli {
     Packrat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CheckEngineCli {
+    Ll,
+    Lalr,
+    Ielr,
+    Glr,
+    Packrat,
+    All,
+}
+
 impl EngineCli {
     const fn as_str(self) -> &'static str {
         match self {
@@ -109,14 +119,14 @@ struct GenerateArgs {
 struct CheckArgs {
     /// Input grammar file.
     input: PathBuf,
-    /// Comma-separated parser engines to check.
+    /// Comma-separated parser engines to check (or `all`).
     #[arg(
         long,
         value_enum,
         value_delimiter = ',',
-        default_values_t = [EngineCli::Ll, EngineCli::Lalr]
+        default_values_t = [CheckEngineCli::Ll, CheckEngineCli::Lalr]
     )]
-    engine: Vec<EngineCli>,
+    engine: Vec<CheckEngineCli>,
     /// Output format for compiler diagnostics (written to stderr).
     #[arg(long, value_enum, default_value_t = DiagnosticFormat::Human)]
     diagnostic_format: DiagnosticFormat,
@@ -218,6 +228,31 @@ fn dedup_engines(engines: &[EngineCli]) -> Vec<EngineCli> {
     out
 }
 
+fn expand_check_engines(engines: &[CheckEngineCli]) -> Vec<EngineCli> {
+    if engines.is_empty() {
+        return vec![EngineCli::Ll, EngineCli::Lalr];
+    }
+    const ALL_ENGINES: [EngineCli; 5] = [
+        EngineCli::Ll,
+        EngineCli::Lalr,
+        EngineCli::Ielr,
+        EngineCli::Glr,
+        EngineCli::Packrat,
+    ];
+    let mut expanded = Vec::with_capacity(ALL_ENGINES.len());
+    for &item in engines {
+        match item {
+            CheckEngineCli::Ll => expanded.push(EngineCli::Ll),
+            CheckEngineCli::Lalr => expanded.push(EngineCli::Lalr),
+            CheckEngineCli::Ielr => expanded.push(EngineCli::Ielr),
+            CheckEngineCli::Glr => expanded.push(EngineCli::Glr),
+            CheckEngineCli::Packrat => expanded.push(EngineCli::Packrat),
+            CheckEngineCli::All => expanded.extend_from_slice(&ALL_ENGINES),
+        }
+    }
+    dedup_engines(&expanded)
+}
+
 fn render_diagnostics_to_stderr(files: &SourceMap, diags: &Diagnostics, format: DiagnosticFormat) {
     match format {
         DiagnosticFormat::Human => {
@@ -251,6 +286,13 @@ fn run_generate(args: GenerateArgs) -> Result<()> {
     let src = read_source(&args.input, "grammar")?;
     let name = derive_grammar_name(args.name.as_deref(), &args.input);
     let compiled = compile_or_exit(&name, &args.input, &src, args.engine.into());
+    if !compiled.warnings.is_empty() {
+        render_diagnostics_to_stderr(
+            &compiled.hir.files,
+            &compiled.warnings,
+            DiagnosticFormat::Human,
+        );
+    }
 
     let code = match TargetKind::from(args.target) {
         TargetKind::Rust => match ehwaz::emit_rust(&compiled) {
@@ -288,7 +330,7 @@ fn run_check(args: CheckArgs) -> Result<()> {
     let src = read_source(&args.input, "grammar")?;
     let name = derive_grammar_name(None, &args.input);
     let input_str = args.input.display().to_string();
-    let selected = dedup_engines(&args.engine);
+    let selected = expand_check_engines(&args.engine);
     let engine_kinds: Vec<EngineKind> = selected.iter().copied().map(EngineKind::from).collect();
 
     let compiled =
@@ -298,6 +340,18 @@ fn run_check(args: CheckArgs) -> Result<()> {
         };
 
     let first = &compiled[0];
+    let mut warnings = Diagnostics::new();
+    for unit in &compiled {
+        for diag in unit.warnings.iter() {
+            if !warnings.iter().any(|existing| existing == diag) {
+                warnings.push(diag.clone());
+            }
+        }
+    }
+    if !warnings.is_empty() {
+        render_diagnostics_to_stderr(&first.hir.files, &warnings, args.diagnostic_format);
+    }
+
     let checked = selected
         .iter()
         .map(|e| e.as_str())
@@ -549,7 +603,15 @@ fn write_states(out: &mut String, compiled: &CompiledGrammar) {
             let _ = writeln!(out, "  engine: packrat");
             let _ = writeln!(out, "  rules: {}", packrat.rules.len());
             let _ = writeln!(out, "  pratt: {}", packrat.pratt.len());
-            let _ = writeln!(out, "  warnings: {}", packrat.warnings.len());
+            let _ = writeln!(out, "  warnings: {}", compiled.warnings.len());
+        }
+    }
+    if !compiled.warnings.is_empty() {
+        if !matches!(compiled.engine, EnginePlan::Packrat(_)) {
+            let _ = writeln!(out, "  warnings: {}", compiled.warnings.len());
+        }
+        for diag in compiled.warnings.iter() {
+            let _ = writeln!(out, "    - [{}] {}", diag.code, diag.message);
         }
     }
 }
@@ -789,7 +851,7 @@ mod tests {
         match cli.command {
             Command::Check(args) => {
                 assert_eq!(args.input, PathBuf::from("mini.ehwaz"));
-                assert_eq!(args.engine, vec![EngineCli::Ll, EngineCli::Lalr]);
+                assert_eq!(args.engine, vec![CheckEngineCli::Ll, CheckEngineCli::Lalr]);
                 assert_eq!(args.diagnostic_format, DiagnosticFormat::Human);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -809,9 +871,32 @@ mod tests {
             Command::Check(args) => {
                 assert_eq!(
                     args.engine,
-                    vec![EngineCli::Lalr, EngineCli::Ll, EngineCli::Ielr]
+                    vec![
+                        CheckEngineCli::Lalr,
+                        CheckEngineCli::Ll,
+                        CheckEngineCli::Ielr
+                    ]
                 );
                 assert_eq!(args.diagnostic_format, DiagnosticFormat::Json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["ehwaz", "check", "mini.ehwaz", "--engine", "all"])
+            .expect("check with --engine all should parse");
+        match cli.command {
+            Command::Check(args) => {
+                assert_eq!(args.engine, vec![CheckEngineCli::All]);
+                assert_eq!(
+                    expand_check_engines(&args.engine),
+                    vec![
+                        EngineCli::Ll,
+                        EngineCli::Lalr,
+                        EngineCli::Ielr,
+                        EngineCli::Glr,
+                        EngineCli::Packrat,
+                    ]
+                );
             }
             other => panic!("unexpected command: {other:?}"),
         }

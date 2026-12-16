@@ -2,7 +2,7 @@
 
 One of Ehwaz v2's defining architectural principles is **engine independence**: the same `.ehwaz` grammar, `Hir`, `LexPlan`, `Schema`, and `TreePlan` drive multiple parsing strategies, and every strategy is required to produce **identical CSTs** (as measured by canonical `format_sexpr()`) on all valid inputs.
 
-This guide explains how the two built-in strategies—**LL(k) + Pratt** and **LALR(1)**—work internally, how to choose between them, and how to design and integrate a new parsing strategy (such as GLR, GLL, Earley, IELR(1), or PEG/Packrat).
+This guide explains how Ehwaz's five built-in strategies—**LL(k) + Pratt**, **LALR(1)**, **IELR(1)**, **RNGLR**, and **Packrat + Pratt**—work internally, how to choose between them, and how to design and integrate an additional parsing strategy (such as Earley, GLL, CYK, or LR(k)).
 
 ---
 
@@ -129,22 +129,60 @@ Correctness is mathematically verified in unit tests (`engine::lr::mod::tests`) 
 
 ---
 
-## 4. Choosing Between LL(k)+Pratt and LALR(1)
+## 4. Built-in Strategy 3: IELR(1) (`engine::lr::ielr`)
 
-| Use Case | Recommended Engine | Why |
-|---|---|---|
-| Grammars needing 2–4 tokens of lookahead (e.g. `IDENT ":" ...` vs `IDENT "=" ...`, guarded cycles) | `ll` | Auto-`k` resolves multi-token lookahead automatically up to `k = 4`; LALR(1) only has 1 token of lookahead |
-| Direct or mutual left recursion outside expressions (e.g. `a = b "x" \| "y"; b = a "z" \| "w"`) | `lalr` | LL rejects non-`OpRule` left recursion (`E_LL_LEFT_RECURSION`) |
-| Expression-heavy grammars where `led` tokens also appear in `FOLLOW(expr)` | `lalr` | LL Pratt rejects `E_LL_OP_FOLLOW_CONFLICT`; LALR(1) uses state-specific lookahead context |
-| Readable recursive-descent generated code | `ll` | Emits straightforward `parse_rule_N` methods and `match self.peek0()` switches |
-| Constant stack depth on huge flat lists / deep left-recursive inputs | `lalr` | Explicit heap `Vec` stack + left-recursive repeats prevent call-stack overflow |
-| Maximum portability | Check both (`ehwaz check`) | Checking `--engine ll,lalr` ensures your grammar stays clean and compatible with both engines |
+`build_ielr_plan` shares Stage 1 (`engine::lr::bnf`) and Stage 3 (`engine::lr::table`, `interpret::lr`, `emit::rust::parser_lr`) with LALR(1), swapping Stage 2 for Denny & Malloy's **Inadequacy-Eliminating LR(1)** algorithm (`build_ielr_automaton`):
+
+1. Runs DeRemer/Pennello LALR(1) lookahead propagation first to detect inadequate states (shift/reduce or reduce/reduce conflicts).
+2. On conflict-free grammars, returns immediately with **zero** split states (`LrPlan { kind: LrKind::Ielr, lr0_states: num_states, .. }`).
+3. On LALR(1)-inadequate states, computes minimal lookahead annotations backwards along predecessor paths, splitting only the LR(0) cores necessary to separate conflicting lookaheads (resolving **LR(1) \ LALR(1)** grammars without canonical LR(1) state explosion).
+4. Any conflict that remains even in canonical LR(1) reports `E_LR_CONFLICT` with shortest witness prefixes.
 
 ---
 
-## 5. Step-by-Step Guide: Implementing a New Parser Strategy
+## 5. Built-in Strategy 4: RNGLR (`engine::lr::glr`)
 
-Suppose you want to add a new strategy—for example, **GLR**, **Earley**, **IELR(1)**, **LR(k)**, or **Packrat/PEG**. Follow these steps:
+`build_glr_plan` builds a **Right-Nulled GLR** table (`GlrPlan`) over the IELR(1) automaton for arbitrary context-free grammars:
+
+- **Right-nulled reductions (`GlrRnReduction`)**: In addition to standard `dot == rhs.len()` reductions, any item `A -> α . β` whose suffix `β` consists strictly of nullable nonterminals emits an RN reduction popping `pop_len = |α|` edges and appending precomputed epsilon SPPF tails (`eps_tail_start..+len` into `EPS_NODES`/`EPS_FAMILIES`). This guarantees termination even on **hidden left recursion**.
+- **Conflict cells (`ACTION_MULTI`)**: Cells with multiple shifts/reduces store compact ranges into `conflict_ranges`/`conflict_actions` rather than rejecting conflicts at compile time.
+- **Ambiguity & SPPF**: Parses parallel GSS frontiers (`GlrEngine`) into a Shared Packed Parse Forest (`SppfNode`, `SppfFamilyEntry`).
+  - **Strict mode**: Checks reachable SPPF/epsilon nodes; if any nonterminal or epsilon node has `families > 1` (or cycles), returns **`E_PARSE_AMBIGUOUS`** with the span and rule name. Unambiguous parses materialize identical CSTs (`format_sexpr`) via `TreeBuilder`.
+  - **Recovering mode**: Records `E_PARSE_AMBIGUOUS` (within `max_errors`), handles unexpected dead ends by recording `E_PARSE_UNEXPECTED` and skipping a token while reseeding the frontier, and deterministically picks the lowest-height, lowest-`prod_id` derivation (`compute_best_families`).
+- **Generated Rust fast path**: When `!HAS_AMBIGUOUS_EPS`, `try_parse_deterministic` executes a zero-overhead single-head LR loop first and falls back zero-copy via `TreeBuilder::into_tokens()` to `GlrEngine` (which pools GSS edges, SPPF families, inline 8-element `SmallPrefix`, epoch-stamped `NtCacheSlot`, and double-buffered frontiers) only if a conflict cell or unexpected token is reached.
+
+---
+
+## 6. Built-in Strategy 5: Packrat + Pratt (`engine::packrat`)
+
+`build_packrat_plan` compiles `Hir` and `TreePlan` directly into ordered-choice memoized recursive descent (`PackratPlan`):
+
+- **PEG semantics + `W_PEG_SHADOWED_ARM`**: Alternatives (`A | B`) follow strict first-match ordered choice rather than CFG ambiguity. When an earlier alternative in a regular rule, inline rule, or `OpRule::atoms` is `nullable`, `engine::packrat` emits `W_PEG_SHADOWED_ARM`. Non-`OpRule` left recursion is rejected at compile time with `E_PACKRAT_LEFT_RECURSION`.
+- **Embedded Pratt precedence**: Precedence rules (`OpRule`) become `PackratPrattPlan` loops with `u8` binding powers matching LL's exact `nud`/`led`, right-associative ternary, and `E_PARSE_NONASSOC` behavior, nested inside memoized rule calls so unbounded lookahead (such as TypeScript generics/arrow functions or Kotlin modifiers/function types) resolves in `O(n)` time.
+- **Generated Rust optimizations (`emit::rust::parser_packrat`)**:
+  - Computes `(nullable, FIRST_1)` across `PackratPlan` to generate native `match self.peek0()` branch dispatch for `OrderedChoice`, `Optional`, `Repeat`, and Pratt `nud`/`led` (grouping ambiguous `FIRST_1` sets cleanly into speculative fallback sub-blocks).
+  - Omits memoization on the start rule when `!start_called` (non-recursive entry rule).
+  - Uses a compact 16-byte `MemoSlot` table (`TAG_MATCH_ONE_NONE` inlines single untagged nodes/tokens directly; larger spans slice `memo_edges` via `memo_spans`).
+  - Compiles two monomorphized instantiations `PackratParser<'src, 'nt, RECOVERING, TRACK_ERRORS>`: strict mode runs the zero-tracking fast path first and only re-runs with `TRACK_ERRORS = true` (reusing the lexed tokens via `into_tokens()`) on failure to compute the exact furthest failure position, expected tokens, and active rule stack.
+
+---
+
+## 7. Choosing Among Built-in Strategies
+
+| Use Case | Recommended Engine | Why |
+|---|---|---|
+| Deterministic `LL(1..=4)` grammars & readable recursive descent | `ll` | Auto-`k` up to `k = 4` with clean single-pass `match self.peek0()` switches |
+| LR(1) with left/mutual recursion & minimal tables | `lalr` | Explicit stack (`O(1)` repeats), structural operator precedence, compact `u16` tables |
+| Grammar is `LR(1) \ LALR(1)` (mysterious lookahead reduce/reduce conflicts) | `ielr` | Splits only conflicting LALR states while staying identical to LALR everywhere else |
+| Hidden left recursion, unbounded lookahead, or ambiguous-grammar validation | `glr` | Right-nulled GSS + SPPF handles general CFGs and rejects multi-parse inputs with `E_PARSE_AMBIGUOUS` |
+| Unbounded PEG ordered-choice lookahead (TypeScript/Kotlin-like syntax) without `LR(1)` refactoring | `packrat` | `O(n)` memoized PEG backtracking + Pratt expressions |
+| Grammar portability check | `ehwaz check --engine all` | Verifies grammar acceptance cleanly across all five engines |
+
+---
+
+## 8. Step-by-Step Guide: Implementing a New Parser Strategy
+
+Suppose you want to add another strategy—for example, **Earley**, **GLL**, **CYK**, or **LR(k)**. Follow these steps:
 
 ### Step 1: Define the Plan Types (`crates/ehwaz/src/plan.rs`)
 

@@ -114,44 +114,58 @@ struct LrProd {{
     .ok();
 
     let mut flat_slots: Vec<(u16, u32)> = Vec::new();
-    write!(out, "#[allow(dead_code)]\nconst LR_PRODS: &[LrProd] = &[").ok();
-    for (i, p) in plan.productions.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    if plan.productions.is_empty() {
+        writeln!(out, "#[allow(dead_code)]\nconst LR_PRODS: &[LrProd] = &[];").ok();
+    } else {
+        writeln!(out, "#[allow(dead_code)]\nconst LR_PRODS: &[LrProd] = &[").ok();
+        for p in &plan.productions {
+            let nk = match p.recipe {
+                TreeRecipe::Transparent { .. } => u32::MAX,
+                TreeRecipe::Construct { kind, .. } => kind.as_u32(),
+            };
+            let slots = match &p.recipe {
+                TreeRecipe::Transparent { slots } | TreeRecipe::Construct { slots, .. } => slots,
+            };
+            let s_start = flat_slots.len() as u32;
+            let s_len = slots.len() as u16;
+            for sr in slots {
+                flat_slots.push((sr.slot, sr.field.as_u32()));
+            }
+            writeln!(
+                out,
+                "    LrProd {{ lhs: {}, node_kind: {}, slots_start: {s_start}, rhs_len: {}, slots_len: {s_len} }},",
+                p.lhs, nk, p.rhs_len
+            )
+            .ok();
         }
-        let nk = match p.recipe {
-            TreeRecipe::Transparent { .. } => u32::MAX,
-            TreeRecipe::Construct { kind, .. } => kind.as_u32(),
-        };
-        let slots = match &p.recipe {
-            TreeRecipe::Transparent { slots } | TreeRecipe::Construct { slots, .. } => slots,
-        };
-        let s_start = flat_slots.len() as u32;
-        let s_len = slots.len() as u16;
-        for sr in slots {
-            flat_slots.push((sr.slot, sr.field.as_u32()));
-        }
-        write!(
+        writeln!(out, "];").ok();
+    }
+
+    if flat_slots.is_empty() {
+        writeln!(
             out,
-            "LrProd {{ lhs: {}, node_kind: {}, slots_start: {s_start}, rhs_len: {}, slots_len: {s_len} }}",
-            p.lhs, nk, p.rhs_len
+            "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, u32)] = &[];"
         )
         .ok();
-    }
-    writeln!(out, "];").ok();
-
-    write!(
-        out,
-        "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, u32)] = &["
-    )
-    .ok();
-    for (i, &(slot, field_raw)) in flat_slots.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    } else {
+        writeln!(
+            out,
+            "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, u32)] = &["
+        )
+        .ok();
+        for (i, &(slot, field_raw)) in flat_slots.iter().enumerate() {
+            if i % 10 == 0 {
+                out.push_str("    ");
+            }
+            write!(out, "({slot}, {field_raw}),").ok();
+            if i % 10 == 9 || i + 1 == flat_slots.len() {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
         }
-        write!(out, "({slot},{field_raw})").ok();
+        writeln!(out, "];").ok();
     }
-    writeln!(out, "];").ok();
 
     write!(
         out,
@@ -565,23 +579,41 @@ pub fn parse_recovering<'src>(
 }
 
 fn emit_u32_array(out: &mut String, name: &str, values: &[u32]) {
-    write!(out, "#[allow(dead_code)]\nconst {name}: &[u32] = &[").ok();
+    if values.is_empty() {
+        writeln!(out, "#[allow(dead_code)]\nconst {name}: &[u32] = &[];").ok();
+        return;
+    }
+    writeln!(out, "#[allow(dead_code)]\nconst {name}: &[u32] = &[").ok();
     for (i, &v) in values.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        if i % 20 == 0 {
+            out.push_str("    ");
         }
-        write!(out, "{v}").ok();
+        write!(out, "{v},").ok();
+        if i % 20 == 19 || i + 1 == values.len() {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
     }
     writeln!(out, "];").ok();
 }
 
 fn emit_u16_array(out: &mut String, name: &str, values: &[u16]) {
-    write!(out, "#[allow(dead_code)]\nconst {name}: &[u16] = &[").ok();
+    if values.is_empty() {
+        writeln!(out, "#[allow(dead_code)]\nconst {name}: &[u16] = &[];").ok();
+        return;
+    }
+    writeln!(out, "#[allow(dead_code)]\nconst {name}: &[u16] = &[").ok();
     for (i, &v) in values.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        if i % 20 == 0 {
+            out.push_str("    ");
         }
-        write!(out, "{v}").ok();
+        write!(out, "{v},").ok();
+        if i % 20 == 19 || i + 1 == values.len() {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
     }
     writeln!(out, "];").ok();
 }
