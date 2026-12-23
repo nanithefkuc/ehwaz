@@ -26,7 +26,7 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 
 ### Lexer Limitations
 
-- **Single lexer mode only**: `LexPlan::modes` currently always contains exactly one `ModeDfa`. Stateful/modal lexing (such as nested block comments, raw string delimiters, or string interpolation) is not yet supported.
+- **Modal lexing**: Stateful `mode NAME [: PARENT] { ... }` blocks, mode stack actions (`push`/`goto`/`pop`), delimiter counters (`count("c")`, `len_sub(N)`, `when_count`, `match_count`), match trimming (`drop`/`keep`), token remapping (`as`), and `bof` guards are supported across all five parser engines. Grammars without modes/actions keep the single-mode DFA fast path.
 - **No empty-matching terminals**: Any terminal whose pattern matches the empty string is rejected (`E_LEX_EMPTY_MATCH`).
 - **No word-boundary assertions**: `\b` and `\B` are rejected (`E_LEX_WORD_BOUNDARY`) because dense byte DFAs cannot reliably track Unicode word boundaries across lookbehind/lookahead.
 - **Regular languages only**: Backreferences and arbitrary lookahead/lookbehind assertions are unsupported by `regex-automata` dense DFAs.
@@ -63,7 +63,9 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
   - Error recovery skips offending tokens and falls back deterministically (`compute_best_families`) without full panic-mode stack search.
 - **Packrat + Pratt**:
   - Direct and mutual left recursion outside `>` precedence tiers is rejected (`E_PACKRAT_LEFT_RECURSION`).
-  - Alternatives use PEG ordered choice (`first match wins`) rather than CFG nondeterminism; nullable earlier arms emit `W_PEG_SHADOWED_ARM`.
+  - Alternatives use PEG ordered choice (`first match wins`) rather than CFG nondeterminism; unconditionally nullable earlier arms emit `W_PEG_SHADOWED_ARM`.
+  - Supports PEG syntactic predicates (`&e`, `!e`) and token adjacency (`~`), which emit `E_ENGINE_UNSUPPORTED_FEATURE` in LL/LR/IELR/GLR engines.
+  - Speculative backtracking is atomic (a branch commits only when error-free), so declarative Packrat grammars do not automatically reproduce hand-written recursive-descent error-recovery bugs where an upstream parser commits on partial errors (for example, `kotlinc`'s `KT-89331`/`KT-8263` `complicateLTGT.kt` and `KT-31734` `AnnotatedIntersections.kt` bugs documented in `crates/ehwaz/tests/fixtures/kotlin/README.md`).
 
 ### Error Recovery & AST Fallbacks
 

@@ -859,7 +859,11 @@ impl<'a> InferCtx<'a> {
         let expr_node = &self.hir.exprs[expr];
         let span = expr_node.span;
         match &expr_node.kind {
-            ExprKind::Empty | ExprKind::Term(_) => FieldMap::new(),
+            ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => FieldMap::new(),
+            ExprKind::And(body) | ExprKind::Not(body) => {
+                self.reject_labels_in_predicate(*body);
+                FieldMap::new()
+            }
             ExprKind::Rule(rid) => {
                 let rule = &self.hir.rules[*rid];
                 if rule.visibility != RuleVisibility::Inline {
@@ -1031,18 +1035,59 @@ impl<'a> InferCtx<'a> {
                 Some((ty, repeat_widen(inner_card, *min, *max)))
             }
             ExprKind::Alt(arms) => self.infer_label_alt_target(field, arms, label_span),
-            ExprKind::Seq(_) | ExprKind::Empty | ExprKind::Label { .. } => {
+            ExprKind::Seq(_)
+            | ExprKind::Empty
+            | ExprKind::Label { .. }
+            | ExprKind::And(_)
+            | ExprKind::Not(_)
+            | ExprKind::Adjacent => {
                 self.diags.push(
                     Diagnostic::error(
                         "E_SCHEMA_COMPLEX_LABEL",
                         format!(
-                            "field `{field_name}` cannot capture a sequence, empty, or nested label expression"
+                            "field `{field_name}` cannot capture a sequence, empty, predicate, adjacency, or nested label expression"
                         ),
                     )
                     .with_label(label_span, "complex expression inside field capture")
                     .with_note("only terminals, non-inline rules, terminal-only alternations, and repeats of them can be directly labeled"),
                 );
                 None
+            }
+        }
+    }
+
+    fn reject_labels_in_predicate(&mut self, expr: ExprId) {
+        let node = &self.hir.exprs[expr];
+        let span = node.span;
+        match &node.kind {
+            ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) | ExprKind::Adjacent => {}
+            ExprKind::Label { field, .. } => {
+                let fname = &self.hir.fields[*field];
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_SCHEMA_LABEL_IN_PREDICATE",
+                        format!(
+                            "field label `{fname}:` is not allowed inside a lookahead predicate"
+                        ),
+                    )
+                    .with_label(span, "lookahead predicates do not construct CST edges"),
+                );
+            }
+            ExprKind::Seq(items) => {
+                let items = items.clone();
+                for item in items {
+                    self.reject_labels_in_predicate(item);
+                }
+            }
+            ExprKind::Alt(arms) => {
+                let exprs: Vec<ExprId> = arms.iter().map(|a| a.expr).collect();
+                for e in exprs {
+                    self.reject_labels_in_predicate(e);
+                }
+            }
+            ExprKind::Repeat { body, .. } | ExprKind::And(body) | ExprKind::Not(body) => {
+                let body = *body;
+                self.reject_labels_in_predicate(body);
             }
         }
     }

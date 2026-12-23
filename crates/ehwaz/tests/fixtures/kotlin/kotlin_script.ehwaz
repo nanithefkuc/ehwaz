@@ -1,0 +1,7 @@
+use "kotlin_core.ehwaz"
+
+start kotlin_script = semis file_annotation* package_header? import_header*
+                          (script_statement (semi script_statement)* semis)?
+
+script_statement = property_decl
+                 | statement

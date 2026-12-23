@@ -32,7 +32,76 @@ pub enum Item {
     Use(UseDecl),
     Channel(ChannelDecl),
     Terminal(TerminalDecl),
+    Mode(ModeDecl),
     Rule(RuleDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModeDecl {
+    pub name: Ident,
+    pub parent: Option<Ident>,
+    pub eof_error: bool,
+    pub items: Vec<ModeItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModeItem {
+    Channel(ChannelDecl),
+    Terminal(TerminalDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountExprAst {
+    Const(u32),
+    LeadingByte { byte: u8, span: Span },
+    LenSub { sub: u32, span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeTransitionAst {
+    Push {
+        mode: Ident,
+        count: Option<CountExprAst>,
+        span: Span,
+    },
+    Goto {
+        mode: Ident,
+        count: Option<CountExprAst>,
+        span: Span,
+    },
+    Pop(Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchTrimAst {
+    Keep(u32, Span),
+    KeepCount(Span),
+    Drop(u32, Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackTargetAst {
+    Term(Ident),
+    Skip(Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountGuardAst {
+    pub byte: u8,
+    pub split_excess: bool,
+    pub fallback: FallbackTargetAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LexActionAst {
+    pub alias: Option<Ident>,
+    pub transition: Option<ModeTransitionAst>,
+    pub trim: Option<MatchTrimAst>,
+    pub bof_only: bool,
+    pub count_guard: Option<CountGuardAst>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -63,12 +132,17 @@ pub enum ChannelKind {
 pub struct ChannelDecl {
     pub kind: ChannelKind,
     pub targets: Vec<ChannelTarget>,
+    pub action: Option<LexActionAst>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub enum ChannelTarget {
     Ident(Ident),
+    Literal {
+        value: String,
+        span: Span,
+    },
     Regex {
         pattern: String,
         flags: String,
@@ -81,6 +155,7 @@ pub struct TerminalDecl {
     pub is_fragment: bool,
     pub name: Ident,
     pub value: TerminalValue,
+    pub action: Option<LexActionAst>,
     pub span: Span,
 }
 
@@ -186,12 +261,22 @@ pub enum SurfaceExpr {
         expr: Box<SurfaceExpr>,
         span: Span,
     },
+    And {
+        inner: Box<SurfaceExpr>,
+        span: Span,
+    },
+    Not {
+        inner: Box<SurfaceExpr>,
+        span: Span,
+    },
+    Adjacent(Span),
 }
 
 impl SurfaceExpr {
     pub fn span(&self) -> Span {
         match self {
             SurfaceExpr::Empty(s)
+            | SurfaceExpr::Adjacent(s)
             | SurfaceExpr::Literal { span: s, .. }
             | SurfaceExpr::Regex { span: s, .. }
             | SurfaceExpr::Ident { span: s, .. }
@@ -199,7 +284,9 @@ impl SurfaceExpr {
             | SurfaceExpr::Alt { span: s, .. }
             | SurfaceExpr::Group { span: s, .. }
             | SurfaceExpr::Repeat { span: s, .. }
-            | SurfaceExpr::Label { span: s, .. } => *s,
+            | SurfaceExpr::Label { span: s, .. }
+            | SurfaceExpr::And { span: s, .. }
+            | SurfaceExpr::Not { span: s, .. } => *s,
         }
     }
 }

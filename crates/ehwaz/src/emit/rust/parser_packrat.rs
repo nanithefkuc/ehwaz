@@ -193,7 +193,10 @@ impl PackratFirst1 {
                             union_follow_into_follow(&mut self.pratt_follow1[i], &cur_follow);
                     }
                 }
-                PackratOp::TagField { body, .. } | PackratOp::Optional(body) => {
+                PackratOp::TagField { body, .. }
+                | PackratOp::Optional(body)
+                | PackratOp::And(body)
+                | PackratOp::Not(body) => {
                     changed |= self.propagate_follow_ops(body, &cur_follow);
                 }
                 PackratOp::OrderedChoice(arms) => {
@@ -209,7 +212,10 @@ impl PackratFirst1 {
                     }
                     changed |= self.propagate_follow_ops(body, &body_follow);
                 }
-                PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => {}
+                PackratOp::StartNode(_)
+                | PackratOp::FinishNode
+                | PackratOp::Expect(_)
+                | PackratOp::Adjacent => {}
             }
 
             let (on, of) = self.op_info(op);
@@ -241,9 +247,11 @@ impl PackratFirst1 {
 
     fn op_info(&self, op: &PackratOp) -> (bool, FixedBitSet) {
         match op {
-            PackratOp::StartNode(_) | PackratOp::FinishNode => {
-                (true, FixedBitSet::with_capacity(self.num_terms))
-            }
+            PackratOp::StartNode(_)
+            | PackratOp::FinishNode
+            | PackratOp::And(_)
+            | PackratOp::Not(_)
+            | PackratOp::Adjacent => (true, FixedBitSet::with_capacity(self.num_terms)),
             PackratOp::TagField { body, .. } => self.ops_info(body),
             PackratOp::Expect(tid) => {
                 let mut bs = FixedBitSet::with_capacity(self.num_terms);
@@ -349,7 +357,9 @@ fn seed_targets_in_ops(ops: &[PackratOp], rule_seeds: &mut [bool], pratt_seeds: 
             }
             PackratOp::TagField { body, .. }
             | PackratOp::Optional(body)
-            | PackratOp::Repeat { body, .. } => {
+            | PackratOp::Repeat { body, .. }
+            | PackratOp::And(body)
+            | PackratOp::Not(body) => {
                 seed_targets_in_ops(body, rule_seeds, pratt_seeds);
             }
             PackratOp::OrderedChoice(arms) => {
@@ -357,7 +367,10 @@ fn seed_targets_in_ops(ops: &[PackratOp], rule_seeds: &mut [bool], pratt_seeds: 
                     seed_targets_in_ops(arm, rule_seeds, pratt_seeds);
                 }
             }
-            PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => {}
+            PackratOp::StartNode(_)
+            | PackratOp::FinishNode
+            | PackratOp::Expect(_)
+            | PackratOp::Adjacent => {}
         }
     }
 }
@@ -494,18 +507,37 @@ fn scan_backtrack_sites(
                     pratt_seeds,
                 );
             }
+            PackratOp::And(body) | PackratOp::Not(body) => {
+                seed_targets_in_ops(body, rule_seeds, pratt_seeds);
+                seed_targets_in_ops(&ops[i + 1..], rule_seeds, pratt_seeds);
+                scan_backtrack_sites(
+                    body,
+                    &after_follows[i],
+                    first1,
+                    enclosing_rule,
+                    enclosing_pratt,
+                    rule_seeds,
+                    pratt_seeds,
+                );
+            }
             PackratOp::StartNode(_)
             | PackratOp::FinishNode
             | PackratOp::Expect(_)
             | PackratOp::Call(_)
-            | PackratOp::Pratt(_) => {}
+            | PackratOp::Pratt(_)
+            | PackratOp::Adjacent => {}
         }
     }
 }
 
 fn ops_are_fixed_length(ops: &[PackratOp]) -> bool {
     ops.iter().all(|op| match op {
-        PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => true,
+        PackratOp::StartNode(_)
+        | PackratOp::FinishNode
+        | PackratOp::Expect(_)
+        | PackratOp::And(_)
+        | PackratOp::Not(_)
+        | PackratOp::Adjacent => true,
         PackratOp::TagField { body, .. } => ops_are_fixed_length(body),
         PackratOp::Call(_)
         | PackratOp::OrderedChoice(_)
@@ -526,7 +558,20 @@ fn collect_rule_call_sites(
     let mut cur_fixed = fixed_offset_ok;
     for op in ops {
         match op {
-            PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => {}
+            PackratOp::StartNode(_)
+            | PackratOp::FinishNode
+            | PackratOp::Expect(_)
+            | PackratOp::Adjacent => {}
+            PackratOp::And(body) | PackratOp::Not(body) => {
+                collect_rule_call_sites(
+                    body,
+                    caller,
+                    cur_fixed,
+                    in_repeat,
+                    call_count,
+                    sole_fixed_caller,
+                );
+            }
             PackratOp::TagField { body, .. } => {
                 collect_rule_call_sites(
                     body,
@@ -921,12 +966,15 @@ fn ops_call_rule(ops: &[PackratOp], target: RuleId) -> bool {
         PackratOp::Call(rid) => *rid == target,
         PackratOp::TagField { body, .. }
         | PackratOp::Optional(body)
-        | PackratOp::Repeat { body, .. } => ops_call_rule(body, target),
+        | PackratOp::Repeat { body, .. }
+        | PackratOp::And(body)
+        | PackratOp::Not(body) => ops_call_rule(body, target),
         PackratOp::OrderedChoice(arms) => arms.iter().any(|arm| ops_call_rule(arm, target)),
         PackratOp::StartNode(_)
         | PackratOp::FinishNode
         | PackratOp::Expect(_)
-        | PackratOp::Pratt(_) => false,
+        | PackratOp::Pratt(_)
+        | PackratOp::Adjacent => false,
     })
 }
 
@@ -1458,6 +1506,17 @@ mod packrat_rt {{
         fn rollback(&mut self, saved_pos: usize, saved_mark: u32) {{
             self.set_pos(saved_pos);
             self.builder.truncate_pending(saved_mark);
+        }}
+
+        #[allow(dead_code)]
+        #[inline(always)]
+        fn is_adjacent(&self) -> bool {{
+            if self.pos == 0 || self.pos >= self.token_count {{
+                return false;
+            }}
+            let prev = self.builder.token(self.tok_idx(self.pos - 1));
+            let cur = self.builder.token(self.tok_idx(self.pos));
+            prev.end == cur.start
         }}"
     )
     .ok();
@@ -2441,6 +2500,92 @@ fn emit_ops_inner(
 {pad}    self.rule_stack.pop();
 {pad}}}
 {pad}if !pratt_ok_{id} {{
+{pad}    break {fail_label} false;
+{pad}}}"
+                )
+                .ok();
+            }
+            PackratOp::And(body) => {
+                *known_first = None;
+                let id = ctx.next_id();
+                let lbl = format!("'and_{id}");
+                writeln!(
+                    out,
+                    "{pad}let pred_pos_{id} = self.pos;
+{pad}let pred_mark_{id} = self.builder.mark();
+{pad}let pred_sf_{id} = if TRACK_ERRORS {{
+{pad}    Some(self.take_furthest_for_iter(pred_pos_{id}))
+{pad}}} else {{
+{pad}    None
+{pad}}};
+{pad}if RECOVERING {{
+{pad}    self.speculative_depth += 1;
+{pad}}}
+{pad}let pred_ok_{id} = {lbl}: {{"
+                )
+                .ok();
+                emit_ops_block(out, body, &lbl, ctx, None, depth + 1);
+                writeln!(
+                    out,
+                    "{pad}}};
+{pad}if RECOVERING {{
+{pad}    self.speculative_depth -= 1;
+{pad}}}
+{pad}self.rollback_speculative(pred_pos_{id}, pred_mark_{id});
+{pad}if let Some(sf) = pred_sf_{id} {{
+{pad}    self.restore_or_merge_furthest(sf);
+{pad}}}
+{pad}if !pred_ok_{id} {{
+{pad}    break {fail_label} false;
+{pad}}}"
+                )
+                .ok();
+            }
+            PackratOp::Not(body) => {
+                *known_first = None;
+                let id = ctx.next_id();
+                let lbl = format!("'not_{id}");
+                writeln!(
+                    out,
+                    "{pad}let pred_pos_{id} = self.pos;
+{pad}let pred_mark_{id} = self.builder.mark();
+{pad}let pred_sf_{id} = if TRACK_ERRORS {{
+{pad}    Some(self.take_furthest_for_iter(pred_pos_{id}))
+{pad}}} else {{
+{pad}    None
+{pad}}};
+{pad}if RECOVERING {{
+{pad}    self.speculative_depth += 1;
+{pad}}}
+{pad}let pred_ok_{id} = {lbl}: {{"
+                )
+                .ok();
+                emit_ops_block(out, body, &lbl, ctx, None, depth + 1);
+                writeln!(
+                    out,
+                    "{pad}}};
+{pad}if RECOVERING {{
+{pad}    self.speculative_depth -= 1;
+{pad}}}
+{pad}self.rollback_speculative(pred_pos_{id}, pred_mark_{id});
+{pad}if let Some(sf) = pred_sf_{id} {{
+{pad}    self.furthest_pos = sf.pos;
+{pad}    self.furthest_expected = sf.expected;
+{pad}    self.furthest_rules = sf.rules;
+{pad}    self.furthest_nonassoc = sf.nonassoc;
+{pad}    self.nonassoc_reported_at = sf.nonassoc_reported_at;
+{pad}}}
+{pad}if pred_ok_{id} {{
+{pad}    break {fail_label} false;
+{pad}}}"
+                )
+                .ok();
+            }
+            PackratOp::Adjacent => {
+                *known_first = None;
+                writeln!(
+                    out,
+                    "{pad}if !self.is_adjacent() {{
 {pad}    break {fail_label} false;
 {pad}}}"
                 )

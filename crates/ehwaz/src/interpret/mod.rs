@@ -633,13 +633,17 @@ start entry = ("a" "b") | ("a" "c") | "d"?
         let mut classes = [0u8; 256];
         classes[0xF0] = 1;
         let dfa = ModeDfa {
+            name: "DEFAULT".to_string(),
+            eof_error: false,
             classes,
             class_count: 2,
             start: 1,
+            start_bof: 1,
             dead: 0,
             // state 0: [0, 0]; state 1: [0, 2]; state 2: [0, 0]
             transitions: vec![0, 0, 0, 2, 0, 0],
             accept: vec![0, 0, 1],
+            outcomes: Vec::new(),
         };
         let lex_plan = LexPlan {
             modes: vec![dfa],

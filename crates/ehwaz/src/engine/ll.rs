@@ -277,6 +277,19 @@ impl<'a> LlBuilder<'a> {
                     body: body_ops,
                 });
             }
+            ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_ENGINE_UNSUPPORTED_FEATURE",
+                        "PEG lookahead predicates (`&`, `!`) and token adjacency (`~`) are only supported by the `packrat` engine",
+                    )
+                    .with_label(
+                        expr.span,
+                        "unsupported in LL engine; use `--engine packrat`",
+                    ),
+                );
+                return None;
+            }
         }
         Some(())
     }

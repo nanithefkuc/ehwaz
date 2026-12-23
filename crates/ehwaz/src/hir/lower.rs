@@ -2,18 +2,20 @@ use std::collections::BTreeSet;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::arena::{ExprId, FieldId, FileId, RuleId, TermId};
+use crate::arena::{ExprId, FieldId, FileId, Idx, ModeId, RuleId, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::{
-    AltArm, Associativity, Expr, ExprKind, Fragment, Hir, OpArm, OpForm, OpRule, OpTier,
-    RegexFlags, Rule, RuleBody, RuleVisibility, Terminal, TerminalKind, TierKind, TokenChannel,
+    AltArm, Associativity, CountExpr, CountGuard, Expr, ExprKind, Fragment, Hir, LexAction,
+    LexMode, LexRule, MatchTrim, ModeTransition, OpArm, OpForm, OpRule, OpTier, RegexFlags, Rule,
+    RuleBody, RuleVisibility, Terminal, TerminalKind, TierKind, TokenChannel,
 };
 use crate::span::{SourceMap, SourceProvider, Span};
 use crate::stdlib;
 use crate::syntax::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, GrammarFile, Ident, Item, PrecTier, RepeatKind,
-    RuleBody as AstRuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity,
-    UseDecl, UseTarget,
+    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, FallbackTargetAst, GrammarFile,
+    Ident, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier,
+    RepeatKind, RuleBody as AstRuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue,
+    TierFixity, UseDecl, UseTarget,
 };
 
 /// Lower raw grammar source starting at `root_path` into a resolved `Hir`.
@@ -279,6 +281,9 @@ enum CanonExpr {
         field: String,
         body: Box<CanonExpr>,
     },
+    And(Box<CanonExpr>),
+    Not(Box<CanonExpr>),
+    Adjacent,
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +336,15 @@ struct LowerCtx {
     raw_terminals: Vec<TerminalDecl>,
     concrete_rules: Vec<ConcreteRule>,
     channel_decls: Vec<ChannelDecl>,
+    mode_decls: Vec<ModeDecl>,
+
+    // Modal lexer bookkeeping
+    modes_by_name: FxHashMap<String, ModeId>,
+    mode_only_terms: FxHashSet<TermId>,
+    default_term_actions: FxHashMap<TermId, LexActionAst>,
+    default_extra_terminals: Vec<TerminalDecl>,
+    default_extra_channels: Vec<ChannelDecl>,
+    named_normal_literals: FxHashMap<String, Option<TermId>>,
 
     // Channel origin spans for conflict diagnostics
     channel_spans: FxHashMap<TermId, (TokenChannel, Span)>,
@@ -367,6 +381,13 @@ impl LowerCtx {
             raw_terminals: Vec::new(),
             concrete_rules: Vec::new(),
             channel_decls: Vec::new(),
+            mode_decls: Vec::new(),
+            modes_by_name: FxHashMap::default(),
+            mode_only_terms: FxHashSet::default(),
+            default_term_actions: FxHashMap::default(),
+            default_extra_terminals: Vec::new(),
+            default_extra_channels: Vec::new(),
+            named_normal_literals: FxHashMap::default(),
             channel_spans: FxHashMap::default(),
             inline_literals: FxHashMap::default(),
             inline_regexes: FxHashMap::default(),
@@ -393,6 +414,10 @@ impl LowerCtx {
         // Pass 3: Finalize named `TerminalDecl`s into `hir.terminals`.
         self.finalize_named_terminals();
 
+        // Pass 3b: Register lexer mode names and any mode-only named terminals
+        // so parser rules and `as`/`else:` actions can reference them.
+        self.register_modes_and_mode_terminals();
+
         // Pass 4: Apply `skip` and `trivia` channels.
         let channels = std::mem::take(&mut self.channel_decls);
         for decl in channels {
@@ -409,6 +434,9 @@ impl LowerCtx {
 
         // Pass 6: Resolve `start_rule`.
         self.resolve_start_rule(root_file_id);
+
+        // Pass 7: Lower lexer modes (DEFAULT + user-declared modes with inheritance).
+        self.lower_lexer_modes();
     }
 
     fn collect_file_items(&mut self, gf: &GrammarFile, is_root: bool) {
@@ -431,6 +459,9 @@ impl LowerCtx {
                 }
                 Item::Terminal(term) => {
                     self.collect_terminal_decl(term);
+                }
+                Item::Mode(mode) => {
+                    self.mode_decls.push(mode.clone());
                 }
                 Item::Rule(rule) => {
                     self.collect_rule_decl(rule, is_root);
@@ -1044,6 +1075,16 @@ impl LowerCtx {
     fn finalize_named_terminals(&mut self) {
         let raw = std::mem::take(&mut self.raw_terminals);
         for decl in raw {
+            // Top-level aliased rules (`FOO = /.../ -> as BAR ...`) emit BAR rather
+            // than allocating a new parser-visible `TermId`.
+            if decl.action.as_ref().is_some_and(|a| a.alias.is_some()) {
+                self.default_extra_terminals.push(decl);
+                continue;
+            }
+            let lit_value = match &decl.value {
+                TerminalValue::Literal { value, .. } => Some(value.clone()),
+                TerminalValue::Regex { .. } => None,
+            };
             let (kind, display, priority) = match decl.value {
                 TerminalValue::Literal { value, .. } => {
                     let display = format!("{value:?}");
@@ -1078,6 +1119,92 @@ impl LowerCtx {
                 span: decl.span,
             });
             self.terminals_by_name.insert(decl.name.name, id);
+            if let Some(act) = decl.action {
+                self.default_term_actions.insert(id, act);
+            }
+            if let Some(lit) = lit_value {
+                self.named_normal_literals
+                    .entry(lit)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+        }
+    }
+
+    fn register_modes_and_mode_terminals(&mut self) {
+        self.modes_by_name
+            .insert("DEFAULT".to_string(), ModeId::from_index(0));
+        let mut seen_mode_spans: FxHashMap<String, Span> = FxHashMap::default();
+        let mut next_idx = 1usize;
+
+        let mode_decls = self.mode_decls.clone();
+        for m in &mode_decls {
+            if m.name.name == "DEFAULT" {
+                self.diags.push(
+                    Diagnostic::error("E2008", "cannot redeclare built-in lexer mode `DEFAULT`")
+                        .with_label(m.name.span, "reserved mode name"),
+                );
+                continue;
+            }
+            if let Some(&prev) = seen_mode_spans.get(&m.name.name) {
+                self.diags.push(
+                    Diagnostic::error("E2008", format!("duplicate lexer mode `{}`", m.name.name))
+                        .with_label(m.name.span, "redefined here")
+                        .with_secondary(prev, "first defined here"),
+                );
+                continue;
+            }
+            seen_mode_spans.insert(m.name.name.clone(), m.name.span);
+            self.modes_by_name
+                .insert(m.name.name.clone(), ModeId::from_index(next_idx));
+            next_idx += 1;
+
+            for item in &m.items {
+                let ModeItem::Terminal(t) = item else {
+                    continue;
+                };
+                if t.action.as_ref().is_some_and(|a| a.alias.is_some()) {
+                    continue;
+                }
+                if self.terminals_by_name.contains_key(&t.name.name) {
+                    continue;
+                }
+                let (kind, display, priority) = match &t.value {
+                    TerminalValue::Literal { value, .. } => (
+                        TerminalKind::Literal(value.clone()),
+                        format!("{value:?}"),
+                        200,
+                    ),
+                    TerminalValue::Regex {
+                        pattern,
+                        flags,
+                        span,
+                    } => {
+                        let parsed_flags = parse_regex_flags(flags, *span, &mut self.diags);
+                        let expanded = self.expand_pattern_fragments(pattern, parsed_flags, *span);
+                        (
+                            TerminalKind::Regex {
+                                pattern: expanded,
+                                flags: parsed_flags,
+                            },
+                            t.name.name.clone(),
+                            100,
+                        )
+                    }
+                };
+                let id = self.hir.terminals.alloc_with(|id| Terminal {
+                    id,
+                    name: t.name.name.clone(),
+                    display,
+                    kind,
+                    priority,
+                    channel: TokenChannel::Normal,
+                    anonymous: false,
+                    span: t.span,
+                });
+                self.terminals_by_name.insert(t.name.name.clone(), id);
+                self.mode_only_terms.insert(id);
+            }
         }
     }
 
@@ -1087,37 +1214,40 @@ impl LowerCtx {
             ChannelKind::Trivia => TokenChannel::Trivia,
         };
 
+        // Top-level channel rules with lexer actions or literal targets become
+        // DEFAULT-mode lexer rules directly (without forcing a bogus normal terminal).
+        let has_literal_target = decl
+            .targets
+            .iter()
+            .any(|t| matches!(t, ChannelTarget::Literal { .. }));
+        if decl.action.is_some() || has_literal_target {
+            if decl.targets.len() == 1
+                && let ChannelTarget::Ident(ident) = &decl.targets[0]
+            {
+                if let Some(&term_id) = self.terminals_by_name.get(&ident.name) {
+                    self.assign_terminal_channel(term_id, target_channel, ident.span);
+                    if let Some(act) = &decl.action {
+                        self.default_term_actions.insert(term_id, act.clone());
+                    }
+                } else {
+                    self.emit_undefined_channel_terminal(ident, target_channel);
+                }
+                return;
+            }
+            self.default_extra_channels.push(decl.clone());
+            return;
+        }
+
         for target in &decl.targets {
             match target {
                 ChannelTarget::Ident(ident) => {
                     let Some(&term_id) = self.terminals_by_name.get(&ident.name) else {
-                        let mut diag = Diagnostic::error(
-                            "E2014",
-                            format!(
-                                "undefined terminal `{}` in `{}` channel",
-                                ident.name,
-                                channel_name(target_channel)
-                            ),
-                        )
-                        .with_label(ident.span, "undefined terminal");
-                        if self.fragments_raw.contains_key(&ident.name) {
-                            diag = diag.with_note(format!(
-                                "`{}` is a `fragment`, which does not produce tokens",
-                                ident.name
-                            ));
-                        } else if self.rules_by_name.contains_key(&ident.name)
-                            || self.templates_by_name.contains_key(&ident.name)
-                        {
-                            diag = diag
-                                .with_note(format!("`{}` is a rule, not a terminal", ident.name));
-                        } else if let Some(sug) = stdlib::suggest_std_import(&ident.name) {
-                            diag = diag.with_note(format!("help: import it with `use {sug}`"));
-                        }
-                        self.diags.push(diag);
+                        self.emit_undefined_channel_terminal(ident, target_channel);
                         continue;
                     };
                     self.assign_terminal_channel(term_id, target_channel, ident.span);
                 }
+                ChannelTarget::Literal { .. } => unreachable!(),
                 ChannelTarget::Regex {
                     pattern,
                     flags,
@@ -1128,6 +1258,31 @@ impl LowerCtx {
                 }
             }
         }
+    }
+
+    fn emit_undefined_channel_terminal(&mut self, ident: &Ident, target_channel: TokenChannel) {
+        let mut diag = Diagnostic::error(
+            "E2014",
+            format!(
+                "undefined terminal `{}` in `{}` channel",
+                ident.name,
+                channel_name(target_channel)
+            ),
+        )
+        .with_label(ident.span, "undefined terminal");
+        if self.fragments_raw.contains_key(&ident.name) {
+            diag = diag.with_note(format!(
+                "`{}` is a `fragment`, which does not produce tokens",
+                ident.name
+            ));
+        } else if self.rules_by_name.contains_key(&ident.name)
+            || self.templates_by_name.contains_key(&ident.name)
+        {
+            diag = diag.with_note(format!("`{}` is a rule, not a terminal", ident.name));
+        } else if let Some(sug) = stdlib::suggest_std_import(&ident.name) {
+            diag = diag.with_note(format!("help: import it with `use {sug}`"));
+        }
+        self.diags.push(diag);
     }
 
     fn assign_terminal_channel(&mut self, term_id: TermId, channel: TokenChannel, span: Span) {
@@ -1163,6 +1318,11 @@ impl LowerCtx {
     }
 
     fn promote_literal(&mut self, value: &str, span: Span) -> TermId {
+        if let Some(Some(named_id)) = self.named_normal_literals.get(value)
+            && self.hir.terminals[*named_id].channel == TokenChannel::Normal
+        {
+            return *named_id;
+        }
         if let Some(&id) = self.inline_literals.get(value) {
             return id;
         }
@@ -1358,6 +1518,24 @@ impl LowerCtx {
                     span: *span,
                 })
             }
+            SurfaceExpr::And { inner, span } => {
+                let body = self.lower_surface_expr(inner, env);
+                self.hir.exprs.alloc(Expr {
+                    kind: ExprKind::And(body),
+                    span: *span,
+                })
+            }
+            SurfaceExpr::Not { inner, span } => {
+                let body = self.lower_surface_expr(inner, env);
+                self.hir.exprs.alloc(Expr {
+                    kind: ExprKind::Not(body),
+                    span: *span,
+                })
+            }
+            SurfaceExpr::Adjacent(span) => self.hir.exprs.alloc(Expr {
+                kind: ExprKind::Adjacent,
+                span: *span,
+            }),
             SurfaceExpr::Ident { name, args, span } => {
                 let canon = self.resolve_ident_to_canon(name, args, *span, env);
                 self.materialize_canon_expr(&canon, *span)
@@ -1502,6 +1680,13 @@ impl LowerCtx {
                 field: name.name.clone(),
                 body: Box::new(self.surface_to_canon(expr, env)),
             },
+            SurfaceExpr::And { inner, .. } => {
+                CanonExpr::And(Box::new(self.surface_to_canon(inner, env)))
+            }
+            SurfaceExpr::Not { inner, .. } => {
+                CanonExpr::Not(Box::new(self.surface_to_canon(inner, env)))
+            }
+            SurfaceExpr::Adjacent(_) => CanonExpr::Adjacent,
             SurfaceExpr::Ident { name, args, span } => {
                 self.resolve_ident_to_canon(name, args, *span, env)
             }
@@ -1568,6 +1753,24 @@ impl LowerCtx {
                     span,
                 })
             }
+            CanonExpr::And(body) => {
+                let body_id = self.materialize_canon_expr(body, span);
+                self.hir.exprs.alloc(Expr {
+                    kind: ExprKind::And(body_id),
+                    span,
+                })
+            }
+            CanonExpr::Not(body) => {
+                let body_id = self.materialize_canon_expr(body, span);
+                self.hir.exprs.alloc(Expr {
+                    kind: ExprKind::Not(body_id),
+                    span,
+                })
+            }
+            CanonExpr::Adjacent => self.hir.exprs.alloc(Expr {
+                kind: ExprKind::Adjacent,
+                span,
+            }),
         }
     }
 
@@ -1687,6 +1890,9 @@ impl LowerCtx {
             CanonExpr::Label { field, body } => {
                 format!("{field}:{}", self.format_canon_expr(body))
             }
+            CanonExpr::And(body) => format!("&{}", self.format_canon_expr(body)),
+            CanonExpr::Not(body) => format!("!{}", self.format_canon_expr(body)),
+            CanonExpr::Adjacent => "~".to_string(),
         }
     }
 
@@ -2134,6 +2340,445 @@ impl LowerCtx {
             .with_label(fallback_span, "no entry rule found"),
         );
     }
+
+    fn lower_lexer_modes(&mut self) {
+        // 1. Build DEFAULT mode (ModeId(0)) rules from non-mode-only terminals + extra default rules.
+        let mut default_rules: Vec<LexRule> = Vec::new();
+        let term_ids: Vec<TermId> = self.hir.terminals.iter().map(|(id, _)| id).collect();
+        for tid in term_ids {
+            if self.mode_only_terms.contains(&tid) {
+                continue;
+            }
+            let term = self.hir.terminals[tid].clone();
+            let act_ast = self.default_term_actions.get(&tid).cloned();
+            let (action, alias_term) = match act_ast {
+                Some(ref a) => self.lower_lex_action(a),
+                None => (LexAction::default(), None),
+            };
+            let emit_term = Some(alias_term.unwrap_or(tid));
+            default_rules.push(LexRule {
+                name: if term.anonymous {
+                    None
+                } else {
+                    Some(term.name.clone())
+                },
+                display: term.display.clone(),
+                kind: term.kind.clone(),
+                priority: term.priority,
+                channel: term.channel,
+                emit_term,
+                action,
+                span: term.span,
+            });
+        }
+
+        let extra_terms = std::mem::take(&mut self.default_extra_terminals);
+        for decl in extra_terms {
+            if let Some(rule) = self.lower_mode_terminal_rule(&decl) {
+                default_rules.push(rule);
+            }
+        }
+
+        let extra_channels = std::mem::take(&mut self.default_extra_channels);
+        for decl in extra_channels {
+            self.apply_mode_channel_decl(&decl, &mut default_rules);
+        }
+
+        // 2. Resolve declared modes in order, handling `: PARENT` inheritance with cycle detection.
+        let mode_decls = std::mem::take(&mut self.mode_decls);
+        let mut decl_by_id: FxHashMap<ModeId, ModeDecl> = FxHashMap::default();
+        let mut ordered_ids: Vec<(ModeId, String, bool, Span)> = Vec::new();
+        ordered_ids.push((
+            ModeId::from_index(0),
+            "DEFAULT".to_string(),
+            false,
+            Span::dummy(),
+        ));
+
+        for m in mode_decls {
+            if let Some(&mid) = self.modes_by_name.get(&m.name.name)
+                && mid.index() != 0
+                && !decl_by_id.contains_key(&mid)
+            {
+                ordered_ids.push((mid, m.name.name.clone(), m.eof_error, m.span));
+                decl_by_id.insert(mid, m);
+            }
+        }
+
+        let mut resolved_rules: FxHashMap<ModeId, Vec<LexRule>> = FxHashMap::default();
+        resolved_rules.insert(ModeId::from_index(0), default_rules);
+
+        let mut visiting: Vec<(ModeId, Span)> = Vec::new();
+        for &(mid, _, _, _) in ordered_ids.iter().skip(1) {
+            self.resolve_mode_rules(mid, &decl_by_id, &mut resolved_rules, &mut visiting);
+        }
+
+        for (mid, name, eof_error, span) in ordered_ids {
+            let rules = resolved_rules.remove(&mid).unwrap_or_default();
+            // Ensure `hir.trivia_terms` knows about any trivia terminals emitted in any mode.
+            for r in &rules {
+                if r.channel == TokenChannel::Trivia
+                    && let Some(tid) = r.emit_term
+                    && !self.hir.trivia_terms.contains(&tid)
+                {
+                    self.hir.trivia_terms.push(tid);
+                }
+            }
+            let alloc_id = self.hir.modes.alloc_with(|id| LexMode {
+                id,
+                name,
+                eof_error,
+                rules,
+                span,
+            });
+            debug_assert_eq!(alloc_id, mid);
+        }
+    }
+
+    fn resolve_mode_rules(
+        &mut self,
+        mid: ModeId,
+        decl_by_id: &FxHashMap<ModeId, ModeDecl>,
+        resolved: &mut FxHashMap<ModeId, Vec<LexRule>>,
+        visiting: &mut Vec<(ModeId, Span)>,
+    ) -> Vec<LexRule> {
+        if let Some(existing) = resolved.get(&mid) {
+            return existing.clone();
+        }
+        let Some(decl) = decl_by_id.get(&mid) else {
+            return Vec::new();
+        };
+
+        if let Some(&(_, first_span)) = visiting.iter().find(|&&(id, _)| id == mid) {
+            let mut diag = Diagnostic::error(
+                "E2027",
+                format!(
+                    "cyclic lexer mode inheritance involving `{}`",
+                    decl.name.name
+                ),
+            )
+            .with_label(decl.name.span, "cycle detected here");
+            if !first_span.is_dummy() && first_span != decl.name.span {
+                diag = diag.with_secondary(first_span, "inheritance cycle starts here");
+            }
+            self.diags.push(diag);
+            return Vec::new();
+        }
+
+        visiting.push((mid, decl.name.span));
+        let mut rules = if let Some(ref parent) = decl.parent {
+            if let Some(&pid) = self.modes_by_name.get(&parent.name) {
+                self.resolve_mode_rules(pid, decl_by_id, resolved, visiting)
+            } else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E2028",
+                        format!("undefined parent lexer mode `{}`", parent.name),
+                    )
+                    .with_label(parent.span, "undefined lexer mode"),
+                );
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        visiting.pop();
+
+        for item in &decl.items {
+            match item {
+                ModeItem::Channel(ch) => {
+                    self.apply_mode_channel_decl(ch, &mut rules);
+                }
+                ModeItem::Terminal(t) => {
+                    if let Some(new_rule) = self.lower_mode_terminal_rule(t) {
+                        upsert_mode_rule(&mut rules, new_rule);
+                    }
+                }
+            }
+        }
+
+        resolved.insert(mid, rules.clone());
+        rules
+    }
+
+    fn lower_mode_terminal_rule(&mut self, decl: &TerminalDecl) -> Option<LexRule> {
+        let (kind, display, priority) = match &decl.value {
+            TerminalValue::Literal { value, .. } => (
+                TerminalKind::Literal(value.clone()),
+                format!("{value:?}"),
+                200,
+            ),
+            TerminalValue::Regex {
+                pattern,
+                flags,
+                span,
+            } => {
+                let parsed_flags = parse_regex_flags(flags, *span, &mut self.diags);
+                let expanded = self.expand_pattern_fragments(pattern, parsed_flags, *span);
+                (
+                    TerminalKind::Regex {
+                        pattern: expanded,
+                        flags: parsed_flags,
+                    },
+                    decl.name.name.clone(),
+                    100,
+                )
+            }
+        };
+        let (action, alias_term) = match &decl.action {
+            Some(a) => self.lower_lex_action(a),
+            None => (LexAction::default(), None),
+        };
+        let emit_term = if let Some(at) = alias_term {
+            Some(at)
+        } else {
+            self.terminals_by_name.get(&decl.name.name).copied()
+        };
+        let channel = emit_term
+            .map(|tid| self.hir.terminals[tid].channel)
+            .unwrap_or(TokenChannel::Normal);
+        Some(LexRule {
+            name: Some(decl.name.name.clone()),
+            display,
+            kind,
+            priority,
+            channel,
+            emit_term,
+            action,
+            span: decl.span,
+        })
+    }
+
+    fn apply_mode_channel_decl(&mut self, decl: &ChannelDecl, rules: &mut Vec<LexRule>) {
+        let target_channel = match decl.kind {
+            ChannelKind::Skip => TokenChannel::Skip,
+            ChannelKind::Trivia => TokenChannel::Trivia,
+        };
+        let (action, alias_term) = match &decl.action {
+            Some(a) => self.lower_lex_action(a),
+            None => (LexAction::default(), None),
+        };
+
+        for target in &decl.targets {
+            match target {
+                ChannelTarget::Ident(ident) => {
+                    let Some(&tid) = self.terminals_by_name.get(&ident.name) else {
+                        self.emit_undefined_channel_terminal(ident, target_channel);
+                        continue;
+                    };
+                    let mut matched = false;
+                    for r in rules.iter_mut() {
+                        if r.emit_term == Some(tid)
+                            || r.name.as_deref() == Some(ident.name.as_str())
+                        {
+                            r.channel = target_channel;
+                            if decl.action.is_some() {
+                                r.action = action;
+                                if let Some(at) = alias_term {
+                                    r.emit_term = Some(at);
+                                }
+                            }
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        let term = self.hir.terminals[tid].clone();
+                        rules.push(LexRule {
+                            name: Some(term.name),
+                            display: term.display,
+                            kind: term.kind,
+                            priority: term.priority,
+                            channel: target_channel,
+                            emit_term: Some(alias_term.unwrap_or(tid)),
+                            action,
+                            span: ident.span,
+                        });
+                    }
+                }
+                ChannelTarget::Literal { value, span } => {
+                    let emit_term = if target_channel == TokenChannel::Skip && alias_term.is_none()
+                    {
+                        None
+                    } else if let Some(at) = alias_term {
+                        Some(at)
+                    } else {
+                        let tid = self.promote_literal(value, *span);
+                        Some(tid)
+                    };
+                    let new_rule = LexRule {
+                        name: None,
+                        display: format!("{value:?}"),
+                        kind: TerminalKind::Literal(value.clone()),
+                        priority: 200,
+                        channel: target_channel,
+                        emit_term,
+                        action,
+                        span: *span,
+                    };
+                    upsert_mode_rule(rules, new_rule);
+                }
+                ChannelTarget::Regex {
+                    pattern,
+                    flags,
+                    span,
+                } => {
+                    let parsed_flags = parse_regex_flags(flags, *span, &mut self.diags);
+                    let expanded = self.expand_pattern_fragments(pattern, parsed_flags, *span);
+                    let display = if flags.is_empty() {
+                        format!("/{pattern}/")
+                    } else {
+                        format!("/{pattern}/{flags}")
+                    };
+                    let emit_term = if target_channel == TokenChannel::Skip && alias_term.is_none()
+                    {
+                        None
+                    } else if let Some(at) = alias_term {
+                        Some(at)
+                    } else {
+                        let tid = self.promote_regex(pattern, flags, *span);
+                        Some(tid)
+                    };
+                    let new_rule = LexRule {
+                        name: None,
+                        display,
+                        kind: TerminalKind::Regex {
+                            pattern: expanded,
+                            flags: parsed_flags,
+                        },
+                        priority: 100,
+                        channel: target_channel,
+                        emit_term,
+                        action,
+                        span: *span,
+                    };
+                    upsert_mode_rule(rules, new_rule);
+                }
+            }
+        }
+    }
+
+    fn lower_lex_action(&mut self, ast: &LexActionAst) -> (LexAction, Option<TermId>) {
+        let mut out = LexAction {
+            bof_only: ast.bof_only,
+            ..LexAction::default()
+        };
+        let alias_term = ast.alias.as_ref().and_then(|id| {
+            if let Some(&tid) = self.terminals_by_name.get(&id.name) {
+                Some(tid)
+            } else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E2014",
+                        format!("undefined terminal `{}` in `as` lexer action", id.name),
+                    )
+                    .with_label(id.span, "undefined terminal"),
+                );
+                None
+            }
+        });
+
+        if let Some(ref tr) = ast.transition {
+            out.transition = match tr {
+                ModeTransitionAst::Push { mode, count, .. } => {
+                    if let Some(&mid) = self.modes_by_name.get(&mode.name) {
+                        ModeTransition::Push {
+                            mode: mid,
+                            count: lower_count_expr(count.as_ref()),
+                        }
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E2028",
+                                format!("undefined lexer mode `{}` in `push(...)`", mode.name),
+                            )
+                            .with_label(mode.span, "undefined lexer mode"),
+                        );
+                        ModeTransition::None
+                    }
+                }
+                ModeTransitionAst::Goto { mode, count, .. } => {
+                    if let Some(&mid) = self.modes_by_name.get(&mode.name) {
+                        ModeTransition::Goto {
+                            mode: mid,
+                            count: count.as_ref().map(|c| lower_count_expr(Some(c))),
+                        }
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E2028",
+                                format!("undefined lexer mode `{}` in `goto(...)`", mode.name),
+                            )
+                            .with_label(mode.span, "undefined lexer mode"),
+                        );
+                        ModeTransition::None
+                    }
+                }
+                ModeTransitionAst::Pop(_) => ModeTransition::Pop,
+            };
+        }
+
+        if let Some(ref trim) = ast.trim {
+            out.trim = match trim {
+                MatchTrimAst::Keep(n, _) => MatchTrim::Keep(*n),
+                MatchTrimAst::KeepCount(_) => MatchTrim::KeepCount,
+                MatchTrimAst::Drop(n, _) => MatchTrim::Drop(*n),
+            };
+        }
+
+        if let Some(ref g) = ast.count_guard {
+            let (fallback_term, fallback_channel) = match &g.fallback {
+                FallbackTargetAst::Skip(_) => (None, TokenChannel::Skip),
+                FallbackTargetAst::Term(id) => {
+                    if let Some(&tid) = self.terminals_by_name.get(&id.name) {
+                        (Some(tid), self.hir.terminals[tid].channel)
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E2014",
+                                format!("undefined fallback terminal `{}` in count guard", id.name),
+                            )
+                            .with_label(id.span, "undefined terminal"),
+                        );
+                        (None, TokenChannel::Skip)
+                    }
+                }
+            };
+            out.count_guard = Some(CountGuard {
+                byte: g.byte,
+                split_excess: g.split_excess,
+                fallback_term,
+                fallback_channel,
+            });
+        }
+
+        (out, alias_term)
+    }
+}
+
+fn lower_count_expr(c: Option<&CountExprAst>) -> CountExpr {
+    match c {
+        None => CountExpr::Zero,
+        Some(CountExprAst::Const(n)) => CountExpr::Const(*n),
+        Some(CountExprAst::LeadingByte { byte, .. }) => CountExpr::LeadingByte {
+            byte: *byte,
+            min: 1,
+        },
+        Some(CountExprAst::LenSub { sub, .. }) => CountExpr::LenSub(*sub),
+    }
+}
+
+fn upsert_mode_rule(rules: &mut Vec<LexRule>, new_rule: LexRule) {
+    if let Some(pos) = rules.iter().position(|existing| {
+        (new_rule.name.is_some() && existing.name == new_rule.name)
+            || matches!(
+                (&existing.kind, &new_rule.kind),
+                (TerminalKind::Literal(a), TerminalKind::Literal(b)) if a == b
+            )
+    }) {
+        rules[pos] = new_rule;
+    } else {
+        rules.push(new_rule);
+    }
 }
 
 type OpRuleIdCompat = crate::arena::OpRuleId;
@@ -2262,7 +2907,7 @@ fn is_expr_empty(hir: &Hir, expr_id: ExprId) -> bool {
 
 fn is_nullable(hir: &Hir, expr_id: ExprId, visiting: &mut FxHashSet<RuleId>) -> bool {
     match &hir.exprs[expr_id].kind {
-        ExprKind::Empty => true,
+        ExprKind::Empty | ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => true,
         ExprKind::Term(_) => false,
         ExprKind::Rule(r) => {
             let rule = &hir.rules[*r];
@@ -2310,7 +2955,14 @@ fn edge_self_ref(
 ) -> Option<Span> {
     let expr = &hir.exprs[expr_id];
     match &expr.kind {
-        ExprKind::Empty | ExprKind::Term(_) => None,
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => None,
+        ExprKind::And(body) | ExprKind::Not(body) => {
+            if from_end {
+                None
+            } else {
+                edge_self_ref(hir, *body, self_rule, false, visiting)
+            }
+        }
         ExprKind::Rule(r) if *r == self_rule => Some(expr.span),
         ExprKind::Rule(r) => {
             let rule = &hir.rules[*r];
@@ -2463,11 +3115,13 @@ mod tests {
                             span: sp(f0, 95, 106),
                         },
                     ],
+                    action: None,
                     span: sp(f0, 75, 106),
                 }),
                 Item::Channel(ChannelDecl {
                     kind: ChannelKind::Trivia,
                     targets: vec![ChannelTarget::Ident(id(f0, "C_BLOCK", 110))],
+                    action: None,
                     span: sp(f0, 108, 120),
                 }),
                 // Struct-shaped rule: 1 unlabeled arm with Seq -> unwrapped to Seq directly
@@ -2589,6 +3243,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(f0, 10, 30),
                     },
+                    action: None,
                     span: sp(f0, 0, 30),
                 }),
                 Item::Terminal(TerminalDecl {
@@ -2599,6 +3254,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(f0, 45, 58),
                     },
+                    action: None,
                     span: sp(f0, 35, 58),
                 }),
                 Item::Terminal(TerminalDecl {
@@ -2609,6 +3265,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(f0, 72, 140),
                     },
+                    action: None,
                     span: sp(f0, 60, 140),
                 }),
                 Item::Rule(RuleDecl {
@@ -2658,6 +3315,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(fe, 5, 8),
                     },
+                    action: None,
                     span: sp(fe, 0, 8),
                 }),
                 Item::Terminal(TerminalDecl {
@@ -2668,6 +3326,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(fe, 15, 18),
                     },
+                    action: None,
                     span: sp(fe, 10, 18),
                 }),
                 Item::Terminal(TerminalDecl {
@@ -2678,6 +3337,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(fe, 25, 34),
                     },
+                    action: None,
                     span: sp(fe, 20, 34),
                 }),
                 Item::Rule(RuleDecl {
@@ -3259,11 +3919,13 @@ mod tests {
                 Item::Channel(ChannelDecl {
                     kind: ChannelKind::Skip,
                     targets: vec![ChannelTarget::Ident(id(fb, "WHITESPACE", 20))],
+                    action: None,
                     span: sp(fb, 15, 32),
                 }),
                 Item::Channel(ChannelDecl {
                     kind: ChannelKind::Trivia,
                     targets: vec![ChannelTarget::Ident(id(fb, "WHITESPACE", 40))],
+                    action: None,
                     span: sp(fb, 35, 52),
                 }),
                 Item::Rule(RuleDecl {
@@ -3530,6 +4192,7 @@ mod tests {
                         value: "*".to_string(),
                         span: sp(f0, 38, 41),
                     },
+                    action: None,
                     span: sp(f0, 30, 41),
                 }),
                 Item::Terminal(TerminalDecl {
@@ -3540,6 +4203,7 @@ mod tests {
                         flags: String::new(),
                         span: sp(f0, 52, 59),
                     },
+                    action: None,
                     span: sp(f0, 45, 59),
                 }),
                 Item::Rule(RuleDecl {

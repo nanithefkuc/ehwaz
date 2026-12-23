@@ -3,8 +3,9 @@ use std::path::Path;
 use std::process::Command;
 
 use ehwaz::{
-    CompiledGrammar, EngineKind, EnginePlan, MemorySourceProvider, RecoveryOptions, compile_source,
-    emit_rust, format_sexpr, format_source, parse_source, parse_source_recovering,
+    CompiledGrammar, EngineKind, EnginePlan, FsSourceProvider, MemorySourceProvider,
+    RecoveryOptions, compile_source, emit_rust, format_sexpr, format_source, parse_source,
+    parse_source_recovering,
 };
 
 fn compile_all_five(
@@ -1457,4 +1458,477 @@ fn main() {{
         exp = rust_escape(&exp),
     );
     assert_eq!(compile_and_run_rust(&pk_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_modal_lexing_and_counted_delimiters() {
+    let provider = MemorySourceProvider::new();
+    let grammar = r#"
+skip /[ \t]+/
+skip /\/\/[^\n]*/
+skip /#![^\n]*/ -> bof
+skip "/*" -> push(BLOCK_COMMENT)
+
+NL = /\r?\n/
+LPAREN = "(" -> push(INSIDE)
+RPAREN = ")" -> pop
+LBRACE = "{" -> push(DEFAULT)
+RBRACE = "}" -> pop
+
+INTERP_PREFIX = /\$+"/ -> drop(1) push(STRING_PREFIX, count("$"))
+OPEN_QUOTE = "\"" -> push(STRING, 1)
+RAW_OPEN_QUOTE = "\"\"\"" -> push(RAW_STRING, 1)
+
+IDENT = /[a-zA-Z_][a-zA-Z0-9_]*/
+
+mode BLOCK_COMMENT {
+    eof error
+    skip "/*" -> push(BLOCK_COMMENT)
+    skip "*/" -> pop
+    skip /[^*\/]+|[*\/]/
+}
+
+mode INSIDE : DEFAULT {
+    skip NL
+}
+
+mode STRING_PREFIX {
+    eof error
+    RAW_OPEN_QUOTE = "\"\"\"" -> goto(RAW_STRING)
+    OPEN_QUOTE = "\"" -> goto(STRING)
+}
+
+mode STRING {
+    eof error
+    CLOSING_QUOTE = "\"" -> pop
+    STR_ESCAPE = /\\[^\n]/
+    STR_TEXT = /[^\\"\n$]+/
+    STR_DOLLAR = /\$+/ -> as STR_TEXT
+    LONG_TMPL_START = /\$+\{/ -> push(LONG_TEMPLATE) when_count("$", else: STR_TEXT)
+    SHORT_TMPL_START = /\$+[a-zA-Z_][a-zA-Z0-9_]*/ -> keep(count) push(SHORT_TEMPLATE) when_count("$", else: STR_TEXT)
+}
+
+mode RAW_STRING {
+    eof error
+    RAW_CLOSE_QUOTE = "\"\"\"" -> pop
+    RAW_EXTRA_QUOTES = /""""+/ -> as STR_TEXT drop(3)
+    STR_TEXT = /[^"$]+|"|\$+/
+    LONG_TMPL_START = /\$+\{/ -> push(LONG_TEMPLATE) when_count("$", else: STR_TEXT)
+    SHORT_TMPL_START = /\$+[a-zA-Z_][a-zA-Z0-9_]*/ -> keep(count) push(SHORT_TEMPLATE) when_count("$", else: STR_TEXT)
+}
+
+mode SHORT_TEMPLATE {
+    SHORT_IDENT = /[a-zA-Z_][a-zA-Z0-9_]*/ -> pop
+}
+
+mode LONG_TEMPLATE : DEFAULT {
+    LONG_TMPL_END = "}" -> pop
+}
+
+start file = (NL | stmt)*
+
+stmt = name:IDENT "=" value:expr
+
+expr = string_lit
+     | "(" inner:expr ")"
+     | "{" NL* body:stmt NL* "}"
+     | IDENT
+
+string_lit = INTERP_PREFIX? OPEN_QUOTE str_part* CLOSING_QUOTE
+           | INTERP_PREFIX? RAW_OPEN_QUOTE str_part* RAW_CLOSE_QUOTE
+
+str_part = STR_TEXT
+         | STR_ESCAPE
+         | SHORT_TMPL_START SHORT_IDENT
+         | LONG_TMPL_START NL* expr NL* LONG_TMPL_END
+"#;
+
+    // Formatter round-trip & idempotency check
+    let fmt1 = format_source(grammar, 100).expect("modal grammar formats cleanly");
+    let fmt2 = format_source(&fmt1, 100).expect("modal grammar re-formats cleanly");
+    assert_eq!(fmt1, fmt2, "formatter must be idempotent on modal grammar");
+
+    let accept_samples = [
+        "#!/usr/bin/env kotlin\n/* outer /* nested */ still comment */\nx = (a\n)\n",
+        "s = \"hello $name and ${foo}\"\n",
+        "s = \"nested ${\"inner $x\"}\"\n",
+        "s = $$$\"$lit $$lit $$$real $$$$extra $${lit} $$$${expr}\"\n",
+        "s = \"\"\"\"\"\"\n",
+        "s = \"\"\" \"quoted\"\"\"\"\n",
+        "s = (\"${{ a = b\n }}\")\n",
+    ];
+    let reject_samples = [
+        "x = a /* unclosed /* nested */ comment",
+        "x = a\n#!/not/at/bof\n",
+        "x = \"unterminated\n",
+    ];
+
+    for engine in [EngineKind::Lalr, EngineKind::Packrat] {
+        let compiled = compile_source("modal", "modal.ehwaz", &fmt1, engine, &provider)
+            .unwrap_or_else(|(sm, d)| {
+                panic!(
+                    "compile modal grammar for {engine:?} failed:\n{}",
+                    d.render_human(&sm, false)
+                )
+            });
+
+        let mut expected_sexprs = Vec::new();
+        for sample in &accept_samples {
+            let tree = parse_source(&compiled, sample).unwrap_or_else(|e| {
+                panic!("{engine:?} interp rejected valid sample {sample:?}: {e}")
+            });
+            expected_sexprs.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+        }
+        for bad in &reject_samples {
+            parse_source(&compiled, bad).expect_err(&format!(
+                "{engine:?} interp should reject invalid sample {bad:?}"
+            ));
+        }
+
+        let rs = emit_rust(&compiled).expect("emit Rust for modal lexer");
+        let mut driver = String::from("fn main() {\n    use parser::*;\n");
+        for (sample, exp) in accept_samples.iter().zip(expected_sexprs.iter()) {
+            driver.push_str(&format!(
+                "    let p = parse({s}).expect(\"valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+                s = rust_escape(sample),
+                e = rust_escape(exp),
+            ));
+        }
+        for bad in &reject_samples {
+            driver.push_str(&format!(
+                "    assert!(parse({s}).is_err(), \"should reject invalid sample\");\n",
+                s = rust_escape(bad),
+            ));
+        }
+        driver.push_str("    println!(\"ok\");\n}\n");
+        assert_eq!(compile_and_run_rust(&rs, &driver).trim(), "ok");
+    }
+}
+
+#[test]
+fn conformance_peg_predicates_and_token_adjacency() {
+    let provider = MemorySourceProvider::new();
+    let grammar = r#"
+use std.ascii.IDENT
+use std.ws.WHITESPACE
+skip WHITESPACE
+
+start program = items:stmt*
+
+stmt = "return" ~ "@" ~ label:IDENT ";" -> ReturnLabeled
+     | "return" val:expr ";"            -> ReturnVal
+     | label:IDENT ~ "@" val:expr ";"   -> LabeledExpr
+     | val:expr ";"                     -> ExprStmt
+
+expr = name:IDENT -> Var
+     > postfix
+       lhs:expr "?" ~ "." member:IDENT -> SafeAccess
+     | lhs:expr "!" ~ "!"              -> NotNull
+     > prefix
+       "!" operand:expr                -> Not
+     > postfix
+       lhs:expr "as" ty:type_ref       -> Cast
+     > left
+       lhs:expr "?" ~ ":" rhs:expr     -> Elvis
+     > left
+       lhs:expr "!" ~ "in" rhs:expr    -> NotIn
+
+type_ref = base:IDENT (nullable:"?" !(~ ":"))?
+"#;
+
+    let fmt1 = format_source(grammar, 100).expect("predicate/adjacency grammar formats");
+    let fmt2 = format_source(&fmt1, 100).expect("re-format idempotent");
+    assert_eq!(fmt1, fmt2);
+
+    // Non-Packrat engines must cleanly reject PEG predicates / adjacency.
+    for engine in [
+        EngineKind::Ll,
+        EngineKind::Lalr,
+        EngineKind::Ielr,
+        EngineKind::Glr,
+    ] {
+        let (_, diags) = compile_source("pred", "pred.ehwaz", &fmt1, engine, &provider)
+            .expect_err(&format!("{engine:?} should reject predicates/adjacency"));
+        assert!(
+            diags
+                .errors()
+                .any(|d| d.code == "E_ENGINE_UNSUPPORTED_FEATURE"),
+            "expected E_ENGINE_UNSUPPORTED_FEATURE for {engine:?}"
+        );
+    }
+
+    let pk = compile_source("pred", "pred.ehwaz", &fmt1, EngineKind::Packrat, &provider)
+        .unwrap_or_else(|(sm, d)| {
+            panic!("Packrat compile failed:\n{}", d.render_human(&sm, false))
+        });
+
+    let accept_samples = [
+        "return@loop;",
+        "lbl@ a?.b!!;",
+        "!!x;",
+        "!inside;",
+        "a !in b;",
+        "x as Int?: y;",
+        "x as Int? ?: y;",
+    ];
+    let reject_samples = [
+        "return @loop;",
+        "return@ loop;",
+        "lbl @ x;",
+        "a ? . b;",
+        "a ! in b;",
+        "x ! !;",
+    ];
+
+    let mut expected_sexprs = Vec::new();
+    for s in &accept_samples {
+        let tree = parse_source(&pk, s)
+            .unwrap_or_else(|e| panic!("Packrat interp rejected valid {s:?}: {e}"));
+        expected_sexprs.push(format_sexpr(&tree, &pk.hir, &pk.schema));
+    }
+    for s in &reject_samples {
+        parse_source(&pk, s).expect_err(&format!("Packrat interp should reject {s:?}"));
+    }
+
+    let rs = emit_rust(&pk).expect("emit Rust for predicate/adjacency Packrat");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in accept_samples.iter().zip(expected_sexprs.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &reject_samples {
+        driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"should reject invalid sample\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_kotlin_2_5_grammar_and_parity() {
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kotlin");
+    for fname in ["kotlin_core.ehwaz", "kotlin.ehwaz", "kotlin_script.ehwaz"] {
+        let path = fixtures_dir.join(fname);
+        let src = fs::read_to_string(&path).expect("read kotlin fixture");
+        let formatted = format_source(&src, 100).expect("format kotlin fixture");
+        assert_eq!(
+            formatted, src,
+            "{fname} should be canonically formatted at width 100"
+        );
+    }
+
+    let kt_path = fixtures_dir.join("kotlin.ehwaz");
+    let kt_src = fs::read_to_string(&kt_path).expect("read kotlin.ehwaz");
+    let provider = FsSourceProvider;
+    let kt_compiled = compile_source(
+        "kotlin",
+        kt_path.to_str().expect("utf8 path"),
+        &kt_src,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "compile kotlin.ehwaz failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+    assert!(
+        kt_compiled.warnings.is_empty(),
+        "expected zero warnings for kotlin.ehwaz, got:\n{}",
+        kt_compiled
+            .warnings
+            .render_human(&kt_compiled.hir.files, false)
+    );
+
+    let kts_path = fixtures_dir.join("kotlin_script.ehwaz");
+    let kts_src = fs::read_to_string(&kts_path).expect("read kotlin_script.ehwaz");
+    let kts_compiled = compile_source(
+        "kotlin_script",
+        kts_path.to_str().expect("utf8 path"),
+        &kts_src,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "compile kotlin_script.ehwaz failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+    assert!(
+        kts_compiled.warnings.is_empty(),
+        "expected zero warnings for kotlin_script.ehwaz"
+    );
+
+    // Comprehensive Kotlin 2.5.0 feature coverage (valid .kt units)
+    let kt_valid = [
+        // Rich errors: error modifier, union types `|`, error safe call `|.`
+        r#"
+error class NotFound(val msg: String)
+fun lookup(id: Int): String | NotFound = if (id > 0) "ok" else NotFound("missing")
+fun useLookup(id: Int): Int | NotFound = lookup(id)|.length
+"#,
+        // Companion blocks & companion extensions + explicit backing fields + unique accessors
+        r#"
+class Container {
+    companion {
+        val defaultSize = 16
+        fun create() = Container()
+    }
+    val items: List<String>
+        field = mutableListOf<String>()
+        get() = field
+    var count: Int = 0
+        private set(value) { field = value }
+}
+companion fun String.parse(): Int = this.length
+companion val String.empty: String get() = ""
+"#,
+        // Context parameters on decls, function types, anonymous funs, and supertypes
+        r#"
+context(logger: Logger, _: Config)
+fun <T> runWith(block: suspend context(Logger) T.(Int) -> T & Any): T {
+    val fn = context(a: Boolean) fun(): Boolean { return a }
+    return block(this as T, 1)
+}
+class Handler : suspend context(String) () -> Unit {
+    override suspend fun invoke() {}
+}
+abstract class ParenFnSuper : ((Int, String) -> Int)
+"#,
+        // Full & short name-based/positional destructuring, collection literals, when guards, contracts
+        r#"
+@file:Suppress("UNUSED")
+@all:JvmName("Demo")
+package demo.kt25
+
+import kotlin.contracts.*
+
+fun <T> showcase(input: Any?, pair: Pair<Int, String>): List<Int>
+    contract [returns() implies (input != null)]
+{
+    (val first: Int = first, var second) = pair
+    [val a, var b] = pair
+    val (x = first, y) = pair
+    val [value] = pair
+    val xs = [1, 2, 3,]
+    val empty = []
+    val set = HashSet<String>()
+    set.add("foo")
+    val res = when (val (k, v) = pair) {
+        is Pair<*, *> if k > 0 -> v.length
+        else if false -> 0
+        else -> 1
+    }
+    do while (false);
+    lbl@ val tagged = res
+    return@showcase xs
+}
+"#,
+        // Multi-dollar strings, raw strings with >3 quotes, nested block comments, complex adjacency
+        r#"#!/usr/bin/env kotlin
+/* outer /* nested */ comment */
+enum class Mode {
+    inline,
+    public,
+    ;
+    fun label() = $$$"$$lit $$$this $$$$extra $$$${1 + 2}"
+}
+val raw = """""quoted"""""
+fun edges(a: Any?, b: Any?): Any? {
+    val x = a as Int?: 0
+    val y = a<b>?::class
+    val z = a?
+        ::toString
+    val w = when (x) {
+        1
+        + 2 -> 3
+        in 0
+        .. 5 -> 4
+        else -> super<
+            Any
+        >.hashCode()
+    }
+    return@edges (x + w)
+}
+fun <T> annotatedParam(x: @ann (T & Any)) {}
+fun <T> @ann (T & Any).annotatedIntersectionReceiver() {}
+fun @receiver:A () -> Unit?.annotatedFnReceiver() {}
+"#,
+    ];
+
+    // Invalid Kotlin 2.5.0 syntax that must be rejected
+    let kt_invalid = [
+        // Unclosed nested block comment
+        "/* outer /* inner */ still open",
+        // Modified / annotated companion block
+        "class A { private companion { fun f() {} } }",
+        "class A { @Ann companion { fun f() {} } }",
+        // Hard keyword in short string template
+        r#"fun f() = "$try""#,
+        // Reserved hard keyword `typeof`
+        "fun typeof() {}",
+        // Whitespace before `@` in return label
+        "fun f(): Int { return @ann 1 }",
+        // Tighter operator after `is`
+        "fun f(x: Any) = x is Int .. true",
+        // Duplicate property accessor
+        "val a: Int\n    get() = 0\n    get() = 1",
+        // Destructuring on non-local property in .kt
+        "val (a, b) = 1 to 2",
+        // Nameless non-companion object
+        "class A { object { fun f() {} } }",
+        // Label inside function-type context parameter list
+        "fun f(g: context(lbl@String) () -> Unit) {}",
+        // `try` without `catch` or `finally`
+        "fun f() { try {} }",
+        // Union type disallowed in `as`
+        "fun f(x: Any) = x as Int | String",
+    ];
+
+    let mut kt_expected = Vec::new();
+    for sample in &kt_valid {
+        let tree = parse_source(&kt_compiled, sample).unwrap_or_else(|e| {
+            panic!("kotlin.ehwaz interp rejected valid sample:\n{sample}\nerr: {e}")
+        });
+        kt_expected.push(format_sexpr(&tree, &kt_compiled.hir, &kt_compiled.schema));
+    }
+    for bad in &kt_invalid {
+        parse_source(&kt_compiled, bad).expect_err(&format!(
+            "kotlin.ehwaz interp should reject invalid sample: {bad:?}"
+        ));
+    }
+
+    // Script (.kts) valid & invalid checks (interpreter)
+    let kts_valid = "val (a, b) = 1 to 2\nprintln(a + b)\n";
+    let kts_tree = parse_source(&kts_compiled, kts_valid).expect("kts valid destructuring");
+    let _ = format_sexpr(&kts_tree, &kts_compiled.hir, &kts_compiled.schema);
+    parse_source(&kts_compiled, "class Outer { object { fun f() {} } }")
+        .expect_err("kts should reject nameless object inside class");
+
+    // Emit standalone Rust 2024 parser for kotlin.ehwaz, compile with `-D warnings`,
+    // and assert 100% interpreter / generated-Rust S-expression parity.
+    let kt_rs = emit_rust(&kt_compiled).expect("emit Rust for kotlin.ehwaz");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in kt_valid.iter().zip(kt_expected.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"generated Kotlin parser accepts valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &kt_invalid {
+        driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"generated Kotlin parser rejects invalid sample\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&kt_rs, &driver).trim(), "ok");
 }

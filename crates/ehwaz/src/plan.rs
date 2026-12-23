@@ -17,15 +17,76 @@ pub enum TargetKind {
     Rust,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexCountExpr {
+    #[default]
+    Zero,
+    Const(u32),
+    LeadingByte {
+        byte: u8,
+        min: u32,
+    },
+    LenSub(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexTransition {
+    #[default]
+    None,
+    Push {
+        mode: u16,
+        count: LexCountExpr,
+    },
+    Goto {
+        mode: u16,
+        count: Option<LexCountExpr>,
+    },
+    Pop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexTrim {
+    #[default]
+    None,
+    Keep(u32),
+    KeepCount,
+    Drop(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexCountGuard {
+    pub byte: u8,
+    pub split_excess: bool,
+    pub fallback_term: Option<u16>,
+    pub fallback_channel: TokenChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexRuleOutcome {
+    pub term: Option<u16>,
+    pub channel: TokenChannel,
+    pub transition: LexTransition,
+    pub trim: LexTrim,
+    pub count_guard: Option<LexCountGuard>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModeDfa {
+    pub name: String,
+    pub eof_error: bool,
     pub classes: [u8; 256],
     pub class_count: u16,
     pub start: u32,
+    /// Start state used at byte offset `0` (`== start` when the mode has no `bof` rules).
+    pub start_bof: u32,
     pub dead: u32,
     pub transitions: Vec<u32>,
-    /// `0` = non-accepting, `term_idx + 1` = winning `TermId`.
+    /// When `outcomes.is_empty()` (simple single-mode grammar): `0` = non-accepting,
+    /// `term_idx + 1` = winning `TermId`.
+    /// When `!outcomes.is_empty()` (modal/action grammar): `0` = non-accepting,
+    /// `outcome_idx + 1` = index into `self.outcomes`.
     pub accept: Vec<u16>,
+    pub outcomes: Vec<LexRuleOutcome>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +107,13 @@ pub struct LexPlan {
 impl LexPlan {
     pub fn default_mode(&self) -> &ModeDfa {
         &self.modes[0]
+    }
+
+    pub fn is_simple(&self) -> bool {
+        self.modes.len() == 1
+            && self.modes[0].outcomes.is_empty()
+            && !self.modes[0].eof_error
+            && self.modes[0].start_bof == self.modes[0].start
     }
 }
 
@@ -503,6 +571,9 @@ pub enum PackratOp {
         body: Vec<PackratOp>,
     },
     Pratt(OpRuleId),
+    And(Vec<PackratOp>),
+    Not(Vec<PackratOp>),
+    Adjacent,
 }
 
 #[derive(Debug, Clone)]

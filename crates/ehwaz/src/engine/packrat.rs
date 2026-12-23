@@ -1,5 +1,4 @@
 use crate::analysis::GrammarFacts;
-use crate::analysis::facts::expr_nullable;
 use crate::arena::{Arena, ExprId, FieldId, Idx, NodeKindId, OpRuleId, RuleId, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::{
@@ -11,6 +10,7 @@ use crate::plan::{
 };
 use crate::schema::{Schema, TreePlan, TreeRecipe, TypeDef};
 use crate::span::Span;
+use rustc_hash::FxHashSet;
 
 pub fn build_packrat_plan(
     hir: &Hir,
@@ -207,7 +207,7 @@ impl<'a> PackratBuilder<'a> {
             return;
         };
         match &expr.kind {
-            ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) => {}
+            ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) | ExprKind::Adjacent => {}
             ExprKind::Seq(items) => {
                 for &item in items {
                     self.lint_expr(rule_name, item);
@@ -219,7 +219,10 @@ impl<'a> PackratBuilder<'a> {
                     self.lint_expr(rule_name, arm.expr);
                 }
             }
-            ExprKind::Repeat { body, .. } | ExprKind::Label { body, .. } => {
+            ExprKind::Repeat { body, .. }
+            | ExprKind::Label { body, .. }
+            | ExprKind::And(body)
+            | ExprKind::Not(body) => {
                 self.lint_expr(rule_name, *body);
             }
         }
@@ -230,7 +233,8 @@ impl<'a> PackratBuilder<'a> {
             return;
         }
         for i in 0..arms.len() - 1 {
-            if expr_nullable(self.hir, arms[i].expr, &self.facts.nullable) {
+            let mut visiting = FxHashSet::default();
+            if expr_unconditionally_nullable(self.hir, arms[i].expr, &mut visiting) {
                 self.diags.push(
                     Diagnostic::warning(
                         "W_PEG_SHADOWED_ARM",
@@ -396,6 +400,17 @@ impl<'a> PackratBuilder<'a> {
                     field: *field,
                     body: body_ops,
                 });
+            }
+            ExprKind::And(body) => {
+                let body_ops = self.lower_expr(rule_id, *body)?;
+                out.push(PackratOp::And(body_ops));
+            }
+            ExprKind::Not(body) => {
+                let body_ops = self.lower_expr(rule_id, *body)?;
+                out.push(PackratOp::Not(body_ops));
+            }
+            ExprKind::Adjacent => {
+                out.push(PackratOp::Adjacent);
             }
         }
         Some(())
@@ -638,7 +653,11 @@ fn extract_exact_seq(hir: &Hir, expr_id: ExprId, out: &mut Vec<FlatAtom>) -> boo
         }
         ExprKind::Label { body, .. } => extract_exact_seq(hir, *body, out),
         ExprKind::Seq(items) => items.iter().all(|&item| extract_exact_seq(hir, item, out)),
-        ExprKind::Alt(_) | ExprKind::Repeat { .. } => false,
+        ExprKind::Alt(_)
+        | ExprKind::Repeat { .. }
+        | ExprKind::And(_)
+        | ExprKind::Not(_)
+        | ExprKind::Adjacent => false,
     }
 }
 
@@ -671,7 +690,45 @@ fn extract_leading_seq(hir: &Hir, expr_id: ExprId, out: &mut Vec<FlatAtom>) -> b
             }
             false
         }
-        ExprKind::Alt(_) => false,
+        ExprKind::Alt(_) | ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => false,
+    }
+}
+
+fn expr_unconditionally_nullable(
+    hir: &Hir,
+    expr_id: ExprId,
+    visiting: &mut FxHashSet<RuleId>,
+) -> bool {
+    let Some(expr) = hir.exprs.get(expr_id) else {
+        return false;
+    };
+    match &expr.kind {
+        ExprKind::Empty => true,
+        ExprKind::Term(_) | ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => false,
+        ExprKind::Rule(rid) => {
+            if !visiting.insert(*rid) {
+                return false;
+            }
+            let res = match hir.rules[*rid].body {
+                RuleBody::Ebnf(e) => expr_unconditionally_nullable(hir, e, visiting),
+                RuleBody::Operators(op_id) => hir.op_rules[op_id]
+                    .atoms
+                    .iter()
+                    .any(|a| expr_unconditionally_nullable(hir, a.expr, visiting)),
+            };
+            visiting.remove(rid);
+            res
+        }
+        ExprKind::Seq(items) => items
+            .iter()
+            .all(|&it| expr_unconditionally_nullable(hir, it, visiting)),
+        ExprKind::Alt(arms) => arms
+            .iter()
+            .any(|a| expr_unconditionally_nullable(hir, a.expr, visiting)),
+        ExprKind::Repeat { body, min, .. } => {
+            *min == 0 || expr_unconditionally_nullable(hir, *body, visiting)
+        }
+        ExprKind::Label { body, .. } => expr_unconditionally_nullable(hir, *body, visiting),
     }
 }
 

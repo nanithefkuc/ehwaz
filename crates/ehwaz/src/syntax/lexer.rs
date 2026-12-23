@@ -6,6 +6,7 @@ use crate::syntax::ast::{Comment, CommentKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Ident(String),
+    Int(u32),
     String(String),
     Regex { pattern: String, flags: String },
     Arrow,
@@ -17,6 +18,9 @@ pub enum TokenKind {
     Question,
     Star,
     Plus,
+    Amp,
+    Bang,
+    Tilde,
     LParen,
     RParen,
     Comma,
@@ -30,6 +34,7 @@ impl TokenKind {
     pub fn description(&self) -> &'static str {
         match self {
             TokenKind::Ident(_) => "identifier",
+            TokenKind::Int(_) => "integer literal",
             TokenKind::String(_) => "string literal",
             TokenKind::Regex { .. } => "regex literal",
             TokenKind::Arrow => "`->`",
@@ -41,6 +46,9 @@ impl TokenKind {
             TokenKind::Question => "`?`",
             TokenKind::Star => "`*`",
             TokenKind::Plus => "`+`",
+            TokenKind::Amp => "`&`",
+            TokenKind::Bang => "`!`",
+            TokenKind::Tilde => "`~`",
             TokenKind::LParen => "`(`",
             TokenKind::RParen => "`)`",
             TokenKind::Comma => "`,`",
@@ -172,6 +180,9 @@ impl<'a> Lexer<'a> {
                 b'?' => self.lex_punct(TokenKind::Question),
                 b'*' => self.lex_punct(TokenKind::Star),
                 b'+' => self.lex_punct(TokenKind::Plus),
+                b'&' => self.lex_punct(TokenKind::Amp),
+                b'!' => self.lex_punct(TokenKind::Bang),
+                b'~' => self.lex_punct(TokenKind::Tilde),
                 b'(' => self.lex_punct(TokenKind::LParen),
                 b')' => self.lex_punct(TokenKind::RParen),
                 b',' => self.lex_punct(TokenKind::Comma),
@@ -179,6 +190,7 @@ impl<'a> Lexer<'a> {
                 b'{' => self.lex_punct(TokenKind::LBrace),
                 b'}' => self.lex_punct(TokenKind::RBrace),
                 b';' => self.lex_punct(TokenKind::Semi),
+                b'0'..=b'9' => self.lex_int(),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(),
                 _ => {
                     let start = self.pos;
@@ -214,6 +226,24 @@ impl<'a> Lexer<'a> {
         }
         let text = self.source[start..self.pos].to_string();
         self.push_token(TokenKind::Ident(text), start, self.pos);
+    }
+
+    fn lex_int(&mut self) {
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let text = &self.source[start..self.pos];
+        match text.parse::<u32>() {
+            Ok(val) => self.push_token(TokenKind::Int(val), start, self.pos),
+            Err(_) => {
+                self.saw_newline = false;
+                self.diags.push(
+                    Diagnostic::error("LEX005", format!("integer literal `{text}` overflows u32"))
+                        .with_label(self.span(start, self.pos), "integer out of range"),
+                );
+            }
+        }
     }
 
     fn lex_slash(&mut self) {
@@ -647,7 +677,7 @@ mod tests {
             "/[unclosed_class",
             "-",
             "@",
-            "123",
+            "99999999999999999",
         ] {
             let err = lex(f(), bad).expect_err(&format!("expected lex error for: {bad}"));
             assert!(err.has_errors());

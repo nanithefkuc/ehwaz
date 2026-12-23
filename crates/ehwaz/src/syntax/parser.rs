@@ -2,8 +2,10 @@ use crate::arena::FileId;
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::span::Span;
 use crate::syntax::ast::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, GrammarFile, Ident, Item, PrecTier, RepeatKind,
-    RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity, UseDecl, UseTarget,
+    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, CountGuardAst, FallbackTargetAst,
+    GrammarFile, Ident, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst,
+    PrecTier, RepeatKind, RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity,
+    UseDecl, UseTarget,
 };
 use crate::syntax::lexer::{LexOutput, Token, TokenKind};
 
@@ -236,8 +238,15 @@ impl<'a> Parser<'a> {
             Some("skip") | Some("trivia") => {
                 matches!(
                     self.peek_n(1).map(|t| &t.kind),
-                    Some(TokenKind::Regex { .. })
+                    Some(TokenKind::Regex { .. } | TokenKind::String(_))
                 ) || self.peek_ident_at(self.pos + 1).is_some_and(is_upper_ident)
+            }
+            Some("mode") => {
+                self.peek_ident_at(self.pos + 1).is_some_and(is_upper_ident)
+                    && matches!(
+                        self.peek_n(2).map(|t| &t.kind),
+                        Some(TokenKind::LBrace | TokenKind::Colon)
+                    )
             }
             Some("fragment") => {
                 self.peek_ident_at(self.pos + 1).is_some()
@@ -315,6 +324,7 @@ impl<'a> Parser<'a> {
             "skip" if !next_is_eq_or_lt => self.parse_channel_decl(ChannelKind::Skip),
             "trivia" if !next_is_eq_or_lt => self.parse_channel_decl(ChannelKind::Trivia),
             "fragment" if !next_is_eq_or_lt => self.parse_fragment_decl(),
+            "mode" if !next_is_eq_or_lt => self.parse_mode_decl(),
             "start" | "inline" if !next_is_eq_or_lt => self.parse_modified_rule_decl(),
             name => {
                 let name = name.to_string();
@@ -459,6 +469,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_channel_decl(&mut self, kind: ChannelKind) -> Option<Item> {
+        self.parse_channel_decl_inner(kind).map(Item::Channel)
+    }
+
+    fn parse_channel_decl_inner(&mut self, kind: ChannelKind) -> Option<ChannelDecl> {
         let kw_tok = self.advance()?;
         let start_span = kw_tok.span;
         let kw_name = match kind {
@@ -478,13 +492,19 @@ impl<'a> Parser<'a> {
                             self.push_error(
                                 "SYN005",
                                 format!(
-                                    "`{kw_name}` target `{name}` must be an UPPERCASE terminal or `/regex/`"
+                                    "`{kw_name}` target `{name}` must be an UPPERCASE terminal, string literal, or `/regex/`"
                                 ),
                                 sp,
                                 "expected UPPERCASE terminal name",
                             );
                         }
                         targets.push(ChannelTarget::Ident(Ident { name, span: sp }));
+                    }
+                    TokenKind::String(value) => {
+                        let sp = tok.span;
+                        let value = value.clone();
+                        self.pos += 1;
+                        targets.push(ChannelTarget::Literal { value, span: sp });
                     }
                     TokenKind::Regex { pattern, flags } => {
                         let sp = tok.span;
@@ -503,10 +523,10 @@ impl<'a> Parser<'a> {
                         self.push_error(
                             "SYN005",
                             format!(
-                                "expected UPPERCASE terminal or `/regex/` in `{kw_name}` declaration, found {desc}"
+                                "expected UPPERCASE terminal, string literal, or `/regex/` in `{kw_name}` declaration, found {desc}"
                             ),
                             sp,
-                            "expected terminal name or `/regex/`",
+                            "expected terminal name, string literal, or `/regex/`",
                         );
                         self.synchronize_to_decl();
                         return None;
@@ -529,19 +549,40 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end_span = targets
+        let action = if matches!(self.peek_kind(), Some(TokenKind::Arrow)) {
+            if targets.len() > 1 {
+                let sp = self.current_span();
+                self.push_error(
+                    "SYN005",
+                    format!(
+                        "`{kw_name}` lexer actions (`-> ...`) are only allowed on a single target"
+                    ),
+                    sp,
+                    "split into separate declarations to attach lexer actions",
+                );
+            }
+            self.parse_lex_action()
+        } else {
+            None
+        };
+
+        let mut end_span = targets
             .last()
             .map(|t| match t {
                 ChannelTarget::Ident(id) => id.span,
-                ChannelTarget::Regex { span, .. } => *span,
+                ChannelTarget::Literal { span, .. } | ChannelTarget::Regex { span, .. } => *span,
             })
             .unwrap_or(start_span);
+        if let Some(ref act) = action {
+            end_span = end_span.merge(act.span);
+        }
         self.eat_optional_semi();
-        Some(Item::Channel(ChannelDecl {
+        Some(ChannelDecl {
             kind,
             targets,
+            action,
             span: start_span.merge(end_span),
-        }))
+        })
     }
 
     fn parse_fragment_decl(&mut self) -> Option<Item> {
@@ -611,11 +652,16 @@ impl<'a> Parser<'a> {
             is_fragment: true,
             name,
             value,
+            action: None,
             span: frag_span.merge(val_span),
         }))
     }
 
     fn parse_terminal_decl(&mut self) -> Option<Item> {
+        self.parse_terminal_decl_inner().map(Item::Terminal)
+    }
+
+    fn parse_terminal_decl_inner(&mut self) -> Option<TerminalDecl> {
         let name = self.expect_ident("UPPERCASE terminal name")?;
         if self.expect_punct(TokenKind::Eq, "`=`").is_none() {
             self.synchronize_to_decl();
@@ -672,16 +718,513 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
-        let val_span = match &value {
+        let mut end_span = match &value {
             TerminalValue::Regex { span, .. } | TerminalValue::Literal { span, .. } => *span,
         };
+        let action = if matches!(self.peek_kind(), Some(TokenKind::Arrow)) {
+            self.parse_lex_action()
+        } else {
+            None
+        };
+        if let Some(ref act) = action {
+            end_span = end_span.merge(act.span);
+        }
         self.eat_optional_semi();
-        Some(Item::Terminal(TerminalDecl {
+        Some(TerminalDecl {
             is_fragment: false,
-            span: name.span.merge(val_span),
+            span: name.span.merge(end_span),
             name,
             value,
+            action,
+        })
+    }
+
+    fn parse_mode_decl(&mut self) -> Option<Item> {
+        let mode_tok = self.advance()?;
+        let start_span = mode_tok.span;
+        let Some(name) = self.expect_ident("UPPERCASE lexer mode name") else {
+            self.synchronize_to_decl();
+            return None;
+        };
+        if !is_upper_ident(&name.name) {
+            self.push_error(
+                "SYN017",
+                format!("lexer mode name `{}` must be UPPERCASE", name.name),
+                name.span,
+                "expected UPPERCASE mode name",
+            );
+        }
+
+        let parent = if self.eat(TokenKind::Colon) {
+            let Some(p) = self.expect_ident("parent lexer mode name") else {
+                self.synchronize_to_decl();
+                return None;
+            };
+            if !is_upper_ident(&p.name) {
+                self.push_error(
+                    "SYN017",
+                    format!("parent lexer mode name `{}` must be UPPERCASE", p.name),
+                    p.span,
+                    "expected UPPERCASE mode name",
+                );
+            }
+            Some(p)
+        } else {
+            None
+        };
+
+        if self.expect_punct(TokenKind::LBrace, "`{`").is_none() {
+            self.synchronize_to_decl();
+            return None;
+        }
+
+        let mut eof_error = false;
+        let mut items = Vec::new();
+        while let Some(tok) = self.peek() {
+            if matches!(tok.kind, TokenKind::RBrace) {
+                break;
+            }
+            if self.eat(TokenKind::Semi) {
+                continue;
+            }
+            let Some(word) = self.peek_ident_at(self.pos) else {
+                let desc = tok.kind.description();
+                let sp = tok.span;
+                self.push_error(
+                    "SYN017",
+                    format!("unexpected {desc} inside `mode {}`", name.name),
+                    sp,
+                    "expected terminal rule, `skip`, `trivia`, or `eof error`",
+                );
+                self.pos += 1;
+                continue;
+            };
+            let next_is_eq = matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::Eq));
+            match word {
+                "skip" if !next_is_eq => {
+                    if let Some(ch) = self.parse_channel_decl_inner(ChannelKind::Skip) {
+                        items.push(ModeItem::Channel(ch));
+                    }
+                }
+                "trivia" if !next_is_eq => {
+                    if let Some(ch) = self.parse_channel_decl_inner(ChannelKind::Trivia) {
+                        items.push(ModeItem::Channel(ch));
+                    }
+                }
+                "eof" if !next_is_eq => {
+                    self.pos += 1;
+                    if self.peek_ident_at(self.pos) == Some("error") {
+                        self.pos += 1;
+                        eof_error = true;
+                        self.eat_optional_semi();
+                    } else {
+                        let sp = self.current_span();
+                        self.push_error(
+                            "SYN017",
+                            "expected `error` after `eof` in lexer mode",
+                            sp,
+                            "expected `error`",
+                        );
+                    }
+                }
+                ident_name if next_is_eq => {
+                    let ident_name = ident_name.to_string();
+                    let sp = tok.span;
+                    if !is_upper_ident(&ident_name) {
+                        self.push_error(
+                            "SYN003",
+                            format!(
+                                "terminal name `{ident_name}` inside `mode {}` must be UPPERCASE",
+                                name.name
+                            ),
+                            sp,
+                            "expected UPPERCASE terminal name",
+                        );
+                    }
+                    if let Some(term) = self.parse_terminal_decl_inner() {
+                        items.push(ModeItem::Terminal(term));
+                    }
+                }
+                other => {
+                    let other = other.to_string();
+                    let sp = tok.span;
+                    self.push_error(
+                        "SYN017",
+                        format!(
+                            "unexpected `{other}` inside `mode {}`: expected `TERM = ...`, `skip`, `trivia`, or `eof error`",
+                            name.name
+                        ),
+                        sp,
+                        "invalid item in lexer mode",
+                    );
+                    self.pos += 1;
+                }
+            }
+        }
+
+        let end_span = self
+            .expect_punct(TokenKind::RBrace, "`}`")
+            .unwrap_or_else(|| self.eof_span());
+        self.eat_optional_semi();
+
+        Some(Item::Mode(ModeDecl {
+            name,
+            parent,
+            eof_error,
+            items,
+            span: start_span.merge(end_span),
         }))
+    }
+
+    fn parse_lex_action(&mut self) -> Option<LexActionAst> {
+        let arrow = self.eat_tok(TokenKind::Arrow)?;
+        let start_span = arrow.span;
+        let mut end_span = start_span;
+        let mut action = LexActionAst {
+            span: start_span,
+            ..LexActionAst::default()
+        };
+        let mut parsed_any = false;
+
+        while let Some(word) = self.peek_ident_at(self.pos) {
+            if matches!(
+                self.peek_n(1).map(|t| &t.kind),
+                Some(TokenKind::Eq | TokenKind::Lt)
+            ) {
+                break;
+            }
+            match word {
+                "as" => {
+                    let kw_span = self.advance()?.span;
+                    let Some(target) = self.expect_ident("UPPERCASE target terminal name") else {
+                        break;
+                    };
+                    if !is_upper_ident(&target.name) {
+                        self.push_error(
+                            "SYN018",
+                            format!(
+                                "`as` target `{}` must be an UPPERCASE terminal",
+                                target.name
+                            ),
+                            target.span,
+                            "expected UPPERCASE terminal",
+                        );
+                    }
+                    end_span = end_span.merge(kw_span.merge(target.span));
+                    action.alias = Some(target);
+                    parsed_any = true;
+                }
+                "push" | "goto" => {
+                    let is_push = word == "push";
+                    let kw_span = self.advance()?.span;
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        break;
+                    }
+                    let Some(mode) = self.expect_ident("UPPERCASE lexer mode name") else {
+                        break;
+                    };
+                    if !is_upper_ident(&mode.name) {
+                        self.push_error(
+                            "SYN018",
+                            format!("lexer mode `{}` must be UPPERCASE", mode.name),
+                            mode.span,
+                            "expected UPPERCASE mode name",
+                        );
+                    }
+                    let count = if self.eat(TokenKind::Comma) {
+                        self.parse_count_expr()
+                    } else {
+                        None
+                    };
+                    let rparen = self
+                        .expect_punct(TokenKind::RParen, "`)`")
+                        .unwrap_or(mode.span);
+                    let tr_span = kw_span.merge(rparen);
+                    end_span = end_span.merge(tr_span);
+                    action.transition = Some(if is_push {
+                        ModeTransitionAst::Push {
+                            mode,
+                            count,
+                            span: tr_span,
+                        }
+                    } else {
+                        ModeTransitionAst::Goto {
+                            mode,
+                            count,
+                            span: tr_span,
+                        }
+                    });
+                    parsed_any = true;
+                }
+                "pop" => {
+                    let sp = self.advance()?.span;
+                    end_span = end_span.merge(sp);
+                    action.transition = Some(ModeTransitionAst::Pop(sp));
+                    parsed_any = true;
+                }
+                "drop" => {
+                    let kw_span = self.advance()?.span;
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        break;
+                    }
+                    let Some(n) = self.expect_u32("byte count in `drop(...)`") else {
+                        break;
+                    };
+                    let rparen = self
+                        .expect_punct(TokenKind::RParen, "`)`")
+                        .unwrap_or(kw_span);
+                    let sp = kw_span.merge(rparen);
+                    end_span = end_span.merge(sp);
+                    action.trim = Some(MatchTrimAst::Drop(n, sp));
+                    parsed_any = true;
+                }
+                "keep" => {
+                    let kw_span = self.advance()?.span;
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        break;
+                    }
+                    let trim = if self.peek_ident_at(self.pos) == Some("count") {
+                        self.pos += 1;
+                        let rparen = self
+                            .expect_punct(TokenKind::RParen, "`)`")
+                            .unwrap_or(kw_span);
+                        let sp = kw_span.merge(rparen);
+                        end_span = end_span.merge(sp);
+                        MatchTrimAst::KeepCount(sp)
+                    } else {
+                        let Some(n) = self.expect_u32("byte count or `count` in `keep(...)`")
+                        else {
+                            break;
+                        };
+                        let rparen = self
+                            .expect_punct(TokenKind::RParen, "`)`")
+                            .unwrap_or(kw_span);
+                        let sp = kw_span.merge(rparen);
+                        end_span = end_span.merge(sp);
+                        MatchTrimAst::Keep(n, sp)
+                    };
+                    action.trim = Some(trim);
+                    parsed_any = true;
+                }
+                "bof" => {
+                    let sp = self.advance()?.span;
+                    end_span = end_span.merge(sp);
+                    action.bof_only = true;
+                    parsed_any = true;
+                }
+                "when_count" | "match_count" => {
+                    let split_excess = word == "when_count";
+                    let kw_span = self.advance()?.span;
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        break;
+                    }
+                    let Some((byte, _bspan)) =
+                        self.expect_single_ascii_byte("delimiter byte string")
+                    else {
+                        break;
+                    };
+                    if self.expect_punct(TokenKind::Comma, "`,`").is_none() {
+                        break;
+                    }
+                    if self.peek_ident_at(self.pos) != Some("else") {
+                        let sp = self.current_span();
+                        self.push_error(
+                            "SYN018",
+                            "expected `else: TERM` in count guard",
+                            sp,
+                            "expected `else`",
+                        );
+                        break;
+                    }
+                    self.pos += 1;
+                    if self.expect_punct(TokenKind::Colon, "`:`").is_none() {
+                        break;
+                    }
+                    let fallback = if self.peek_ident_at(self.pos) == Some("skip") {
+                        let sp = self.advance()?.span;
+                        FallbackTargetAst::Skip(sp)
+                    } else {
+                        let Some(fb) = self.expect_ident("UPPERCASE fallback terminal or `skip`")
+                        else {
+                            break;
+                        };
+                        if !is_upper_ident(&fb.name) {
+                            self.push_error(
+                                "SYN018",
+                                format!(
+                                    "fallback target `{}` must be UPPERCASE or `skip`",
+                                    fb.name
+                                ),
+                                fb.span,
+                                "expected UPPERCASE terminal",
+                            );
+                        }
+                        FallbackTargetAst::Term(fb)
+                    };
+                    let rparen = self
+                        .expect_punct(TokenKind::RParen, "`)`")
+                        .unwrap_or(kw_span);
+                    let sp = kw_span.merge(rparen);
+                    end_span = end_span.merge(sp);
+                    action.count_guard = Some(CountGuardAst {
+                        byte,
+                        split_excess,
+                        fallback,
+                        span: sp,
+                    });
+                    parsed_any = true;
+                }
+                _ => break,
+            }
+            let _ = self.eat(TokenKind::Comma);
+        }
+
+        if !parsed_any {
+            self.push_error(
+                "SYN018",
+                "expected lexer action after `->` (`push`, `goto`, `pop`, `as`, `drop`, `keep`, `bof`, `when_count`, or `match_count`)",
+                start_span,
+                "missing lexer action",
+            );
+            return None;
+        }
+        action.span = start_span.merge(end_span);
+        Some(action)
+    }
+
+    fn parse_count_expr(&mut self) -> Option<CountExprAst> {
+        match self.peek() {
+            Some(tok) => match &tok.kind {
+                TokenKind::Int(n) => {
+                    let n = *n;
+                    self.pos += 1;
+                    Some(CountExprAst::Const(n))
+                }
+                TokenKind::Ident(word) if word == "count" => {
+                    let kw_span = tok.span;
+                    self.pos += 1;
+                    self.expect_punct(TokenKind::LParen, "`(`")?;
+                    let (byte, _) = self.expect_single_ascii_byte("delimiter byte string")?;
+                    let rparen = self.expect_punct(TokenKind::RParen, "`)`")?;
+                    Some(CountExprAst::LeadingByte {
+                        byte,
+                        span: kw_span.merge(rparen),
+                    })
+                }
+                TokenKind::Ident(word) if word == "len_sub" => {
+                    let kw_span = tok.span;
+                    self.pos += 1;
+                    self.expect_punct(TokenKind::LParen, "`(`")?;
+                    let sub = self.expect_u32("integer offset in `len_sub(...)`")?;
+                    let rparen = self.expect_punct(TokenKind::RParen, "`)`")?;
+                    Some(CountExprAst::LenSub {
+                        sub,
+                        span: kw_span.merge(rparen),
+                    })
+                }
+                other => {
+                    let desc = other.description();
+                    let sp = tok.span;
+                    self.push_error(
+                        "SYN018",
+                        format!("expected count expression (integer, `count(\"c\")`, or `len_sub(n)`), found {desc}"),
+                        sp,
+                        "invalid count expression",
+                    );
+                    None
+                }
+            },
+            None => {
+                let sp = self.eof_span();
+                self.push_error(
+                    "SYN018",
+                    "expected count expression, found end of file",
+                    sp,
+                    "expected count expression",
+                );
+                None
+            }
+        }
+    }
+
+    fn expect_u32(&mut self, context: &str) -> Option<u32> {
+        match self.peek() {
+            Some(tok) => match tok.kind {
+                TokenKind::Int(n) => {
+                    self.pos += 1;
+                    Some(n)
+                }
+                ref other => {
+                    let desc = other.description();
+                    let sp = tok.span;
+                    self.push_error(
+                        "SYN018",
+                        format!("expected {context}, found {desc}"),
+                        sp,
+                        format!("expected {context}"),
+                    );
+                    None
+                }
+            },
+            None => {
+                let sp = self.eof_span();
+                self.push_error(
+                    "SYN018",
+                    format!("expected {context}, found end of file"),
+                    sp,
+                    format!("expected {context}"),
+                );
+                None
+            }
+        }
+    }
+
+    fn expect_single_ascii_byte(&mut self, context: &str) -> Option<(u8, Span)> {
+        match self.peek() {
+            Some(tok) => match &tok.kind {
+                TokenKind::String(s) => {
+                    let sp = tok.span;
+                    let bytes = s.as_bytes();
+                    if bytes.len() == 1 && bytes[0].is_ascii() {
+                        let b = bytes[0];
+                        self.pos += 1;
+                        Some((b, sp))
+                    } else {
+                        self.pos += 1;
+                        self.push_error(
+                            "SYN018",
+                            format!(
+                                "{context} must be a single ASCII character string, found `{s}`"
+                            ),
+                            sp,
+                            "expected single ASCII character",
+                        );
+                        None
+                    }
+                }
+                other => {
+                    let desc = other.description();
+                    let sp = tok.span;
+                    self.push_error(
+                        "SYN018",
+                        format!("expected {context}, found {desc}"),
+                        sp,
+                        format!("expected {context}"),
+                    );
+                    None
+                }
+            },
+            None => {
+                let sp = self.eof_span();
+                self.push_error(
+                    "SYN018",
+                    format!("expected {context}, found end of file"),
+                    sp,
+                    format!("expected {context}"),
+                );
+                None
+            }
+        }
     }
 
     fn parse_modified_rule_decl(&mut self) -> Option<Item> {
@@ -1161,11 +1704,49 @@ impl<'a> Parser<'a> {
                 );
                 return SurfaceExpr::Empty(name.span.merge(colon_span));
             }
-            let expr = self.parse_postfix_expr(delim);
+            let expr = self.parse_prefix_expr(delim);
             let span = name.span.merge(expr.span());
             return SurfaceExpr::Label {
                 name,
                 expr: Box::new(expr),
+                span,
+            };
+        }
+        self.parse_prefix_expr(delim)
+    }
+
+    fn parse_prefix_expr(&mut self, delim: Delim) -> SurfaceExpr {
+        if let Some(amp) = self.eat_tok(TokenKind::Amp) {
+            if self.at_seq_end(delim) {
+                self.push_error(
+                    "SYN013",
+                    "expected expression after `&` lookahead predicate",
+                    amp.span,
+                    "expected predicate expression",
+                );
+                return SurfaceExpr::Empty(amp.span);
+            }
+            let inner = self.parse_prefix_expr(delim);
+            let span = amp.span.merge(inner.span());
+            return SurfaceExpr::And {
+                inner: Box::new(inner),
+                span,
+            };
+        }
+        if let Some(bang) = self.eat_tok(TokenKind::Bang) {
+            if self.at_seq_end(delim) {
+                self.push_error(
+                    "SYN013",
+                    "expected expression after `!` negative lookahead predicate",
+                    bang.span,
+                    "expected predicate expression",
+                );
+                return SurfaceExpr::Empty(bang.span);
+            }
+            let inner = self.parse_prefix_expr(delim);
+            let span = bang.span.merge(inner.span());
+            return SurfaceExpr::Not {
+                inner: Box::new(inner),
                 span,
             };
         }
@@ -1201,6 +1782,10 @@ impl<'a> Parser<'a> {
         let sp = tok.span;
 
         match &tok.kind {
+            TokenKind::Tilde => {
+                self.pos += 1;
+                SurfaceExpr::Adjacent(sp)
+            }
             TokenKind::String(value) => {
                 let value = value.clone();
                 self.pos += 1;

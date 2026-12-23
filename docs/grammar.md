@@ -205,6 +205,38 @@ trivia C_BLOCK
 - **`trivia`**: Preserved in `Tree::tokens` with `trivia_mask[i] == true`, skipped by the parser during lookahead and consumption, and omitted by `format_sexpr()`.
 - A terminal cannot belong to both `skip` and `trivia` (`E2015`).
 
+### Stateful Lexer Modes, Actions & Counted Delimiters
+
+Grammars with nested comments, string interpolation, newline suppression inside delimiters, or counted delimiters (such as Kotlin multi-dollar strings) can declare lexer modes and per-rule actions (`-> <actions>`):
+
+```ehwaz
+skip /#![^\r\n]*/ -> bof
+skip "/*" -> push(BLOCK_COMMENT)
+LPAREN = "(" -> push(INSIDE)
+RPAREN = ")" -> pop
+INTERP_PREFIX = /\$+"/ -> drop(1) push(STRING_PREFIX, count("$"))
+
+mode BLOCK_COMMENT {
+    eof error
+    skip "/*" -> push(BLOCK_COMMENT)
+    skip "*/" -> pop
+    skip /[^*\/]+|[*\/]/
+}
+
+mode INSIDE : DEFAULT {
+    skip NL
+}
+```
+
+- **`mode NAME [: PARENT] { ... }`**: Declares a lexer mode. Inheriting from `: PARENT` (or `: DEFAULT`) copies parent rules unless overridden by name/pattern. `eof error` makes reaching EOF in that mode a lex error (e.g., unclosed block comments or strings). Cycles (`E2027`) and undefined parent modes (`E2028`) are rejected.
+- **Mode transitions**: `push(MODE [, count_expr])`, `goto(MODE [, count_expr])`, `pop`. Each stack frame carries an optional `u32` delimiter count (`INT`, `count("c")`, or `len_sub(N)`).
+- **Match rewriting & guards**:
+  - `as TERM`: Emit matched text under another terminal's token kind.
+  - `drop(N)` / `keep(N | count)`: Trim the matched span before advancing (unmatched suffix is re-lexed in the target mode).
+  - `bof`: Restrict the rule to byte offset `0` (beginning of file, e.g. shebang lines).
+  - `when_count("c", else: TERM | skip)` / `match_count("c", else: TERM | skip)`: Guard a rule against the active mode frame's delimiter count (split-excess prefix vs. exact count).
+- Single-mode grammars without mode blocks or actions continue to compile to Ehwaz's zero-overhead single-mode DFA fast path.
+
 ---
 
 ## 5. Rules, Modifiers & Parameterized Templates
@@ -250,11 +282,13 @@ array = "[" comma_list<items:value>? "]"
 
 Inside a rule arm (from tightest to loosest binding):
 
-1. **Atoms**: `"literal"`, `/regex/flags`, `IDENT`, `rule`, `template<arg1, arg2>`, `( expr )`, `()` (empty)
+1. **Atoms**: `"literal"`, `/regex/flags`, `IDENT`, `rule`, `template<arg1, arg2>`, `( expr )`, `()` (empty), `~` (token adjacency — Packrat only)
 2. **Postfix repetition**: `e?` (optional, 0..1), `e*` (zero or more), `e+` (one or more) — stackable
-3. **Field label**: `field:expr` — attaches to the postfix expression immediately following `:` (so `items:expr*` labels the entire `expr*` repetition; `(items:expr)*` labels each element inside the repetition—both produce a `Many` field)
+3. **Prefix predicates & field labels**: `&e` (positive lookahead predicate — Packrat only), `!e` (negative lookahead predicate — Packrat only), `field:expr` (attaches to the postfix expression immediately following `:`; labels are disallowed inside predicates and on predicates themselves)
 4. **Sequence**: `e1 e2 e3`
 5. **Alternation**: `e1 | e2` (inside parentheses `(...)` or at top-level arm boundaries)
+
+- **Packrat-only PEG extensions (`&e`, `!e`, `~`)**: `&e` and `!e` test whether `e` matches at the current token position without consuming input; `~` succeeds iff the next non-trivia token starts at the exact byte offset where the previous token ended (no intervening whitespace, comments, or trivia — ideal for splitting complex operators like `?.`, `!!`, `!in`, and `return@label`). Using `&`, `!`, or `~` under non-Packrat engines (`ll`, `lalr`, `ielr`, `glr`) emits `E_ENGINE_UNSUPPORTED_FEATURE`.
 
 An empty rule body is written explicitly with a semicolon (`empty = ;`), or an empty arm inside a tagged rule can be written `| -> Empty`.
 

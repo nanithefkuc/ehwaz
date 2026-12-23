@@ -688,6 +688,54 @@ impl<'a, 'src> PackratDriver<'a, 'src> {
                         return false;
                     }
                 }
+                PackratOp::And(body) => {
+                    let save_pos = self.pos;
+                    let save_mark = self.builder.mark();
+                    let saved_furthest = self.take_furthest_for_iter(save_pos);
+                    self.speculative_depth += 1;
+                    let ok = self.exec_ops(body);
+                    self.speculative_depth -= 1;
+                    self.pos = save_pos;
+                    self.builder.truncate_pending(save_mark);
+                    self.restore_or_merge_furthest(saved_furthest);
+                    if !ok {
+                        return false;
+                    }
+                }
+                PackratOp::Not(body) => {
+                    let save_pos = self.pos;
+                    let save_mark = self.builder.mark();
+                    let saved_furthest = SavedFurthest {
+                        pos: self.furthest_pos,
+                        expected: std::mem::take(&mut self.furthest_expected),
+                        rules: std::mem::take(&mut self.furthest_rules),
+                        nonassoc: self.furthest_nonassoc.take(),
+                        nonassoc_reported_at: self.nonassoc_reported_at,
+                    };
+                    self.speculative_depth += 1;
+                    let ok = self.exec_ops(body);
+                    self.speculative_depth -= 1;
+                    self.pos = save_pos;
+                    self.builder.truncate_pending(save_mark);
+                    self.furthest_pos = saved_furthest.pos;
+                    self.furthest_expected = saved_furthest.expected;
+                    self.furthest_rules = saved_furthest.rules;
+                    self.furthest_nonassoc = saved_furthest.nonassoc;
+                    self.nonassoc_reported_at = saved_furthest.nonassoc_reported_at;
+                    if ok {
+                        return false;
+                    }
+                }
+                PackratOp::Adjacent => {
+                    if self.pos == 0 || self.pos >= self.non_trivia.len() {
+                        return false;
+                    }
+                    let prev_tok = self.tokens[self.non_trivia[self.pos - 1] as usize];
+                    let cur_tok = self.tokens[self.non_trivia[self.pos] as usize];
+                    if prev_tok.end != cur_tok.start {
+                        return false;
+                    }
+                }
             }
         }
         true

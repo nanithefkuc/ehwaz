@@ -1,0 +1,898 @@
+// Kotlin 2.5.0 Core Grammar for Ehwaz v2 (Packrat + Pratt + Modal Lexer)
+//
+// Covers full Kotlin 2.5.0 lexical & syntactic grammar including:
+// - Nested block/KDoc comments with EOF validation
+// - Single-line, raw multiline (including >3 trailing quotes), and multi-dollar
+//   interpolated string templates (`$`, `$$`, `$$$`, ..., arbitrary N)
+// - Newline sensitivity with `INSIDE` mode inside `(...)` and `[...]`
+// - Rich errors (`error` modifier, union types `A | B`, error safe call `|.`)
+// - Companion blocks (`companion { ... }`) and companion extensions
+// - Context parameters & receivers (`context(a: A, _: B)`)
+// - Full & short name-based/positional destructuring (`(val a = x)`, `[val a]`)
+// - Explicit backing fields (`field: T = ...`), collection literals (`[...]`)
+// - `when` guard conditions (`if ...`), contract blocks (`contract [...]`)
+// - Definitely non-nullable intersection types (`T & Any`), nested typealiases
+
+// === Lexer Channels & Modes ===
+
+skip /[ \t\f]+/
+skip /\/\/[^\r\n]*/
+skip /#![^\r\n]*/ -> bof
+skip "/*" -> push(BLOCK_COMMENT)
+
+NL = /\r?\n|\r/
+
+LPAREN   = "(" -> push(INSIDE)
+RPAREN   = ")" -> pop
+LBRACKET = "[" -> push(INSIDE)
+RBRACKET = "]" -> pop
+LBRACE   = "{" -> push(DEFAULT)
+RBRACE   = "}" -> pop
+
+INTERP_PREFIX  = /\$+"/ -> drop(1) push(STRING_PREFIX, count("$"))
+OPEN_QUOTE     = "\"" -> push(STRING, 1)
+RAW_OPEN_QUOTE = "\"\"\"" -> push(RAW_STRING, 1)
+
+fragment LETTER        = /[\p{L}_]/
+fragment IDENT_PART    = /[\p{L}\p{Nd}_]/
+fragment PLAIN_IDENT   = /{LETTER}{IDENT_PART}*/
+fragment ESCAPED_IDENT = /`[^`\r\n]+`/
+fragment KOTLIN_IDENT  = /{PLAIN_IDENT}|{ESCAPED_IDENT}/
+
+FLOAT_LIT   = /(?:[0-9][0-9_]*)?\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]*)?[fF]?|[0-9][0-9_]*(?:[eE][+-]?[0-9_]*[fF]?|[fF])/
+INT_LIT     = /(?:0[xX][0-9a-fA-F_]*|0[bB][0-9_]*|[0-9][0-9_]*)[uU]?[lL]?/
+CHAR_LIT    = /'(?:[^\\'\r\n]|\\(?:u[0-9a-fA-F]{4}|[^\r\n]))*'/
+FIELD_IDENT = /\${KOTLIN_IDENT}/
+TYPEOF      = "typeof"
+IDENT       = /{KOTLIN_IDENT}/
+
+mode BLOCK_COMMENT {
+    eof error
+    skip "/*" -> push(BLOCK_COMMENT)
+    skip "*/" -> pop
+    skip /[^*\/]+|[*\/]/
+}
+
+mode INSIDE : DEFAULT {
+    skip NL
+}
+
+mode STRING_PREFIX {
+    eof error
+    RAW_OPEN_QUOTE = "\"\"\"" -> goto(RAW_STRING)
+    OPEN_QUOTE     = "\"" -> goto(STRING)
+}
+
+mode STRING {
+    eof error
+    CLOSING_QUOTE        = "\"" -> pop
+    STR_ESCAPE           = /\\(?:u[0-9a-fA-F]{4}|[^\r\n])/
+    STR_TEXT             = /[^\\"\r\n$]+/
+    STR_LONELY_DOLLAR    = /\$+/ -> as STR_TEXT
+    LONG_TEMPLATE_START  = /\$+\{/ -> push(LONG_TEMPLATE) when_count("$", else: STR_TEXT)
+    SHORT_TEMPLATE_START = /\$+{KOTLIN_IDENT}/ -> keep(count) push(SHORT_TEMPLATE) when_count("$", else: STR_TEXT)
+}
+
+mode RAW_STRING {
+    eof error
+    RAW_CLOSE_QUOTE      = "\"\"\"" -> pop
+    RAW_EXTRA_QUOTES     = /""""+/ -> as STR_TEXT drop(3)
+    STR_TEXT             = /[^"$]+|"|\$+/
+    LONG_TEMPLATE_START  = /\$+\{/ -> push(LONG_TEMPLATE) when_count("$", else: STR_TEXT)
+    SHORT_TEMPLATE_START = /\$+{KOTLIN_IDENT}/ -> keep(count) push(SHORT_TEMPLATE) when_count("$", else: STR_TEXT)
+}
+
+mode SHORT_TEMPLATE {
+    eof error
+    SHORT_THIS          = "this" -> pop
+// Hard keywords (other than `this`) cannot be used as short template references (`"$try"`).
+        SHORT_BAD_AS        = "as" -> pop
+    SHORT_BAD_BREAK     = "break" -> pop
+    SHORT_BAD_CLASS     = "class" -> pop
+    SHORT_BAD_CONTINUE  = "continue" -> pop
+    SHORT_BAD_DO        = "do" -> pop
+    SHORT_BAD_ELSE      = "else" -> pop
+    SHORT_BAD_FALSE     = "false" -> pop
+    SHORT_BAD_FOR       = "for" -> pop
+    SHORT_BAD_FUN       = "fun" -> pop
+    SHORT_BAD_IF        = "if" -> pop
+    SHORT_BAD_IN        = "in" -> pop
+    SHORT_BAD_INTERFACE = "interface" -> pop
+    SHORT_BAD_IS        = "is" -> pop
+    SHORT_BAD_NULL      = "null" -> pop
+    SHORT_BAD_OBJECT    = "object" -> pop
+    SHORT_BAD_PACKAGE   = "package" -> pop
+    SHORT_BAD_RETURN    = "return" -> pop
+    SHORT_BAD_SUPER     = "super" -> pop
+    SHORT_BAD_THROW     = "throw" -> pop
+    SHORT_BAD_TRUE      = "true" -> pop
+    SHORT_BAD_TRY       = "try" -> pop
+    SHORT_BAD_TYPEALIAS = "typealias" -> pop
+    SHORT_BAD_TYPEOF    = "typeof" -> pop
+    SHORT_BAD_VAL       = "val" -> pop
+    SHORT_BAD_VAR       = "var" -> pop
+    SHORT_BAD_WHEN      = "when" -> pop
+    SHORT_BAD_WHILE     = "while" -> pop
+    SHORT_IDENT         = /{KOTLIN_IDENT}/ -> pop
+}
+
+mode LONG_TEMPLATE : DEFAULT {
+    LONG_TEMPLATE_END = "}" -> pop
+}
+
+// === Helpers: Newlines, Semicolons, Identifiers ===
+
+inline nl = NL*
+
+inline semi = (NL | ";")+
+
+inline semis = (NL | ";")*
+
+inline soft_keyword = "abstract"
+                    | "actual"
+                    | "all"
+                    | "annotation"
+                    | "by"
+                    | "catch"
+                    | "companion"
+                    | "const"
+                    | "constructor"
+                    | "context"
+                    | "contract"
+                    | "crossinline"
+                    | "data"
+                    | "delegate"
+                    | "dynamic"
+                    | "enum"
+                    | "error"
+                    | "expect"
+                    | "external"
+                    | "field"
+                    | "file"
+                    | "final"
+                    | "finally"
+                    | "get"
+                    | "import"
+                    | "infix"
+                    | "init"
+                    | "inline"
+                    | "inner"
+                    | "internal"
+                    | "lateinit"
+                    | "noinline"
+                    | "open"
+                    | "operator"
+                    | "out"
+                    | "override"
+                    | "param"
+                    | "private"
+                    | "property"
+                    | "protected"
+                    | "public"
+                    | "receiver"
+                    | "reified"
+                    | "sealed"
+                    | "set"
+                    | "setparam"
+                    | "suspend"
+                    | "tailrec"
+                    | "value"
+                    | "vararg"
+                    | "where"
+
+simple_ident = IDENT
+             | soft_keyword
+
+// === File Preamble ===
+
+file_annotation = "@" ~ "file" nl ":" nl ("[" unescaped_annotation+ "]" | unescaped_annotation)
+                      semis
+
+package_header = modifiers "package" simple_ident ("." simple_ident)* semis
+
+import_header = "import" simple_ident ("." simple_ident)* ("." "*" | "as" simple_ident)? semis
+
+// === Modifiers, Annotations, Context Parameters ===
+
+annotation_use_site = "all"
+                    | "delegate"
+                    | "field"
+                    | "file"
+                    | "get"
+                    | "param"
+                    | "property"
+                    | "receiver"
+                    | "set"
+                    | "setparam"
+
+annotation = "@" ~ (annotation_use_site nl ":" nl)?
+                 ("[" unescaped_annotation+ "]" | unescaped_annotation)
+
+unescaped_annotation = user_type (!("(" ("val" | "var")) value_arguments)?
+
+// In type context (`@Ann () -> Unit`), `(` only attaches as annotation args when
+// not starting a function type's parameter list.
+type_annotation = "@" ~ (annotation_use_site nl ":" nl)?
+                      ("[" unescaped_type_annotation+ "]" | unescaped_type_annotation)
+
+unescaped_type_annotation = user_type
+                                (~ value_arguments | !(value_arguments nl "->") value_arguments)?
+
+context_params = "context" "(" context_param_entry ("," context_param_entry)* ","? ")"
+
+context_param_entry = modifiers simple_ident ":" type_ref
+                    | (simple_ident ~ "@")? type_ref
+
+fn_type_context_params = "context" "(" fn_type_context_entry ("," fn_type_context_entry)* ","? ")"
+
+fn_type_context_entry = modifiers simple_ident ":" type_ref
+                      | type_ref
+
+inline modifier_kw = "abstract"
+                   | "actual"
+                   | "annotation"
+                   | "companion"
+                   | "const"
+                   | "crossinline"
+                   | "data"
+                   | "enum"
+                   | "error"
+                   | "expect"
+                   | "external"
+                   | "final"
+                   | "in"
+                   | "infix"
+                   | "inline"
+                   | "inner"
+                   | "internal"
+                   | "lateinit"
+                   | "noinline"
+                   | "open"
+                   | "operator"
+                   | "out"
+                   | "override"
+                   | "private"
+                   | "protected"
+                   | "public"
+                   | "reified"
+                   | "sealed"
+                   | "suspend"
+                   | "tailrec"
+                   | "value"
+                   | "vararg"
+                   | "fun" &(nl "interface")
+
+modifiers = (annotation nl | context_params nl | modifier_kw nl)*
+
+param_modifiers = (
+                      annotation nl
+                      | modifier_kw
+                          !(nl (":" | "," | ")" | "]" | ">" | "=" | "->" | ";" | "}" | "{" | "("))
+                          nl
+                  )*
+
+type_modifiers = (
+                     type_annotation nl
+                     | "suspend"
+                         !(
+                             nl
+                                 (
+                                     ","
+                                     | ">"
+                                     | ")"
+                                     | "."
+                                     | "?"
+                                     | "&"
+                                     | "|"
+                                     | "<"
+                                     | "="
+                                     | "{"
+                                     | "}"
+                                     | ";"
+                                     | "->"
+                                 )
+                         ) nl
+                 )*
+
+// === Types (Kotlin 2.5.0: Union `|`, Intersection `&`, Nullable `?`, Function Types) ===
+
+type_ref = intersection_type (nl "|" !(~ ".") nl intersection_type)*
+
+intersection_type = nullable_type (nl "&" nl nullable_type)*
+
+type_ref_no_union = nullable_type
+
+nullable_type = type_modifiers (function_type | non_func_type (nl "?" !(~ ":"))*)
+
+non_func_type = "(" type_ref ")"
+              | user_type
+
+function_type = (fn_type_context_params nl)? (function_type_receiver nl "." nl)? "(" fn_type_params?
+                    ")" nl "->" nl type_ref
+
+function_type_receiver = "(" type_ref ")" (nl "?" !(~ ":"))*
+                       | receiver_user_type (nl "?" !(~ ":"))*
+
+fn_type_params = fn_type_param ("," fn_type_param)* ","?
+
+fn_type_param = param_modifiers simple_ident ":" type_ref
+              | type_ref
+
+user_type = simple_type_segment (nl "." nl simple_type_segment)*
+
+simple_type_segment = simple_ident (nl type_arguments)?
+
+// Extension / function-type receiver user type: stops before the final `.name` or `.(...)`.
+receiver_user_type = simple_type_segment
+                         (nl "." nl simple_type_segment &(nl ("?" !(~ ":") nl)* "."))*
+
+receiver_function_type = (fn_type_context_params nl)? (function_type_receiver nl "." nl)? "("
+                             fn_type_params? ")" nl "->" nl receiver_type
+
+receiver_type = type_modifiers
+                    (
+                        receiver_function_type
+                        | ("(" type_ref ")" | receiver_user_type) (nl "?" !(~ ":"))*
+                    )
+
+type_arguments = "<" nl type_projection (nl "," nl type_projection)* (nl ",")? nl ">"
+
+type_projection = type_projection_modifiers type_ref
+                | "*"
+
+type_projection_modifiers = (
+                                type_annotation nl
+                                | ("in" | "out")
+                                    !(nl ("," | ">" | "." | "?" | "&" | "|" | "<" | ")")) nl
+                            )*
+
+type_parameters = "<" nl type_parameter (nl "," nl type_parameter)* (nl ",")? nl ">"
+
+type_parameter = param_modifiers simple_ident (nl ":" nl type_ref)?
+
+type_constraints = "where" nl type_constraint (nl "," nl type_constraint)*
+
+type_constraint = (annotation nl)* simple_ident nl ":" nl type_ref
+
+// === Classes, Interfaces, Objects, Enums, Companion Blocks ===
+
+class_decl = enum_class_decl
+           | regular_class_decl
+
+enum_class_decl = &((!("enum") (annotation nl | context_params nl | modifier_kw nl))* "enum" nl)
+                      modifiers "class" nl simple_ident (nl type_parameters)?
+                      (nl primary_constructor)? (nl ":" nl delegation_specifiers)?
+                      (nl type_constraints)? (nl enum_class_body)?
+
+regular_class_decl = modifiers ("class" | "interface") nl simple_ident (nl type_parameters)?
+                         (nl primary_constructor)? (nl ":" nl delegation_specifiers)?
+                         (nl type_constraints)? (nl class_body)?
+
+primary_constructor = modifiers ("constructor" nl)? class_parameters
+
+class_parameters = "(" (class_parameter ("," class_parameter)* ","?)? ")"
+
+class_parameter = param_modifiers ("val" | "var")? simple_ident ":" type_ref ("=" expr)?
+
+delegation_specifiers = annotated_delegation_spec (nl "," nl annotated_delegation_spec)*
+
+annotated_delegation_spec = (annotation nl)* delegation_specifier
+
+delegation_specifier = explicit_delegation
+                     | type_modifiers function_type
+                     | constructor_invocation
+                     | "(" type_ref ")"
+                     | user_type
+
+constructor_invocation = user_type value_arguments
+
+explicit_delegation = (type_modifiers function_type | "(" type_ref ")" | user_type) nl "by" nl
+                          expr_no_lambda
+
+class_body = "{" semis (class_member_decl semis)* "}"
+
+enum_class_body = "{" nl enum_entries? nl (";" semis (class_member_decl semis)*)? "}"
+
+enum_entries = enum_entry (nl "," nl enum_entry)* (nl ",")?
+
+enum_entry = (
+                 annotation nl
+                 | context_params nl
+                 | modifier_kw !(nl ("," | ";" | "}" | "(" | "{")) nl
+             )* !("constructor" | "init" | "context" "(") simple_ident value_arguments?
+                 (nl class_body)?
+
+class_member_decl = companion_block
+                  | anonymous_initializer
+                  | secondary_constructor
+                  | class_decl
+                  | member_object_decl
+                  | function_decl
+                  | property_decl
+                  | type_alias_decl
+
+// Companion block (`companion { ... }`): checked before modifiers so annotated/modified
+// `companion { ... }` is rejected, matching Kotlin 2.5.0 parser rules.
+companion_block = "companion" nl class_body
+
+object_decl = modifiers "object" nl simple_ident (nl type_parameters)? (nl primary_constructor)?
+                  (nl ":" nl delegation_specifiers)? (nl class_body)?
+
+member_object_decl = companion_object_decl
+                   | object_decl
+
+companion_object_decl = &(
+                            (!("companion") (annotation nl | context_params nl | modifier_kw nl))*
+                                "companion" nl
+                        ) modifiers "object" (nl simple_ident)? (nl type_parameters)?
+                            (nl primary_constructor)? (nl ":" nl delegation_specifiers)?
+                            (nl class_body)?
+
+anonymous_initializer = modifiers "init" nl block
+
+secondary_constructor = modifiers "constructor" nl value_parameters
+                            (nl ":" nl constructor_delegation_call)? (nl block)?
+
+constructor_delegation_call = ("this" | "super") value_arguments
+
+// === Type Aliases ===
+
+type_alias_decl = modifiers "typealias" nl simple_ident (nl type_parameters)? nl "=" nl type_ref
+
+// === Functions & Contracts ===
+
+function_decl = modifiers "fun" (nl type_parameters)? (nl receiver_type nl ".")? (nl simple_ident)?
+                    (nl type_parameters)? nl value_parameters (nl ":" nl type_ref)?
+                    (nl func_clauses)? (nl function_body)?
+
+func_clauses = contract_block (nl type_constraints)?
+             | type_constraints (nl contract_block)?
+
+contract_block = "contract" nl "[" (expr ("," expr)* ","?)? "]"
+
+value_parameters = "(" (value_parameter ("," value_parameter)* ","?)? ")"
+
+value_parameter = param_modifiers ("val" | "var")? simple_ident (":" type_ref)? ("=" expr)?
+
+function_body = block
+              | "=" nl expr
+
+// === Properties, Destructuring (Short & Full), Explicit Backing Fields, Accessors ===
+
+// Non-local properties (top-level / class member): no destructuring, unique get/set/field components.
+property_decl = modifiers ("val" | "var") (nl type_parameters)? (nl receiver_type nl ".")? nl
+                    variable_decl (nl type_constraints)? (nl property_init)? property_components?
+
+// Local properties: allow full & short destructuring, no get/set/field accessors.
+local_property_decl = full_destructuring_decl
+                    | standard_local_property_decl
+
+full_destructuring_decl = modifiers (full_destruct_parens | full_destruct_brackets) nl ("=" | "by")
+                              nl expr
+
+full_destruct_parens = "(" full_destruct_paren_entry ("," full_destruct_paren_entry)* ","? ")"
+
+full_destruct_paren_entry = ("val" | "var") simple_ident (":" type_ref)? ("=" simple_ident)?
+
+full_destruct_brackets = "[" full_destruct_bracket_entry ("," full_destruct_bracket_entry)* ","? "]"
+
+full_destruct_bracket_entry = ("val" | "var") simple_ident (":" type_ref)?
+
+standard_local_property_decl = modifiers ("val" | "var") (nl type_parameters)?
+                                   (nl receiver_type nl ".")? nl property_target
+                                   (nl type_constraints)? (nl property_init)?
+
+property_target = short_destruct_parens
+                | short_destruct_brackets
+                | variable_decl
+
+short_destruct_parens = "(" short_destruct_paren_entry ("," short_destruct_paren_entry)* ","? ")"
+
+short_destruct_paren_entry = param_modifiers simple_ident (":" type_ref)? ("=" simple_ident)?
+
+short_destruct_brackets = "[" short_destruct_bracket_entry ("," short_destruct_bracket_entry)* ","?
+                              "]"
+
+short_destruct_bracket_entry = param_modifiers simple_ident (":" type_ref)?
+
+variable_decl = simple_ident (nl ":" nl type_ref)?
+
+property_init = "=" nl expr
+              | "by" nl expr
+
+// Property components (`get`, `set`, `field`): at most one of each in any order;
+// attach across bare newlines or same-line `;`, but NOT across `;\n`.
+property_components = property_comp_sep
+                          (
+                              property_getter
+                                  (
+                                      property_comp_sep
+                                          (
+                                              property_setter (property_comp_sep backing_field)?
+                                              | backing_field (property_comp_sep property_setter)?
+                                          )
+                                  )?
+                              | property_setter
+                                  (
+                                      property_comp_sep
+                                          (
+                                              property_getter (property_comp_sep backing_field)?
+                                              | backing_field (property_comp_sep property_getter)?
+                                          )
+                                  )?
+                              | backing_field
+                                  (
+                                      property_comp_sep
+                                          (
+                                              property_getter (property_comp_sep property_setter)?
+                                              | property_setter (property_comp_sep property_getter)?
+                                          )
+                                  )?
+                          )
+
+property_comp_sep = ";" !(NL)
+                  | NL*
+
+property_getter = modifiers "get"
+                      (nl "(" ")" (nl ":" nl type_ref)? (nl contract_block)? (nl function_body))?
+
+property_setter = modifiers "set"
+                      (
+                          nl "(" setter_param? ")" (nl ":" nl type_ref)? (nl contract_block)?
+                              (nl function_body)
+                      )?
+
+setter_param = param_modifiers simple_ident (":" type_ref)? ","?
+
+backing_field = modifiers "field" (nl ":" nl type_ref)? (nl "=" nl expr)?
+
+// === Blocks & Statements ===
+
+block = "{" semis (statement (semi statement)* semis)? "}"
+
+statement = (annotation nl | simple_ident ~ "@" nl)* (local_decl | expr)
+
+local_decl = local_property_decl
+           | class_decl
+           | object_decl
+           | function_decl
+           | type_alias_decl
+
+// === Expressions (Pratt Precedence Table matching Kotlin 2.5.0) ===
+
+expr = atomic_expr
+     > postfix
+       lhs:expr "[" expr ("," expr)* ","? "]"
+     | lhs:expr call_suffix
+     | lhs:expr nl ("." | "?" ~ "." | "|" ~ ".") nl selector_call
+     | lhs:expr ("++" | "--" | "!" ~ "!")
+     | lhs:expr (("?" !(~ ":"))+ nl "::" | "::") nl ("class" | simple_ident)
+     > prefix
+       annotation nl operand:expr
+     | simple_ident ~ "@" nl operand:expr
+     | ("++" | "--" | "+" | "-" | "!") nl operand:expr
+     > postfix
+       lhs:expr nl ("as" ~ "?" | "as") nl type_ref_no_union
+     > left
+       lhs:expr ("*" | "/" | "%") nl rhs:expr
+     > left
+       lhs:expr ("+" | "-") nl rhs:expr
+     > left
+       lhs:expr ("..<" | "..") nl rhs:expr
+     > left
+       lhs:expr simple_ident nl rhs:expr
+     > left
+       lhs:expr nl "?" ~ ":" nl rhs:expr
+     > left
+       lhs:expr ("in" | "!" ~ "in") nl rhs:expr
+     > postfix
+       lhs:expr ("is" | "!" ~ "is") nl type_ref_no_union
+           !(
+               (
+                     "..<"
+                     | ".."
+                     | "*"
+                     | "/"
+                     | "%"
+                     | "+"
+                     | "-"
+                     | !("where" | "by" | "get" | "set" | "field" | "catch" | "finally")
+                         simple_ident
+                 )
+               | nl ("as" | "?" ~ ":")
+           )
+     > left
+       lhs:expr ("<=" | ">=" | "<" | ">") nl rhs:expr
+     > left
+       lhs:expr ("===" | "!==" | "==" | "!=") nl rhs:expr
+     > left
+       lhs:expr nl "&&" nl rhs:expr
+     > left
+       lhs:expr nl "||" nl rhs:expr
+     > left
+       lhs:expr ("=" | "+=" | "-=" | "*=" | "/=" | "%=") nl rhs:expr
+
+// Expression variant for class delegation `by expr` (forbids top-level trailing lambda
+// so `class A : B by x { ... }` doesn't steal the class body).
+expr_no_lambda = atomic_expr
+               > postfix
+                 lhs:expr_no_lambda "[" expr ("," expr)* ","? "]"
+               | lhs:expr_no_lambda call_suffix_no_lambda
+               | lhs:expr_no_lambda nl ("." | "?" ~ "." | "|" ~ ".") nl selector_call_no_lambda
+               | lhs:expr_no_lambda ("++" | "--" | "!" ~ "!")
+               | lhs:expr_no_lambda (("?" !(~ ":"))+ nl "::" | "::") nl ("class" | simple_ident)
+               > prefix
+                 annotation nl operand:expr_no_lambda
+               | simple_ident ~ "@" nl operand:expr_no_lambda
+               | ("++" | "--" | "+" | "-" | "!") nl operand:expr_no_lambda
+               > postfix
+                 lhs:expr_no_lambda nl ("as" ~ "?" | "as") nl type_ref_no_union
+               > left
+                 lhs:expr_no_lambda ("*" | "/" | "%") nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda ("+" | "-") nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda ("..<" | "..") nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda simple_ident nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda nl "?" ~ ":" nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda ("in" | "!" ~ "in") nl rhs:expr_no_lambda
+               > postfix
+                 lhs:expr_no_lambda ("is" | "!" ~ "is") nl type_ref_no_union
+                     !(
+                         (
+                               "..<"
+                               | ".."
+                               | "*"
+                               | "/"
+                               | "%"
+                               | "+"
+                               | "-"
+                               | !("where" | "by" | "get" | "set" | "field" | "catch" | "finally")
+                                   simple_ident
+                           )
+                         | nl ("as" | "?" ~ ":")
+                     )
+               > left
+                 lhs:expr_no_lambda ("<=" | ">=" | "<" | ">") nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda ("===" | "!==" | "==" | "!=") nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda nl "&&" nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda nl "||" nl rhs:expr_no_lambda
+               > left
+                 lhs:expr_no_lambda ("=" | "+=" | "-=" | "*=" | "/=" | "%=") nl rhs:expr_no_lambda
+
+// Expression variant for `when` conditions, where `kotlinc`'s `parseWhenCondition()` calls
+// `myBuilder.disableNewlines()` so newlines are permitted before postfix and binary operators.
+expr_when = atomic_expr
+          > postfix
+            lhs:expr_when nl "[" expr ("," expr)* ","? "]"
+          | lhs:expr_when nl call_suffix
+          | lhs:expr_when nl ("." | "?" ~ "." | "|" ~ ".") nl selector_call_when
+          | lhs:expr_when nl ("++" | "--" | "!" ~ "!")
+          | lhs:expr_when nl (("?" !(~ ":"))+ nl "::" | "::") nl ("class" | simple_ident)
+          > prefix
+            annotation nl operand:expr_when
+          | simple_ident ~ "@" nl operand:expr_when
+          | ("++" | "--" | "+" | "-" | "!") nl operand:expr_when
+          > postfix
+            lhs:expr_when nl ("as" ~ "?" | "as") nl type_ref_no_union
+          > left
+            lhs:expr_when nl ("*" | "/" | "%") nl rhs:expr_when
+          > left
+            lhs:expr_when nl ("+" | "-") nl rhs:expr_when
+          > left
+            lhs:expr_when nl ("..<" | "..") nl rhs:expr_when
+          > left
+            lhs:expr_when nl simple_ident nl rhs:expr_when
+          > left
+            lhs:expr_when nl "?" ~ ":" nl rhs:expr_when
+          > left
+            lhs:expr_when nl ("in" | "!" ~ "in") nl rhs:expr_when
+          > postfix
+            lhs:expr_when nl ("is" | "!" ~ "is") nl type_ref_no_union
+                !(
+                    nl
+                        (
+                            "..<"
+                            | ".."
+                            | "*"
+                            | "/"
+                            | "%"
+                            | "+"
+                            | "-"
+                            | !("where" | "by" | "get" | "set" | "field" | "catch" | "finally")
+                                simple_ident
+                            | "as"
+                            | "?" ~ ":"
+                        )
+                )
+          > left
+            lhs:expr_when nl ("<=" | ">=" | "<" | ">") nl rhs:expr_when
+          > left
+            lhs:expr_when nl ("===" | "!==" | "==" | "!=") nl rhs:expr_when
+          > left
+            lhs:expr_when nl "&&" nl rhs:expr_when
+          > left
+            lhs:expr_when nl "||" nl rhs:expr_when
+          > left
+            lhs:expr_when nl ("=" | "+=" | "-=" | "*=" | "/=" | "%=") nl rhs:expr_when
+
+// Call suffixes
+call_suffix = type_arguments value_arguments (nl annotated_lambda)?
+            | type_arguments nl annotated_lambda
+            | type_arguments
+                  &(
+                      "("
+                      | "{"
+                      | ("?" !(~ ":"))* nl "::"
+                      | "."
+                      | "?" ~ "."
+                      | "|" ~ "."
+                      | nl "->"
+                      | ")"
+                      | "]"
+                      | "}"
+                      | ";"
+                      | NL
+                  )
+            | value_arguments (nl annotated_lambda)?
+            | annotated_lambda
+
+call_suffix_no_lambda = type_arguments value_arguments
+                      | type_arguments
+                            &(
+                                "("
+                                | ("?" !(~ ":"))* nl "::"
+                                | "."
+                                | "?" ~ "."
+                                | "|" ~ "."
+                                | nl "->"
+                                | ")"
+                                | "]"
+                                | "}"
+                                | ";"
+                                | NL
+                            )
+                      | value_arguments
+
+selector_call = atomic_expr call_suffix?
+
+selector_call_no_lambda = atomic_expr call_suffix_no_lambda?
+
+selector_call_when = atomic_expr (nl call_suffix)?
+
+value_arguments = "(" (value_argument ("," value_argument)* ","?)? ")"
+
+value_argument = (annotation nl)* (simple_ident "=")? "*"? expr
+
+annotated_lambda = (annotation nl)* (simple_ident ~ "@" nl)? lambda_literal
+
+// Atomic expressions
+atomic_expr = "(" expr ")"
+            | collection_literal
+            | if_expr
+            | when_expr
+            | try_expr
+            | for_expr
+            | while_expr
+            | do_while_expr
+            | throw_expr
+            | return_expr
+            | break_expr
+            | continue_expr
+            | this_expr
+            | super_expr
+            | object_literal
+            | function_decl
+            | expr_class_decl
+            | leading_callable_ref
+            | string_template
+            | CHAR_LIT
+            | FLOAT_LIT
+            | INT_LIT
+            | "true"
+            | "false"
+            | "null"
+            | lambda_literal
+            | FIELD_IDENT
+            | simple_ident
+
+collection_literal = "[" (expr ("," expr)* ","?)? "]"
+
+object_literal = "object" (nl type_parameters)? (nl primary_constructor)?
+                     (nl ":" nl delegation_specifiers)? nl class_body
+
+expr_class_decl = ("class" | "interface") nl simple_ident (nl type_parameters)?
+                      (nl primary_constructor)? (nl ":" nl delegation_specifiers)?
+                      (nl type_constraints)? (nl class_body)?
+
+leading_callable_ref = "::" nl ("class" | simple_ident)
+
+// === String Templates ===
+
+string_template = INTERP_PREFIX? OPEN_QUOTE string_part* CLOSING_QUOTE
+                | INTERP_PREFIX? RAW_OPEN_QUOTE string_part* RAW_CLOSE_QUOTE
+
+string_part = STR_TEXT
+            | STR_ESCAPE
+            | SHORT_TEMPLATE_START (SHORT_THIS | SHORT_IDENT)
+            | LONG_TEMPLATE_START nl expr nl LONG_TEMPLATE_END
+
+// === Lambdas ===
+
+lambda_literal = "{" semis lambda_params? semis (statement (semi statement)* semis)? "}"
+
+lambda_params = lambda_param_list? nl "->"
+
+lambda_param_list = lambda_param (nl "," nl lambda_param)* (nl ",")?
+
+lambda_param = lambda_destruct_parens (nl ":" nl type_ref)?
+             | lambda_destruct_brackets (nl ":" nl type_ref)?
+             | param_modifiers simple_ident (nl ":" nl type_ref)?
+
+lambda_destruct_parens = "(" lambda_destruct_paren_entry ("," lambda_destruct_paren_entry)* ","? ")"
+
+lambda_destruct_paren_entry = "val" simple_ident (":" type_ref)? ("=" simple_ident)?
+                            | param_modifiers simple_ident (":" type_ref)? ("=" simple_ident)?
+
+lambda_destruct_brackets = "[" lambda_destruct_bracket_entry ("," lambda_destruct_bracket_entry)*
+                               ","? "]"
+
+lambda_destruct_bracket_entry = "val" simple_ident (":" type_ref)?
+                              | param_modifiers simple_ident (":" type_ref)?
+
+// === Control Flow & Jump Expressions ===
+
+if_expr = "if" nl "(" expr ")" nl
+              (
+                  control_structure_body (nl ";"? nl "else" !(nl "->") nl control_structure_body)?
+                  | ";"? nl "else" !(nl "->") nl control_structure_body
+              )
+
+control_structure_body = block
+                       | statement
+
+when_expr = "when" (nl "(" when_subject ")")? nl "{" semis (when_entry semis)* "}"
+
+when_subject = local_property_decl
+             | expr
+
+when_entry = "else" (nl "if" nl expr)? nl "->" nl control_structure_body
+           | when_condition (nl "," nl when_condition)* (nl "if" nl expr | (nl ",")?) nl "->" nl
+                 control_structure_body
+
+when_condition = ("in" | "!" ~ "in") nl expr_when
+               | ("is" | "!" ~ "is") nl type_ref
+               | expr_when
+
+try_expr = "try" nl block ((nl catch_block)+ (nl finally_block)? | nl finally_block)
+
+catch_block = "catch" nl "(" param_modifiers simple_ident ":" type_ref ","? ")" nl block
+
+finally_block = "finally" nl block
+
+for_expr = "for" nl "(" for_var "in" expr ")" nl (control_structure_body | ";")
+
+for_var = (annotation nl)* (lambda_destruct_parens | lambda_destruct_brackets | variable_decl)
+
+while_expr = "while" nl "(" expr ")" nl (control_structure_body | ";")
+
+do_while_expr = "do" nl
+                    (control_structure_body nl "while" nl "(" expr ")" | "while" nl "(" expr ")")
+
+throw_expr = "throw" nl expr
+
+return_expr = "return" (~ "@" ~ simple_ident | !("@")) (!(NL | ";" | "}" | ")" | "]" | ",") expr)?
+
+break_expr = "break" (~ "@" ~ simple_ident)?
+
+continue_expr = "continue" (~ "@" ~ simple_ident)?
+
+this_expr = "this" (~ "@" ~ simple_ident)?
+
+super_expr = "super" ("<" nl type_ref nl ">")? (~ "@" ~ simple_ident)?

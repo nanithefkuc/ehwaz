@@ -9,13 +9,18 @@ use regex_automata::util::start;
 use regex_syntax::ParserBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::arena::Idx;
-use crate::arena::TermId;
+use crate::arena::{Idx, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
-use crate::hir::{Hir, RegexFlags, Terminal, TerminalKind};
-use crate::plan::{LexPlan, LexTerminalInfo, ModeDfa};
+use crate::hir::{
+    CountExpr, Hir, LexMode, LexRule, MatchTrim, ModeTransition, RegexFlags, Terminal, TerminalKind,
+};
+use crate::plan::{
+    LexCountExpr, LexCountGuard, LexPlan, LexRuleOutcome, LexTerminalInfo, LexTransition, LexTrim,
+    ModeDfa,
+};
+use crate::span::Span;
 
-/// Compile all terminals in `hir` into a single maximal-munch [`LexPlan`].
+/// Compile all lexer modes / terminals in `hir` into a maximal-munch [`LexPlan`].
 pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
     if hir.terminals.len() > u16::MAX as usize {
         let mut diags = Diagnostics::new();
@@ -42,18 +47,276 @@ pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
         .collect();
     let eof_kind = hir.terminals.len() as u16;
 
-    if hir.terminals.is_empty() {
+    // Fast simple path: either `hir.modes` wasn't populated (direct HIR unit tests)
+    // or there is only DEFAULT with no actions, no bof rules, no eof_error, and 1:1 terminal mapping.
+    let use_simple = if hir.modes.is_empty() {
+        true
+    } else if hir.modes.len() == 1 {
+        let m = &hir.modes[crate::arena::ModeId::from_index(0)];
+        !m.eof_error
+            && m.rules.len() == hir.terminals.len()
+            && m.rules.iter().enumerate().all(|(i, r)| {
+                r.action.is_noop()
+                    && r.emit_term == Some(TermId::from_index(i))
+                    && r.channel == hir.terminals[TermId::from_index(i)].channel
+            })
+    } else {
+        false
+    };
+
+    if use_simple {
+        if hir.terminals.is_empty() {
+            return Ok(LexPlan {
+                modes: vec![empty_mode_dfa("DEFAULT".to_string(), false)],
+                terminals,
+                eof_kind,
+            });
+        }
+
+        let patterns = prepare_patterns(hir)?;
+        let dfa = build_anchored_dfa(&patterns)?;
+        let start_sid = dfa
+            .start_state(&start::Config::new().anchored(Anchored::Yes))
+            .map_err(|err| {
+                let mut diags = Diagnostics::new();
+                diags.error(
+                    "E_LEX_BUILD_FAILED",
+                    format!("failed to obtain anchored DFA start state: {err}"),
+                );
+                diags
+            })?;
+
+        check_empty_matches(&dfa, start_sid, hir)?;
+        let mode = lower_mode_dfa(&dfa, start_sid, hir)?;
+
         return Ok(LexPlan {
-            modes: vec![empty_mode_dfa()],
+            modes: vec![mode],
             terminals,
             eof_kind,
         });
     }
 
-    let patterns = prepare_patterns(hir)?;
-    let dfa = build_anchored_dfa(&patterns)?;
-    let start_sid = dfa
-        .start_state(&start::Config::new().anchored(Anchored::Yes))
+    let mut compiled_modes = Vec::with_capacity(hir.modes.len());
+    let mut all_diags = Diagnostics::new();
+    for (_mid, mode) in hir.modes.iter() {
+        match compile_lex_mode(mode) {
+            Ok(mdfa) => compiled_modes.push(mdfa),
+            Err(diags) => all_diags.extend(diags.into_vec()),
+        }
+    }
+    if all_diags.has_errors() {
+        return Err(all_diags);
+    }
+
+    Ok(LexPlan {
+        modes: compiled_modes,
+        terminals,
+        eof_kind,
+    })
+}
+
+fn empty_mode_dfa(name: String, eof_error: bool) -> ModeDfa {
+    ModeDfa {
+        name,
+        eof_error,
+        classes: [0; 256],
+        class_count: 1,
+        start: 0,
+        start_bof: 0,
+        dead: 0,
+        transitions: vec![0],
+        accept: vec![0],
+        outcomes: Vec::new(),
+    }
+}
+
+fn rule_label(rule: &LexRule) -> String {
+    match &rule.name {
+        Some(name) if rule.display.is_empty() || rule.display == *name => format!("`{name}`"),
+        Some(name) => format!("`{name}` ({})", rule.display),
+        None => format!("`{}`", rule.display),
+    }
+}
+
+fn rule_to_outcome(rule: &LexRule) -> LexRuleOutcome {
+    let transition = match rule.action.transition {
+        ModeTransition::None => LexTransition::None,
+        ModeTransition::Push { mode, count } => LexTransition::Push {
+            mode: mode.index() as u16,
+            count: lower_count_expr_plan(count),
+        },
+        ModeTransition::Goto { mode, count } => LexTransition::Goto {
+            mode: mode.index() as u16,
+            count: count.map(lower_count_expr_plan),
+        },
+        ModeTransition::Pop => LexTransition::Pop,
+    };
+    let trim = match rule.action.trim {
+        MatchTrim::None => LexTrim::None,
+        MatchTrim::Keep(n) => LexTrim::Keep(n),
+        MatchTrim::KeepCount => LexTrim::KeepCount,
+        MatchTrim::Drop(n) => LexTrim::Drop(n),
+    };
+    let count_guard = rule.action.count_guard.map(|g| LexCountGuard {
+        byte: g.byte,
+        split_excess: g.split_excess,
+        fallback_term: g.fallback_term.map(|t| t.index() as u16),
+        fallback_channel: g.fallback_channel,
+    });
+    LexRuleOutcome {
+        term: rule.emit_term.map(|t| t.index() as u16),
+        channel: rule.channel,
+        transition,
+        trim,
+        count_guard,
+    }
+}
+
+fn lower_count_expr_plan(c: CountExpr) -> LexCountExpr {
+    match c {
+        CountExpr::Zero => LexCountExpr::Zero,
+        CountExpr::Const(n) => LexCountExpr::Const(n),
+        CountExpr::LeadingByte { byte, min } => LexCountExpr::LeadingByte { byte, min },
+        CountExpr::LenSub(sub) => LexCountExpr::LenSub(sub),
+    }
+}
+
+fn compile_lex_mode(mode: &LexMode) -> Result<ModeDfa, Diagnostics> {
+    if mode.rules.is_empty() {
+        return Ok(empty_mode_dfa(mode.name.clone(), mode.eof_error));
+    }
+    if mode.rules.len() > u16::MAX as usize {
+        let mut diags = Diagnostics::new();
+        diags.error(
+            "E_LEX_TOO_MANY_TERMINALS",
+            format!(
+                "lexer mode `{}` defines {} rules, exceeding the {} limit",
+                mode.name,
+                mode.rules.len(),
+                u16::MAX
+            ),
+        );
+        return Err(diags);
+    }
+
+    let patterns = prepare_rule_patterns(&mode.rules)?;
+    let outcomes: Vec<LexRuleOutcome> = mode.rules.iter().map(rule_to_outcome).collect();
+    let has_bof = mode.rules.iter().any(|r| r.action.bof_only);
+
+    if !has_bof {
+        let dfa = build_anchored_dfa(&patterns)?;
+        let start_sid = get_anchored_start(&dfa)?;
+        check_empty_matches_rules(&dfa, start_sid, &mode.rules, None)?;
+        let mut mdfa = lower_rules_mode_dfa(
+            &dfa,
+            start_sid,
+            &mode.rules,
+            mode.name.clone(),
+            mode.eof_error,
+        )?;
+        mdfa.outcomes = outcomes;
+        return Ok(mdfa);
+    }
+
+    // Mode has at least one `bof` rule: compile normal DFA (without `bof` rules)
+    // and BOF DFA (with all rules), merge them into a unified byte-class DFA,
+    // and run Moore minimization over both start states.
+    let mut normal_patterns = Vec::new();
+    let mut normal_to_rule = Vec::new();
+    for (idx, r) in mode.rules.iter().enumerate() {
+        if !r.action.bof_only {
+            normal_patterns.push(patterns[idx].clone());
+            normal_to_rule.push(idx);
+        }
+    }
+
+    let dfa_bof = build_anchored_dfa(&patterns)?;
+    let start_bof_sid = get_anchored_start(&dfa_bof)?;
+    check_empty_matches_rules(&dfa_bof, start_bof_sid, &mode.rules, None)?;
+
+    let (dfa_norm_opt, start_norm_sid_opt) = if normal_patterns.is_empty() {
+        (None, None)
+    } else {
+        let d = build_anchored_dfa(&normal_patterns)?;
+        let s = get_anchored_start(&d)?;
+        (Some(d), Some(s))
+    };
+
+    // Refine byte classes across both DFAs.
+    let bc_bof = dfa_bof.byte_classes();
+    let mut pair_to_cls: FxHashMap<(u8, u8), u8> = FxHashMap::default();
+    let mut classes = [0u8; 256];
+    let mut rep_bytes: Vec<u8> = Vec::new();
+    for b in 0u8..=255 {
+        let c1 = bc_bof.get(b);
+        let c2 = dfa_norm_opt.as_ref().map_or(0, |d| d.byte_classes().get(b));
+        let key = (c1, c2);
+        let nc = if let Some(&existing) = pair_to_cls.get(&key) {
+            existing
+        } else {
+            let id = u8::try_from(rep_bytes.len()).expect("at most 256 byte classes");
+            pair_to_cls.insert(key, id);
+            rep_bytes.push(b);
+            id
+        };
+        classes[b as usize] = nc;
+    }
+    let class_count = rep_bytes.len();
+
+    let mut accept = vec![0u16]; // 0 = dead
+    let mut transitions = vec![0u32; class_count];
+    let mut diags = Diagnostics::new();
+    let mut reported_ambiguities: FxHashSet<(usize, usize)> = FxHashSet::default();
+
+    let start_normal = if let (Some(dfa_norm), Some(s_norm)) = (&dfa_norm_opt, start_norm_sid_opt) {
+        lower_subgraph_into(
+            dfa_norm,
+            s_norm,
+            &rep_bytes,
+            &mode.rules,
+            Some(&normal_to_rule),
+            &mut accept,
+            &mut transitions,
+            &mut reported_ambiguities,
+            &mut diags,
+        )?
+    } else {
+        0
+    };
+
+    let start_bof = lower_subgraph_into(
+        &dfa_bof,
+        start_bof_sid,
+        &rep_bytes,
+        &mode.rules,
+        None,
+        &mut accept,
+        &mut transitions,
+        &mut reported_ambiguities,
+        &mut diags,
+    )?;
+
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    let raw = ModeDfa {
+        name: mode.name.clone(),
+        eof_error: mode.eof_error,
+        classes,
+        class_count: u16::try_from(class_count).expect("at most 256 byte classes"),
+        start: start_normal,
+        start_bof,
+        dead: 0,
+        transitions,
+        accept,
+        outcomes,
+    };
+    Ok(optimize_mode_dfa(raw))
+}
+
+fn get_anchored_start(dfa: &DFA<Vec<u32>>) -> Result<StateID, Diagnostics> {
+    dfa.start_state(&start::Config::new().anchored(Anchored::Yes))
         .map_err(|err| {
             let mut diags = Diagnostics::new();
             diags.error(
@@ -61,27 +324,298 @@ pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
                 format!("failed to obtain anchored DFA start state: {err}"),
             );
             diags
-        })?;
-
-    check_empty_matches(&dfa, start_sid, hir)?;
-    let mode = lower_mode_dfa(&dfa, start_sid, hir)?;
-
-    Ok(LexPlan {
-        modes: vec![mode],
-        terminals,
-        eof_kind,
-    })
+        })
 }
 
-fn empty_mode_dfa() -> ModeDfa {
-    ModeDfa {
-        classes: [0; 256],
-        class_count: 1,
-        start: 0,
-        dead: 0,
-        transitions: vec![0],
-        accept: vec![0],
+fn prepare_rule_patterns(rules: &[LexRule]) -> Result<Vec<String>, Diagnostics> {
+    let mut patterns = Vec::with_capacity(rules.len());
+    let mut diags = Diagnostics::new();
+    for rule in rules {
+        match &rule.kind {
+            TerminalKind::Literal(lit) => patterns.push(regex_syntax::escape(lit)),
+            TerminalKind::Regex { pattern, flags } => {
+                match validate_and_wrap_regex_labeled(&rule_label(rule), rule.span, pattern, *flags)
+                {
+                    Ok(wrapped) => patterns.push(wrapped),
+                    Err(diag) => diags.push(diag),
+                }
+            }
+        }
     }
+    if diags.has_errors() {
+        Err(diags)
+    } else {
+        Ok(patterns)
+    }
+}
+
+fn check_empty_matches_rules(
+    dfa: &DFA<Vec<u32>>,
+    start_sid: StateID,
+    rules: &[LexRule],
+    pat_to_rule: Option<&[usize]>,
+) -> Result<(), Diagnostics> {
+    let eoi_start = dfa.next_eoi_state(start_sid);
+    if !dfa.is_match_state(eoi_start) {
+        return Ok(());
+    }
+    let mut diags = Diagnostics::new();
+    let mut seen = FxHashSet::default();
+    for i in 0..dfa.match_len(eoi_start) {
+        let pid = dfa.match_pattern(eoi_start, i).as_usize();
+        let ridx = pat_to_rule.map_or(pid, |m| m[pid]);
+        if !seen.insert(ridx) {
+            continue;
+        }
+        let rule = &rules[ridx];
+        diags.push(
+            Diagnostic::error(
+                "E_LEX_EMPTY_MATCH",
+                format!("lexer rule {} can match the empty string", rule_label(rule)),
+            )
+            .with_label(rule.span, "terminal matches empty input"),
+        );
+    }
+    Err(diags)
+}
+
+fn lower_rules_mode_dfa(
+    dfa: &DFA<Vec<u32>>,
+    start_sid: StateID,
+    rules: &[LexRule],
+    name: String,
+    eof_error: bool,
+) -> Result<ModeDfa, Diagnostics> {
+    let byte_classes = dfa.byte_classes();
+    let class_count_usize = byte_classes
+        .alphabet_len()
+        .checked_sub(1)
+        .expect("byte alphabet always includes EOI");
+    let class_count = u16::try_from(class_count_usize).expect("at most 256 byte classes");
+    let mut classes = [0u8; 256];
+    let mut rep_bytes = vec![None; class_count_usize];
+    for b in 0u8..=255 {
+        let cls = byte_classes.get(b);
+        classes[b as usize] = cls;
+        if rep_bytes[cls as usize].is_none() {
+            rep_bytes[cls as usize] = Some(b);
+        }
+    }
+    let rep_bytes: Vec<u8> = rep_bytes
+        .into_iter()
+        .map(|b| b.expect("every byte equivalence class has at least one byte"))
+        .collect();
+
+    if dfa.is_dead_state(start_sid) {
+        return Ok(ModeDfa {
+            name,
+            eof_error,
+            classes,
+            class_count,
+            start: 0,
+            start_bof: 0,
+            dead: 0,
+            transitions: vec![0; class_count_usize],
+            accept: vec![0],
+            outcomes: Vec::new(),
+        });
+    }
+
+    let mut accept = vec![0u16];
+    let mut transitions = vec![0u32; class_count_usize];
+    let mut diags = Diagnostics::new();
+    let mut reported_ambiguities = FxHashSet::default();
+
+    let start_logical = lower_subgraph_into(
+        dfa,
+        start_sid,
+        &rep_bytes,
+        rules,
+        None,
+        &mut accept,
+        &mut transitions,
+        &mut reported_ambiguities,
+        &mut diags,
+    )?;
+
+    if diags.has_errors() {
+        return Err(diags);
+    }
+
+    Ok(optimize_mode_dfa(ModeDfa {
+        name,
+        eof_error,
+        classes,
+        class_count,
+        start: start_logical,
+        start_bof: start_logical,
+        dead: 0,
+        transitions,
+        accept,
+        outcomes: Vec::new(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_subgraph_into(
+    dfa: &DFA<Vec<u32>>,
+    start_sid: StateID,
+    rep_bytes: &[u8],
+    rules: &[LexRule],
+    pat_to_rule: Option<&[usize]>,
+    accept: &mut Vec<u16>,
+    transitions: &mut Vec<u32>,
+    reported_ambiguities: &mut FxHashSet<(usize, usize)>,
+    diags: &mut Diagnostics,
+) -> Result<u32, Diagnostics> {
+    if dfa.is_dead_state(start_sid) {
+        return Ok(0);
+    }
+    let class_count = rep_bytes.len();
+    let start_logical = u32::try_from(accept.len()).map_err(|_| {
+        let mut d = Diagnostics::new();
+        d.error(
+            "E_LEX_BUILD_FAILED",
+            "lexer DFA state count exceeded u32::MAX",
+        );
+        d
+    })?;
+    accept.push(0);
+    transitions.resize((start_logical as usize + 1) * class_count, 0);
+
+    let mut state_map: FxHashMap<StateID, u32> = FxHashMap::default();
+    let mut queue = VecDeque::new();
+    state_map.insert(start_sid, start_logical);
+    queue.push_back((start_sid, start_logical));
+
+    while let Some((sid, logical)) = queue.pop_front() {
+        let eoi = dfa.next_eoi_state(sid);
+        if dfa.is_match_state(eoi)
+            && let Some(acc) =
+                resolve_accept_rules(dfa, eoi, rules, pat_to_rule, reported_ambiguities, diags)
+        {
+            accept[logical as usize] = acc;
+        }
+
+        let row_offset = logical as usize * class_count;
+        for (cls, &rep) in rep_bytes.iter().enumerate() {
+            let next_sid = dfa.next_state(sid, rep);
+            if dfa.is_quit_state(next_sid) {
+                diags.error(
+                    "E_LEX_BUILD_FAILED",
+                    format!(
+                        "unexpected quit state encountered on byte 0x{rep:02x} while lowering DFA"
+                    ),
+                );
+                return Err(std::mem::take(diags));
+            }
+            let next_logical = if dfa.is_dead_state(next_sid) {
+                0
+            } else if let Some(&existing) = state_map.get(&next_sid) {
+                existing
+            } else {
+                let new_id = u32::try_from(accept.len()).map_err(|_| {
+                    let mut d = Diagnostics::new();
+                    d.error(
+                        "E_LEX_BUILD_FAILED",
+                        "lexer DFA state count exceeded u32::MAX",
+                    );
+                    d
+                })?;
+                state_map.insert(next_sid, new_id);
+                accept.push(0);
+                transitions.resize((new_id as usize + 1) * class_count, 0);
+                queue.push_back((next_sid, new_id));
+                new_id
+            };
+            transitions[row_offset + cls] = next_logical;
+        }
+    }
+
+    Ok(start_logical)
+}
+
+fn resolve_accept_rules(
+    dfa: &DFA<Vec<u32>>,
+    eoi_state: StateID,
+    rules: &[LexRule],
+    pat_to_rule: Option<&[usize]>,
+    reported_ambiguities: &mut FxHashSet<(usize, usize)>,
+    diags: &mut Diagnostics,
+) -> Option<u16> {
+    let mut best_rank: Option<(u32, bool)> = None;
+    let mut winners: Vec<usize> = Vec::new();
+
+    for i in 0..dfa.match_len(eoi_state) {
+        let pid = dfa.match_pattern(eoi_state, i).as_usize();
+        let ridx = pat_to_rule.map_or(pid, |m| m[pid]);
+        let rule = &rules[ridx];
+        let rank = (rule.priority, matches!(rule.kind, TerminalKind::Literal(_)));
+
+        match best_rank {
+            None => {
+                best_rank = Some(rank);
+                winners.push(ridx);
+            }
+            Some(current) if rank > current => {
+                best_rank = Some(rank);
+                winners.clear();
+                winners.push(ridx);
+            }
+            Some(current) if rank == current => {
+                if !winners.contains(&ridx) {
+                    winners.push(ridx);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    if winners.len() == 1 {
+        return Some((winners[0] as u16) + 1);
+    }
+
+    if winners.len() > 1 {
+        let first = winners[0];
+        for &other in &winners[1..] {
+            let pair = if first <= other {
+                (first, other)
+            } else {
+                (other, first)
+            };
+            if reported_ambiguities.insert(pair) {
+                let a = &rules[pair.0];
+                let b = &rules[pair.1];
+                let kind_label = match a.kind {
+                    TerminalKind::Literal(_) => "literal",
+                    TerminalKind::Regex { .. } => "regex",
+                };
+                diags.push(
+                    Diagnostic::error(
+                        "E_LEX_AMBIGUOUS",
+                        format!(
+                            "ambiguous lexer terminals {} and {} match the same input \
+                             with equal priority ({}) and {} kind",
+                            rule_label(a),
+                            rule_label(b),
+                            a.priority,
+                            kind_label
+                        ),
+                    )
+                    .with_label(
+                        a.span,
+                        format!("first terminal {} defined here", rule_label(a)),
+                    )
+                    .with_secondary(
+                        b.span,
+                        format!("conflicts with terminal {} defined here", rule_label(b)),
+                    ),
+                );
+            }
+        }
+    }
+
+    None
 }
 
 fn term_label(term: &Terminal) -> String {
@@ -122,6 +656,15 @@ fn validate_and_wrap_regex(
     pattern: &str,
     flags: RegexFlags,
 ) -> Result<String, Diagnostic> {
+    validate_and_wrap_regex_labeled(&term_label(term), term.span, pattern, flags)
+}
+
+fn validate_and_wrap_regex_labeled(
+    label: &str,
+    span: Span,
+    pattern: &str,
+    flags: RegexFlags,
+) -> Result<String, Diagnostic> {
     let mut parser = ParserBuilder::new();
     parser
         .case_insensitive(flags.case_insensitive)
@@ -133,21 +676,20 @@ fn validate_and_wrap_regex(
     let parsed = parser.build().parse(pattern).map_err(|err| {
         Diagnostic::error(
             "E_LEX_INVALID_REGEX",
-            format!("invalid regex in terminal {}: {err}", term_label(term)),
+            format!("invalid regex in terminal {label}: {err}"),
         )
-        .with_label(term.span, "invalid terminal regex")
+        .with_label(span, "invalid terminal regex")
     })?;
 
     if parsed.properties().look_set().contains_word() {
         return Err(Diagnostic::error(
             "E_LEX_WORD_BOUNDARY",
             format!(
-                "unsupported word-boundary assertion (\\b or \\B) in terminal {}; \
-                 dense byte DFAs cannot reliably enforce word boundaries",
-                term_label(term)
+                "unsupported word-boundary assertion (\\b or \\B) in terminal {label}; \
+                 dense byte DFAs cannot reliably enforce word boundaries"
             ),
         )
-        .with_label(term.span, "word-boundary assertion not supported here"));
+        .with_label(span, "word-boundary assertion not supported here"));
     }
 
     let wrapped = wrap_regex_with_flags(pattern, flags, flags.ignore_whitespace);
@@ -161,9 +703,9 @@ fn validate_and_wrap_regex(
     regex_syntax::parse(&wrapped_nl).map_err(|err| {
         Diagnostic::error(
             "E_LEX_INVALID_REGEX",
-            format!("invalid regex in terminal {}: {err}", term_label(term)),
+            format!("invalid regex in terminal {label}: {err}"),
         )
-        .with_label(term.span, "invalid terminal regex")
+        .with_label(span, "invalid terminal regex")
     })?;
 
     Ok(wrapped_nl)
@@ -286,12 +828,16 @@ fn lower_mode_dfa(
 
     if dfa.is_dead_state(start_sid) {
         return Ok(ModeDfa {
+            name: "DEFAULT".to_string(),
+            eof_error: false,
             classes,
             class_count,
             start: 0,
+            start_bof: 0,
             dead: 0,
             transitions: vec![0; class_count_usize],
             accept: vec![0],
+            outcomes: Vec::new(),
         });
     }
 
@@ -358,12 +904,16 @@ fn lower_mode_dfa(
     }
 
     Ok(optimize_mode_dfa(ModeDfa {
+        name: "DEFAULT".to_string(),
+        eof_error: false,
         classes,
         class_count,
         start: start_logical,
+        start_bof: start_logical,
         dead: 0,
         transitions,
         accept,
+        outcomes: Vec::new(),
     }))
 }
 
@@ -373,7 +923,7 @@ fn lower_mode_dfa(
 fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
     let n = dfa.accept.len();
     let cc = dfa.class_count as usize;
-    if dfa.start == dfa.dead || n <= 1 || cc == 0 {
+    if (dfa.start == dfa.dead && dfa.start_bof == dfa.dead) || n <= 1 || cc == 0 {
         return dfa;
     }
 
@@ -405,8 +955,10 @@ fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
         }
     }
 
-    if !live[dfa.start as usize] {
-        return empty_mode_dfa();
+    let start_live = dfa.start != 0 && live[dfa.start as usize];
+    let bof_live = dfa.start_bof != 0 && live[dfa.start_bof as usize];
+    if !start_live && !bof_live {
+        return empty_mode_dfa(dfa.name, dfa.eof_error);
     }
 
     // Collect dead (0) + all live states in ascending order.
@@ -503,7 +1055,16 @@ fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
         }
     }
 
-    let min_start = part[dfa.start as usize];
+    let min_start = if start_live {
+        part[dfa.start as usize]
+    } else {
+        0
+    };
+    let min_start_bof = if bof_live {
+        part[dfa.start_bof as usize]
+    } else {
+        0
+    };
 
     // 3. Byte-class column minimization (canonical order by smallest byte 0..=255).
     let mut col_map: FxHashMap<Vec<usize>, u8> = FxHashMap::default();
@@ -534,13 +1095,19 @@ fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
     }
     let new_cc = new_to_old_class.len();
 
-    // 4. Forward BFS from `min_start` + state ID partitioning:
-    // 0 = dead, 1..=max_non_accept = non-accepting (with start = 1), rest = accepting.
+    // 4. Forward BFS from `min_start` (and `min_start_bof`) + state ID partitioning:
+    // 0 = dead, 1..=max_non_accept = non-accepting (with start = 1 when live), rest = accepting.
     let mut seen = vec![false; num_groups];
     let mut bfs_order = Vec::with_capacity(num_groups);
     let mut q = VecDeque::new();
-    seen[min_start] = true;
-    q.push_back(min_start);
+    if min_start != 0 {
+        seen[min_start] = true;
+        q.push_back(min_start);
+    }
+    if min_start_bof != 0 && !seen[min_start_bof] {
+        seen[min_start_bof] = true;
+        q.push_back(min_start_bof);
+    }
     while let Some(g) = q.pop_front() {
         bfs_order.push(g);
         let r = rep[g];
@@ -591,15 +1158,19 @@ fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
     }
 
     let final_start = group_to_final[min_start];
-    debug_assert_ne!(final_start, 0);
+    let final_start_bof = group_to_final[min_start_bof];
 
     ModeDfa {
+        name: dfa.name,
+        eof_error: dfa.eof_error,
         classes: new_classes,
         class_count: u16::try_from(new_cc).expect("at most 256 byte classes"),
         start: final_start,
+        start_bof: final_start_bof,
         dead: 0,
         transitions: final_transitions,
         accept: final_accept,
+        outcomes: dfa.outcomes,
     }
 }
 

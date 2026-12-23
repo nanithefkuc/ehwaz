@@ -1,9 +1,10 @@
 use crate::arena::{FileId, Idx};
 use crate::diagnostic::Diagnostics;
 use crate::syntax::ast::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, Comment, CommentKind, GrammarFile, Item,
-    PrecTier, RepeatKind, RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity,
-    UseDecl, UseTarget,
+    Arm, ChannelDecl, ChannelKind, ChannelTarget, Comment, CommentKind, CountExprAst,
+    FallbackTargetAst, GrammarFile, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem,
+    ModeTransitionAst, PrecTier, RepeatKind, RuleBody, RuleDecl, SurfaceExpr, TerminalDecl,
+    TerminalValue, TierFixity, UseDecl, UseTarget,
 };
 use std::fmt::Write;
 
@@ -23,6 +24,7 @@ enum ItemGroup {
     Use,
     Channel,
     Terminal,
+    Mode,
     Rule,
 }
 
@@ -32,6 +34,7 @@ impl ItemGroup {
             Item::Use(_) => ItemGroup::Use,
             Item::Channel(_) => ItemGroup::Channel,
             Item::Terminal(_) => ItemGroup::Terminal,
+            Item::Mode(_) => ItemGroup::Mode,
             Item::Rule(_) => ItemGroup::Rule,
         }
     }
@@ -191,6 +194,8 @@ impl<'a> Formatter<'a> {
         }
         let force_blank = prev_group == Some(ItemGroup::Rule)
             || cur_group == ItemGroup::Rule
+            || prev_group == Some(ItemGroup::Mode)
+            || cur_group == ItemGroup::Mode
             || prev_group != Some(cur_group);
         if force_blank || self.has_blank_line_between(prev_end, target_start) {
             self.newline();
@@ -286,6 +291,7 @@ impl<'a> Formatter<'a> {
             match item {
                 Item::Use(u) => self.format_use(u),
                 Item::Channel(c) => self.format_channel(c),
+                Item::Mode(m) => self.format_mode(m),
                 Item::Rule(r) => self.format_rule(r),
                 Item::Terminal(_) => unreachable!(),
             }
@@ -396,11 +402,16 @@ impl<'a> Formatter<'a> {
             .iter()
             .map(|t| match t {
                 ChannelTarget::Ident(id) => id.name.clone(),
+                ChannelTarget::Literal { value, .. } => format_string_literal(value),
                 ChannelTarget::Regex { pattern, flags, .. } => format!("/{pattern}/{flags}"),
             })
             .collect();
 
-        let single = target_texts.join(", ");
+        let action_str = decl.action.as_ref().map(format_lex_action);
+        let single = match &action_str {
+            Some(act) => format!("{} -> {act}", target_texts.join(", ")),
+            None => target_texts.join(", "),
+        };
         if !self.has_comments_in(decl.span.start, decl.span.end)
             && self.col + single.chars().count() <= self.width
         {
@@ -412,7 +423,7 @@ impl<'a> Formatter<'a> {
         for (i, (target, text)) in decl.targets.iter().zip(target_texts.iter()).enumerate() {
             let t_span = match target {
                 ChannelTarget::Ident(id) => id.span,
-                ChannelTarget::Regex { span, .. } => *span,
+                ChannelTarget::Literal { span, .. } | ChannelTarget::Regex { span, .. } => *span,
             };
             self.emit_inline_comments_before(t_span.start);
             if i > 0 {
@@ -429,6 +440,55 @@ impl<'a> Formatter<'a> {
                 self.push_char(',');
             }
         }
+        if let Some(act) = action_str {
+            self.push_str(" -> ");
+            self.push_str(&act);
+        }
+    }
+
+    fn format_mode(&mut self, decl: &ModeDecl) {
+        self.push_str("mode ");
+        self.push_str(&decl.name.name);
+        if let Some(parent) = &decl.parent {
+            self.push_str(" : ");
+            self.push_str(&parent.name);
+        }
+        self.push_str(" {");
+        if !decl.eof_error && decl.items.is_empty() {
+            self.push_char('}');
+            return;
+        }
+        self.newline();
+        if decl.eof_error {
+            self.push_spaces(4);
+            self.push_str("eof error");
+            self.newline();
+        }
+        let max_lhs = decl
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ModeItem::Terminal(t) => Some(terminal_lhs_len(t)),
+                ModeItem::Channel(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .min(40);
+        for item in &decl.items {
+            let sp = match item {
+                ModeItem::Channel(c) => c.span,
+                ModeItem::Terminal(t) => t.span,
+            };
+            self.emit_indented_comments_before(sp.start, 4);
+            self.push_spaces(4);
+            match item {
+                ModeItem::Channel(c) => self.format_channel(c),
+                ModeItem::Terminal(t) => self.format_terminal(t, max_lhs),
+            }
+            self.newline();
+        }
+        self.emit_indented_comments_before(decl.span.end, 4);
+        self.push_char('}');
     }
 
     fn format_terminal(&mut self, decl: &TerminalDecl, max_lhs: usize) {
@@ -489,6 +549,10 @@ impl<'a> Formatter<'a> {
             TerminalValue::Literal { value, .. } => {
                 self.push_str(&format_string_literal(value));
             }
+        }
+        if let Some(ref action) = decl.action {
+            self.push_str(" -> ");
+            self.push_str(&format_lex_action(action));
         }
     }
 
@@ -903,6 +967,34 @@ impl<'a> Formatter<'a> {
                 out.push_str("()");
                 Some(idx)
             }
+            SurfaceExpr::Adjacent(_) => {
+                out.push('~');
+                Some(idx)
+            }
+            SurfaceExpr::And { inner, span } => {
+                out.push('&');
+                idx = self.flush_single_line_comments(
+                    span.start,
+                    inner.span().start,
+                    idx,
+                    out,
+                    false,
+                    false,
+                )?;
+                self.write_single_line_expr(inner, idx, out)
+            }
+            SurfaceExpr::Not { inner, span } => {
+                out.push('!');
+                idx = self.flush_single_line_comments(
+                    span.start,
+                    inner.span().start,
+                    idx,
+                    out,
+                    false,
+                    false,
+                )?;
+                self.write_single_line_expr(inner, idx, out)
+            }
             SurfaceExpr::Literal { value, .. } => {
                 out.push_str(&format_string_literal(value));
                 Some(idx)
@@ -1099,6 +1191,29 @@ impl<'a> Formatter<'a> {
         let eff_width = self.width.saturating_sub(trailing_reserve);
         match expr {
             SurfaceExpr::Empty(_) => self.push_str("()"),
+            SurfaceExpr::Adjacent(_) => self.push_char('~'),
+            SurfaceExpr::And { inner, .. } => {
+                self.push_char('&');
+                self.emit_inline_comments_before(inner.span().start);
+                self.format_expr_multiline(
+                    inner,
+                    base_indent,
+                    cont_indent,
+                    parent_limit,
+                    trailing_reserve,
+                );
+            }
+            SurfaceExpr::Not { inner, .. } => {
+                self.push_char('!');
+                self.emit_inline_comments_before(inner.span().start);
+                self.format_expr_multiline(
+                    inner,
+                    base_indent,
+                    cont_indent,
+                    parent_limit,
+                    trailing_reserve,
+                );
+            }
             SurfaceExpr::Literal { value, .. } => self.push_str(&format_string_literal(value)),
             SurfaceExpr::Regex { pattern, flags, .. } => {
                 self.push_char('/');
@@ -1435,8 +1550,13 @@ fn is_wrappable_expr(expr: &SurfaceExpr) -> bool {
         SurfaceExpr::Group { .. } | SurfaceExpr::Seq { .. } | SurfaceExpr::Alt { .. } => true,
         SurfaceExpr::Ident { args, .. } => !args.is_empty(),
         SurfaceExpr::Label { expr, .. } => is_wrappable_expr(expr),
-        SurfaceExpr::Repeat { inner, .. } => is_wrappable_expr(inner),
-        SurfaceExpr::Empty(_) | SurfaceExpr::Literal { .. } | SurfaceExpr::Regex { .. } => false,
+        SurfaceExpr::Repeat { inner, .. }
+        | SurfaceExpr::And { inner, .. }
+        | SurfaceExpr::Not { inner, .. } => is_wrappable_expr(inner),
+        SurfaceExpr::Empty(_)
+        | SurfaceExpr::Adjacent(_)
+        | SurfaceExpr::Literal { .. }
+        | SurfaceExpr::Regex { .. } => false,
     }
 }
 
@@ -1445,8 +1565,64 @@ fn item_span(item: &Item) -> crate::span::Span {
         Item::Use(u) => u.span,
         Item::Channel(c) => c.span,
         Item::Terminal(t) => t.span,
+        Item::Mode(m) => m.span,
         Item::Rule(r) => r.span,
     }
+}
+
+fn format_count_expr(c: &CountExprAst) -> String {
+    match c {
+        CountExprAst::Const(n) => n.to_string(),
+        CountExprAst::LeadingByte { byte, .. } => {
+            let s = (*byte as char).to_string();
+            format!("count({})", format_string_literal(&s))
+        }
+        CountExprAst::LenSub { sub, .. } => format!("len_sub({sub})"),
+    }
+}
+
+fn format_lex_action(act: &LexActionAst) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref alias) = act.alias {
+        parts.push(format!("as {}", alias.name));
+    }
+    if act.bof_only {
+        parts.push("bof".to_string());
+    }
+    if let Some(ref trim) = act.trim {
+        match trim {
+            MatchTrimAst::Keep(n, _) => parts.push(format!("keep({n})")),
+            MatchTrimAst::KeepCount(_) => parts.push("keep(count)".to_string()),
+            MatchTrimAst::Drop(n, _) => parts.push(format!("drop({n})")),
+        }
+    }
+    if let Some(ref tr) = act.transition {
+        match tr {
+            ModeTransitionAst::Push { mode, count, .. } => match count {
+                Some(c) => parts.push(format!("push({}, {})", mode.name, format_count_expr(c))),
+                None => parts.push(format!("push({})", mode.name)),
+            },
+            ModeTransitionAst::Goto { mode, count, .. } => match count {
+                Some(c) => parts.push(format!("goto({}, {})", mode.name, format_count_expr(c))),
+                None => parts.push(format!("goto({})", mode.name)),
+            },
+            ModeTransitionAst::Pop(_) => parts.push("pop".to_string()),
+        }
+    }
+    if let Some(ref g) = act.count_guard {
+        let kw = if g.split_excess {
+            "when_count"
+        } else {
+            "match_count"
+        };
+        let bs = (g.byte as char).to_string();
+        let fb = match &g.fallback {
+            FallbackTargetAst::Term(id) => id.name.as_str(),
+            FallbackTargetAst::Skip(_) => "skip",
+        };
+        parts.push(format!("{kw}({}, else: {fb})", format_string_literal(&bs)));
+    }
+    parts.join(" ")
 }
 
 fn terminal_lhs_len(decl: &TerminalDecl) -> usize {

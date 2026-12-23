@@ -82,7 +82,7 @@ fn op_rule_nullable(hir: &Hir, op_id: OpRuleId, nullable: &FixedBitSet) -> bool 
 
 pub(crate) fn expr_nullable(hir: &Hir, expr: ExprId, nullable: &FixedBitSet) -> bool {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty => true,
+        ExprKind::Empty | ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => true,
         ExprKind::Term(_) => false,
         ExprKind::Rule(r) => nullable.contains(r.index()),
         ExprKind::Seq(items) => items.iter().all(|&e| expr_nullable(hir, e, nullable)),
@@ -124,7 +124,8 @@ fn compute_productive(hir: &Hir, num_rules: usize) -> FixedBitSet {
 
 fn expr_productive(hir: &Hir, expr: ExprId, productive: &FixedBitSet) -> bool {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty | ExprKind::Term(_) => true,
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => true,
+        ExprKind::And(body) | ExprKind::Not(body) => expr_productive(hir, *body, productive),
         ExprKind::Rule(r) => productive.contains(r.index()),
         ExprKind::Seq(items) => items.iter().all(|&e| expr_productive(hir, e, productive)),
         ExprKind::Alt(arms) => arms
@@ -191,7 +192,8 @@ fn compute_reachable(hir: &Hir, num_rules: usize) -> FixedBitSet {
 
 fn collect_expr_rules(hir: &Hir, expr: ExprId, out: &mut impl FnMut(RuleId)) {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty | ExprKind::Term(_) => {}
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => {}
+        ExprKind::And(body) | ExprKind::Not(body) => collect_expr_rules(hir, *body, out),
         ExprKind::Rule(r) => out(*r),
         ExprKind::Seq(items) => {
             for &item in items {
@@ -308,7 +310,7 @@ pub(crate) fn collect_expr_first1(
     out: &mut FixedBitSet,
 ) {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty => {}
+        ExprKind::Empty | ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => {}
         ExprKind::Term(tid) => out.insert(tid.index()),
         ExprKind::Rule(r) => out.union_with(&rule_first1[r.index()]),
         ExprKind::Seq(items) => {
@@ -539,7 +541,10 @@ pub(crate) fn propagate_follow1_expr(
     follow1: &mut [FixedBitSet],
 ) -> bool {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty | ExprKind::Term(_) => false,
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => false,
+        ExprKind::And(body) | ExprKind::Not(body) => {
+            propagate_follow1_expr(hir, *body, after, term_bits, nullable, first1, follow1)
+        }
         ExprKind::Rule(callee) => union_changed(&mut follow1[callee.index()], after),
         ExprKind::Label { body, .. } => {
             propagate_follow1_expr(hir, *body, after, term_bits, nullable, first1, follow1)
@@ -640,7 +645,10 @@ fn compute_left_recursive_cycles(
 
 fn collect_left_corners(hir: &Hir, expr: ExprId, nullable: &FixedBitSet, out: &mut Vec<RuleId>) {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty | ExprKind::Term(_) => {}
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => {}
+        ExprKind::And(body) | ExprKind::Not(body) => {
+            collect_left_corners(hir, *body, nullable, out);
+        }
         ExprKind::Rule(callee) => out.push(*callee),
         ExprKind::Seq(items) => {
             for &item in items {

@@ -1,4 +1,4 @@
-use crate::arena::{Arena, ExprId, FieldId, FragmentId, OpRuleId, RuleId, TermId};
+use crate::arena::{Arena, ExprId, FieldId, FragmentId, ModeId, OpRuleId, RuleId, TermId};
 use crate::span::{SourceMap, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +44,90 @@ pub struct Terminal {
     pub priority: u32,
     pub channel: TokenChannel,
     pub anonymous: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountExpr {
+    #[default]
+    Zero,
+    Const(u32),
+    /// Count leading occurrences of `byte` in the matched slice (clamped to `>= 1`).
+    LeadingByte {
+        byte: u8,
+        min: u32,
+    },
+    /// `matched_len.saturating_sub(sub)`.
+    LenSub(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModeTransition {
+    #[default]
+    None,
+    Push {
+        mode: ModeId,
+        count: CountExpr,
+    },
+    Goto {
+        mode: ModeId,
+        count: Option<CountExpr>,
+    },
+    Pop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchTrim {
+    #[default]
+    None,
+    Keep(u32),
+    KeepCount,
+    Drop(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountGuard {
+    pub byte: u8,
+    pub split_excess: bool,
+    pub fallback_term: Option<TermId>,
+    pub fallback_channel: TokenChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LexAction {
+    pub transition: ModeTransition,
+    pub trim: MatchTrim,
+    pub bof_only: bool,
+    pub count_guard: Option<CountGuard>,
+}
+
+impl LexAction {
+    pub fn is_noop(&self) -> bool {
+        self.transition == ModeTransition::None
+            && self.trim == MatchTrim::None
+            && !self.bof_only
+            && self.count_guard.is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LexRule {
+    pub name: Option<String>,
+    pub display: String,
+    pub kind: TerminalKind,
+    pub priority: u32,
+    pub channel: TokenChannel,
+    pub emit_term: Option<TermId>,
+    pub action: LexAction,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct LexMode {
+    pub id: ModeId,
+    pub name: String,
+    pub eof_error: bool,
+    pub rules: Vec<LexRule>,
     pub span: Span,
 }
 
@@ -99,6 +183,9 @@ pub enum ExprKind {
         field: FieldId,
         body: ExprId,
     },
+    And(ExprId),
+    Not(ExprId),
+    Adjacent,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +269,7 @@ pub struct Hir {
     pub op_rules: Arena<OpRuleId, OpRule>,
     pub skip_terms: Vec<TermId>,
     pub trivia_terms: Vec<TermId>,
+    pub modes: Arena<ModeId, LexMode>,
 }
 
 impl Hir {
@@ -198,6 +286,7 @@ impl Hir {
             op_rules: Arena::new(),
             skip_terms: Vec::new(),
             trivia_terms: Vec::new(),
+            modes: Arena::new(),
         }
     }
 

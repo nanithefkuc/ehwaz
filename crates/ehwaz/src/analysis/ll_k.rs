@@ -224,6 +224,18 @@ impl<'a> LlCtx<'a> {
     fn collect_decisions(&mut self, owner: RuleId, expr: ExprId, tail: &[ContItem]) {
         match &self.hir.exprs[expr].kind {
             ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) => {}
+            ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => {
+                self.errors.push(
+                    Diagnostic::error(
+                        "E_ENGINE_UNSUPPORTED_FEATURE",
+                        "PEG lookahead predicates (`&`, `!`) and token adjacency (`~`) are only supported by the `packrat` engine",
+                    )
+                    .with_label(
+                        self.hir.exprs[expr].span,
+                        "unsupported in LL engine; use `--engine packrat`",
+                    ),
+                );
+            }
             ExprKind::Label { body, .. } => {
                 self.collect_decisions(owner, *body, tail);
             }
@@ -1141,7 +1153,7 @@ fn eval_op_rule_first_k(
 
 fn eval_expr_first_k(hir: &Hir, expr: ExprId, k: usize, rule_first_k: &[FirstKSet]) -> FirstKSet {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty => {
+        ExprKind::Empty | ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => {
             let mut s = BTreeSet::new();
             s.insert(Vec::new());
             s
@@ -1389,7 +1401,11 @@ fn propagate_follow_k_expr(
     follow_k: &mut [FirstKSet],
 ) -> bool {
     match &hir.exprs[expr].kind {
-        ExprKind::Empty | ExprKind::Term(_) => false,
+        ExprKind::Empty
+        | ExprKind::Term(_)
+        | ExprKind::And(_)
+        | ExprKind::Not(_)
+        | ExprKind::Adjacent => false,
         ExprKind::Rule(callee) => insert_all_changed(&mut follow_k[callee.index()], after),
         ExprKind::Label { body, .. } => {
             propagate_follow_k_expr(hir, *body, after, k, first_k, follow_k)
