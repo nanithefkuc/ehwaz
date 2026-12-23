@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use fixedbitset::FixedBitSet;
 
-use crate::arena::{Idx, NodeKindId, OpRuleId, RuleId};
+use crate::arena::{FieldId, Idx, NodeKindId, OpRuleId, RuleId, TermId};
 use crate::emit::symbols::{Language, string_literal};
 use crate::plan::{CompiledGrammar, PackratOp, PackratPlan, PackratPrattPlan, PrattLedKind};
 
@@ -15,12 +15,38 @@ struct PackratFirst1 {
     rule_first1: Vec<FixedBitSet>,
     pratt_nullable: Vec<bool>,
     pratt_first1: Vec<FixedBitSet>,
+    rule_follow1: Vec<FixedBitSet>,
+    pratt_follow1: Vec<FixedBitSet>,
     start_called: bool,
+}
+
+fn union_first_into_follow(dst: &mut FixedBitSet, first: &FixedBitSet) -> bool {
+    let mut changed = false;
+    for t in first.ones() {
+        if t < dst.len() && !dst.contains(t) {
+            dst.insert(t);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn union_follow_into_follow(dst: &mut FixedBitSet, src: &FixedBitSet) -> bool {
+    if dst.is_superset(src) {
+        return false;
+    }
+    dst.union_with(src);
+    true
+}
+
+fn follow_disjoint_from_first(first: &FixedBitSet, follow: &FixedBitSet) -> bool {
+    first.ones().all(|t| !follow.contains(t))
 }
 
 impl PackratFirst1 {
     fn compute(compiled: &CompiledGrammar, plan: &PackratPlan) -> Self {
         let num_terms = compiled.lex.terminals.len();
+        let follow_bits = num_terms + 1;
         let num_rules = plan.rules.len();
         let num_pratt = plan.pratt.len();
 
@@ -30,6 +56,8 @@ impl PackratFirst1 {
             rule_first1: vec![FixedBitSet::with_capacity(num_terms); num_rules],
             pratt_nullable: vec![false; num_pratt],
             pratt_first1: vec![FixedBitSet::with_capacity(num_terms); num_pratt],
+            rule_follow1: vec![FixedBitSet::with_capacity(follow_bits); num_rules],
+            pratt_follow1: vec![FixedBitSet::with_capacity(follow_bits); num_pratt],
             start_called: is_rule_called(plan, plan.start),
         };
 
@@ -78,7 +106,121 @@ impl PackratFirst1 {
             }
         }
 
+        if plan.start.index() < num_rules {
+            this.rule_follow1[plan.start.index()].insert(num_terms);
+        }
+
+        loop {
+            let mut changed = false;
+
+            for (rid, rule_opt) in plan.rules.iter() {
+                let Some(rp) = rule_opt else {
+                    continue;
+                };
+                let exit_follow = this.rule_follow1[rid.index()].clone();
+                changed |= this.propagate_follow_ops(&rp.body, &exit_follow);
+            }
+
+            for (op_id, pratt) in plan.pratt.iter() {
+                let i = op_id.index();
+                let mut pratt_exit = this.pratt_follow1[i].clone();
+                for led in &pratt.led {
+                    let (_, lf) = this.ops_info(&led.op_ops);
+                    union_first_into_follow(&mut pratt_exit, &lf);
+                }
+                changed |= union_follow_into_follow(&mut this.pratt_follow1[i], &pratt_exit);
+
+                let mut self_start_follow = FixedBitSet::with_capacity(follow_bits);
+                union_first_into_follow(&mut self_start_follow, &this.pratt_first1[i]);
+                if this.pratt_nullable[i] {
+                    self_start_follow.union_with(&pratt_exit);
+                }
+
+                for atom in &pratt.atoms {
+                    changed |= this.propagate_follow_ops(&atom.ops, &pratt_exit);
+                }
+                for pref in &pratt.prefix {
+                    changed |= this.propagate_follow_ops(&pref.head_ops, &self_start_follow);
+                }
+                for led in &pratt.led {
+                    match led.kind {
+                        PrattLedKind::Postfix => {
+                            changed |= this.propagate_follow_ops(&led.op_ops, &pratt_exit);
+                        }
+                        PrattLedKind::Binary => {
+                            changed |= this.propagate_follow_ops(&led.op_ops, &self_start_follow);
+                        }
+                        PrattLedKind::Ternary => {
+                            changed |= this.propagate_follow_ops(&led.op_ops, &self_start_follow);
+                            let (sn, sf) = this.ops_info(&led.second_ops);
+                            let mut mid_follow = FixedBitSet::with_capacity(follow_bits);
+                            union_first_into_follow(&mut mid_follow, &sf);
+                            if sn {
+                                mid_follow.union_with(&self_start_follow);
+                            }
+                            changed |=
+                                union_follow_into_follow(&mut this.pratt_follow1[i], &mid_follow);
+                            changed |=
+                                this.propagate_follow_ops(&led.second_ops, &self_start_follow);
+                        }
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
         this
+    }
+
+    fn propagate_follow_ops(&mut self, ops: &[PackratOp], exit_follow: &FixedBitSet) -> bool {
+        let mut changed = false;
+        let mut cur_follow = exit_follow.clone();
+        for op in ops.iter().rev() {
+            match op {
+                PackratOp::Call(rid) => {
+                    let i = rid.index();
+                    if i < self.rule_follow1.len() {
+                        changed |= union_follow_into_follow(&mut self.rule_follow1[i], &cur_follow);
+                    }
+                }
+                PackratOp::Pratt(op_id) => {
+                    let i = op_id.index();
+                    if i < self.pratt_follow1.len() {
+                        changed |=
+                            union_follow_into_follow(&mut self.pratt_follow1[i], &cur_follow);
+                    }
+                }
+                PackratOp::TagField { body, .. } | PackratOp::Optional(body) => {
+                    changed |= self.propagate_follow_ops(body, &cur_follow);
+                }
+                PackratOp::OrderedChoice(arms) => {
+                    for arm in arms {
+                        changed |= self.propagate_follow_ops(arm, &cur_follow);
+                    }
+                }
+                PackratOp::Repeat { max, body, .. } => {
+                    let mut body_follow = cur_follow.clone();
+                    if max.is_none_or(|m| m > 1) {
+                        let (_, bf) = self.ops_info(body);
+                        union_first_into_follow(&mut body_follow, &bf);
+                    }
+                    changed |= self.propagate_follow_ops(body, &body_follow);
+                }
+                PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => {}
+            }
+
+            let (on, of) = self.op_info(op);
+            if on {
+                union_first_into_follow(&mut cur_follow, &of);
+            } else {
+                cur_follow.clear();
+                union_first_into_follow(&mut cur_follow, &of);
+            }
+        }
+        changed
     }
 
     fn ops_info(&self, ops: &[PackratOp]) -> (bool, FixedBitSet) {
@@ -148,6 +290,628 @@ impl PackratFirst1 {
                         .unwrap_or_else(|| FixedBitSet::with_capacity(self.num_terms)),
                 )
             }
+        }
+    }
+}
+
+struct PackratMemoPlan {
+    rule_memo: Vec<bool>,
+    pratt_memo: Vec<bool>,
+    any_memo: bool,
+}
+
+fn single_expect_op(ops: &[PackratOp]) -> Option<(TermId, Option<FieldId>)> {
+    match ops {
+        [PackratOp::Expect(tid)] => Some((*tid, None)),
+        [PackratOp::TagField { field, body }] => match body.as_slice() {
+            [PackratOp::Expect(tid)] => Some((*tid, (!field.is_none()).then_some(*field))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_single_wrapped_node(body: &[PackratOp]) -> bool {
+    if body.len() < 2 || !matches!(body.first(), Some(PackratOp::StartNode(_))) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, op) in body.iter().enumerate() {
+        match op {
+            PackratOp::StartNode(_) => depth += 1,
+            PackratOp::FinishNode => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1 == body.len();
+                }
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn seed_targets_in_ops(ops: &[PackratOp], rule_seeds: &mut [bool], pratt_seeds: &mut [bool]) {
+    for op in ops {
+        match op {
+            PackratOp::Call(rid) => {
+                if let Some(slot) = rule_seeds.get_mut(rid.index()) {
+                    *slot = true;
+                }
+            }
+            PackratOp::Pratt(op_id) => {
+                if let Some(slot) = pratt_seeds.get_mut(op_id.index()) {
+                    *slot = true;
+                }
+            }
+            PackratOp::TagField { body, .. }
+            | PackratOp::Optional(body)
+            | PackratOp::Repeat { body, .. } => {
+                seed_targets_in_ops(body, rule_seeds, pratt_seeds);
+            }
+            PackratOp::OrderedChoice(arms) => {
+                for arm in arms {
+                    seed_targets_in_ops(arm, rule_seeds, pratt_seeds);
+                }
+            }
+            PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => {}
+        }
+    }
+}
+
+fn scan_backtrack_sites(
+    ops: &[PackratOp],
+    exit_follow: &FixedBitSet,
+    first1: &PackratFirst1,
+    enclosing_rule: Option<RuleId>,
+    enclosing_pratt: Option<OpRuleId>,
+    rule_seeds: &mut [bool],
+    pratt_seeds: &mut [bool],
+) {
+    let mut after_follows: Vec<FixedBitSet> =
+        vec![FixedBitSet::with_capacity(exit_follow.len()); ops.len()];
+    let mut cur_follow = exit_follow.clone();
+    let mut tail_nullable = true;
+    let mut tail_nulls = vec![false; ops.len()];
+    for i in (0..ops.len()).rev() {
+        after_follows[i] = cur_follow.clone();
+        tail_nulls[i] = tail_nullable;
+        let (on, of) = first1.op_info(&ops[i]);
+        if on {
+            union_first_into_follow(&mut cur_follow, &of);
+        } else {
+            cur_follow.clear();
+            union_first_into_follow(&mut cur_follow, &of);
+            tail_nullable = false;
+        }
+    }
+
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            PackratOp::TagField { body, .. } => {
+                scan_backtrack_sites(
+                    body,
+                    &after_follows[i],
+                    first1,
+                    enclosing_rule,
+                    enclosing_pratt,
+                    rule_seeds,
+                    pratt_seeds,
+                );
+            }
+            PackratOp::OrderedChoice(arms) => {
+                if arms.len() >= 2 {
+                    let arm_infos: Vec<(bool, FixedBitSet)> =
+                        arms.iter().map(|arm| first1.ops_info(arm)).collect();
+                    let can_dispatch = first1.num_terms > 0
+                        && arm_infos
+                            .iter()
+                            .all(|(null, f)| !null && f.count_ones(..) > 0);
+                    if can_dispatch {
+                        let firsts: Vec<FixedBitSet> =
+                            arm_infos.into_iter().map(|(_, f)| f).collect();
+                        let (groups, _) = group_arms_by_first1(&firsts, first1.num_terms);
+                        for arm_list in groups.keys() {
+                            if arm_list.len() >= 2 {
+                                for &ai in arm_list {
+                                    seed_targets_in_ops(&arms[ai], rule_seeds, pratt_seeds);
+                                }
+                            }
+                        }
+                    } else {
+                        for arm in arms {
+                            seed_targets_in_ops(arm, rule_seeds, pratt_seeds);
+                        }
+                    }
+                }
+                for arm in arms {
+                    scan_backtrack_sites(
+                        arm,
+                        &after_follows[i],
+                        first1,
+                        enclosing_rule,
+                        enclosing_pratt,
+                        rule_seeds,
+                        pratt_seeds,
+                    );
+                }
+            }
+            PackratOp::Optional(body) => {
+                let (b_null, b_first) = first1.ops_info(body);
+                if b_null || !follow_disjoint_from_first(&b_first, &after_follows[i]) {
+                    seed_targets_in_ops(body, rule_seeds, pratt_seeds);
+                    seed_targets_in_ops(&ops[i + 1..], rule_seeds, pratt_seeds);
+                    if tail_nulls[i] {
+                        if let Some(rid) = enclosing_rule {
+                            rule_seeds[rid.index()] = true;
+                        }
+                        if let Some(op_id) = enclosing_pratt {
+                            pratt_seeds[op_id.index()] = true;
+                        }
+                    }
+                }
+                scan_backtrack_sites(
+                    body,
+                    &after_follows[i],
+                    first1,
+                    enclosing_rule,
+                    enclosing_pratt,
+                    rule_seeds,
+                    pratt_seeds,
+                );
+            }
+            PackratOp::Repeat { min, max, body } => {
+                if max.is_none_or(|m| m > *min) {
+                    let (b_null, b_first) = first1.ops_info(body);
+                    if b_null || !follow_disjoint_from_first(&b_first, &after_follows[i]) {
+                        seed_targets_in_ops(body, rule_seeds, pratt_seeds);
+                        seed_targets_in_ops(&ops[i + 1..], rule_seeds, pratt_seeds);
+                        if tail_nulls[i] {
+                            if let Some(rid) = enclosing_rule {
+                                rule_seeds[rid.index()] = true;
+                            }
+                            if let Some(op_id) = enclosing_pratt {
+                                pratt_seeds[op_id.index()] = true;
+                            }
+                        }
+                    }
+                }
+                let mut body_follow = after_follows[i].clone();
+                if max.is_none_or(|m| m > 1) {
+                    let (_, bf) = first1.ops_info(body);
+                    union_first_into_follow(&mut body_follow, &bf);
+                }
+                scan_backtrack_sites(
+                    body,
+                    &body_follow,
+                    first1,
+                    enclosing_rule,
+                    enclosing_pratt,
+                    rule_seeds,
+                    pratt_seeds,
+                );
+            }
+            PackratOp::StartNode(_)
+            | PackratOp::FinishNode
+            | PackratOp::Expect(_)
+            | PackratOp::Call(_)
+            | PackratOp::Pratt(_) => {}
+        }
+    }
+}
+
+fn ops_are_fixed_length(ops: &[PackratOp]) -> bool {
+    ops.iter().all(|op| match op {
+        PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => true,
+        PackratOp::TagField { body, .. } => ops_are_fixed_length(body),
+        PackratOp::Call(_)
+        | PackratOp::OrderedChoice(_)
+        | PackratOp::Optional(_)
+        | PackratOp::Repeat { .. }
+        | PackratOp::Pratt(_) => false,
+    })
+}
+
+fn collect_rule_call_sites(
+    ops: &[PackratOp],
+    caller: Option<RuleId>,
+    fixed_offset_ok: bool,
+    in_repeat: bool,
+    call_count: &mut [usize],
+    sole_fixed_caller: &mut [Option<RuleId>],
+) {
+    let mut cur_fixed = fixed_offset_ok;
+    for op in ops {
+        match op {
+            PackratOp::StartNode(_) | PackratOp::FinishNode | PackratOp::Expect(_) => {}
+            PackratOp::TagField { body, .. } => {
+                collect_rule_call_sites(
+                    body,
+                    caller,
+                    cur_fixed,
+                    in_repeat,
+                    call_count,
+                    sole_fixed_caller,
+                );
+                cur_fixed &= ops_are_fixed_length(body);
+            }
+            PackratOp::Call(target) => {
+                let ti = target.index();
+                if ti < call_count.len() {
+                    call_count[ti] += 1;
+                    if call_count[ti] == 1
+                        && cur_fixed
+                        && !in_repeat
+                        && let Some(c) = caller
+                        && c != *target
+                    {
+                        sole_fixed_caller[ti] = Some(c);
+                    } else {
+                        sole_fixed_caller[ti] = None;
+                    }
+                }
+                cur_fixed = false;
+            }
+            PackratOp::OrderedChoice(arms) => {
+                for arm in arms {
+                    collect_rule_call_sites(
+                        arm,
+                        caller,
+                        cur_fixed,
+                        in_repeat,
+                        call_count,
+                        sole_fixed_caller,
+                    );
+                }
+                cur_fixed = false;
+            }
+            PackratOp::Optional(body) => {
+                collect_rule_call_sites(
+                    body,
+                    caller,
+                    cur_fixed,
+                    in_repeat,
+                    call_count,
+                    sole_fixed_caller,
+                );
+                cur_fixed = false;
+            }
+            PackratOp::Repeat { body, .. } => {
+                collect_rule_call_sites(body, caller, false, true, call_count, sole_fixed_caller);
+                cur_fixed = false;
+            }
+            PackratOp::Pratt(_) => {
+                cur_fixed = false;
+            }
+        }
+    }
+}
+
+impl PackratMemoPlan {
+    fn compute(plan: &PackratPlan, first1: &PackratFirst1) -> Self {
+        let num_rules = plan.rules.len();
+        let num_pratt = plan.pratt.len();
+        let follow_bits = first1.num_terms + 1;
+        let mut rule_memo = vec![false; num_rules];
+        let mut pratt_memo = vec![false; num_pratt];
+
+        for (rid, rule_opt) in plan.rules.iter() {
+            let Some(rp) = rule_opt else {
+                continue;
+            };
+            scan_backtrack_sites(
+                &rp.body,
+                &first1.rule_follow1[rid.index()],
+                first1,
+                Some(rid),
+                None,
+                &mut rule_memo,
+                &mut pratt_memo,
+            );
+        }
+
+        for (op_id, pratt) in plan.pratt.iter() {
+            let i = op_id.index();
+            let pratt_exit = &first1.pratt_follow1[i];
+            let mut self_start_follow = FixedBitSet::with_capacity(follow_bits);
+            union_first_into_follow(&mut self_start_follow, &first1.pratt_first1[i]);
+            if first1.pratt_nullable[i] {
+                self_start_follow.union_with(pratt_exit);
+            }
+
+            // NUD overlap check
+            let total_nud = pratt.prefix.len() + pratt.atoms.len();
+            if total_nud >= 2 {
+                let mut nud_infos = Vec::with_capacity(total_nud);
+                for p in &pratt.prefix {
+                    nud_infos.push(first1.ops_info(&p.head_ops));
+                }
+                for a in &pratt.atoms {
+                    nud_infos.push(first1.ops_info(&a.ops));
+                }
+                let can_dispatch_nud = first1.num_terms > 0
+                    && nud_infos.iter().all(|(n, f)| !n && f.count_ones(..) > 0);
+                let mut seed_nud_arm = |arm_idx: usize| {
+                    if arm_idx < pratt.prefix.len() {
+                        seed_targets_in_ops(
+                            &pratt.prefix[arm_idx].head_ops,
+                            &mut rule_memo,
+                            &mut pratt_memo,
+                        );
+                        pratt_memo[i] = true;
+                    } else {
+                        seed_targets_in_ops(
+                            &pratt.atoms[arm_idx - pratt.prefix.len()].ops,
+                            &mut rule_memo,
+                            &mut pratt_memo,
+                        );
+                    }
+                };
+                if can_dispatch_nud {
+                    let firsts: Vec<FixedBitSet> = nud_infos.into_iter().map(|(_, f)| f).collect();
+                    let (groups, _) = group_arms_by_first1(&firsts, first1.num_terms);
+                    for arm_list in groups.keys() {
+                        if arm_list.len() >= 2 {
+                            for &ai in arm_list {
+                                seed_nud_arm(ai);
+                            }
+                        }
+                    }
+                } else {
+                    for ai in 0..total_nud {
+                        seed_nud_arm(ai);
+                    }
+                }
+            }
+
+            // LED backtrack check: any Binary/Ternary led, multi-op Postfix led,
+            // overlapping LED FIRST_1, or undispatched LED can roll back and re-enter
+            // `parse_pratt_i` on valid or invalid inputs.
+            if !pratt.led.is_empty() {
+                let led_infos: Vec<(bool, FixedBitSet)> = pratt
+                    .led
+                    .iter()
+                    .map(|l| first1.ops_info(&l.op_ops))
+                    .collect();
+                let can_dispatch_led = first1.num_terms > 0
+                    && led_infos.iter().all(|(n, f)| !n && f.count_ones(..) > 0);
+                let led_overlap = if can_dispatch_led {
+                    let firsts: Vec<FixedBitSet> = led_infos.into_iter().map(|(_, f)| f).collect();
+                    let (groups, _) = group_arms_by_first1(&firsts, first1.num_terms);
+                    groups.keys().any(|list| list.len() >= 2)
+                } else {
+                    true
+                };
+                let has_backtracking_led = led_overlap
+                    || pratt.led.iter().any(|l| {
+                        !matches!(l.kind, PrattLedKind::Postfix)
+                            || single_expect_op(&l.op_ops).is_none()
+                    });
+                if has_backtracking_led {
+                    pratt_memo[i] = true;
+                    for led in &pratt.led {
+                        seed_targets_in_ops(&led.op_ops, &mut rule_memo, &mut pratt_memo);
+                        seed_targets_in_ops(&led.second_ops, &mut rule_memo, &mut pratt_memo);
+                    }
+                }
+            }
+
+            // Scan nested constructs inside atoms/prefix/led
+            for atom in &pratt.atoms {
+                scan_backtrack_sites(
+                    &atom.ops,
+                    pratt_exit,
+                    first1,
+                    None,
+                    Some(op_id),
+                    &mut rule_memo,
+                    &mut pratt_memo,
+                );
+            }
+            for pref in &pratt.prefix {
+                scan_backtrack_sites(
+                    &pref.head_ops,
+                    &self_start_follow,
+                    first1,
+                    None,
+                    Some(op_id),
+                    &mut rule_memo,
+                    &mut pratt_memo,
+                );
+            }
+            for led in &pratt.led {
+                match led.kind {
+                    PrattLedKind::Postfix => {
+                        scan_backtrack_sites(
+                            &led.op_ops,
+                            pratt_exit,
+                            first1,
+                            None,
+                            Some(op_id),
+                            &mut rule_memo,
+                            &mut pratt_memo,
+                        );
+                    }
+                    PrattLedKind::Binary => {
+                        scan_backtrack_sites(
+                            &led.op_ops,
+                            &self_start_follow,
+                            first1,
+                            None,
+                            Some(op_id),
+                            &mut rule_memo,
+                            &mut pratt_memo,
+                        );
+                    }
+                    PrattLedKind::Ternary => {
+                        scan_backtrack_sites(
+                            &led.op_ops,
+                            &self_start_follow,
+                            first1,
+                            None,
+                            Some(op_id),
+                            &mut rule_memo,
+                            &mut pratt_memo,
+                        );
+                        scan_backtrack_sites(
+                            &led.second_ops,
+                            &self_start_follow,
+                            first1,
+                            None,
+                            Some(op_id),
+                            &mut rule_memo,
+                            &mut pratt_memo,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Transitive closure: any rule or Pratt reachable from a backtrack-reentrant
+        // target is itself reachable during backtracking.
+        loop {
+            let mut changed = false;
+            for (rid, rule_opt) in plan.rules.iter() {
+                if !rule_memo[rid.index()] {
+                    continue;
+                }
+                let Some(rp) = rule_opt else {
+                    continue;
+                };
+                let mut r_tmp = rule_memo.clone();
+                let mut p_tmp = pratt_memo.clone();
+                seed_targets_in_ops(&rp.body, &mut r_tmp, &mut p_tmp);
+                if r_tmp != rule_memo || p_tmp != pratt_memo {
+                    rule_memo = r_tmp;
+                    pratt_memo = p_tmp;
+                    changed = true;
+                }
+            }
+            for (op_id, pratt) in plan.pratt.iter() {
+                if !pratt_memo[op_id.index()] {
+                    continue;
+                }
+                let mut r_tmp = rule_memo.clone();
+                let mut p_tmp = pratt_memo.clone();
+                for atom in &pratt.atoms {
+                    seed_targets_in_ops(&atom.ops, &mut r_tmp, &mut p_tmp);
+                }
+                for pref in &pratt.prefix {
+                    seed_targets_in_ops(&pref.head_ops, &mut r_tmp, &mut p_tmp);
+                }
+                for led in &pratt.led {
+                    seed_targets_in_ops(&led.op_ops, &mut r_tmp, &mut p_tmp);
+                    seed_targets_in_ops(&led.second_ops, &mut r_tmp, &mut p_tmp);
+                }
+                if r_tmp != rule_memo || p_tmp != pratt_memo {
+                    rule_memo = r_tmp;
+                    pratt_memo = p_tmp;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Top-level start rule cannot be re-entered if nothing calls it.
+        if !first1.start_called && plan.start.index() < num_rules {
+            rule_memo[plan.start.index()] = false;
+        }
+
+        // Bare-Pratt wrapper rules (`[PackratOp::Pratt(op_id)]`) delegate straight to
+        // `parse_pratt_{op_idx}(0)` which carries its own memoization.
+        for (rid, rule_opt) in plan.rules.iter() {
+            if let Some(rp) = rule_opt
+                && matches!(rp.body.as_slice(), [PackratOp::Pratt(_)])
+            {
+                rule_memo[rid.index()] = false;
+            }
+        }
+
+        // Single-caller fixed-offset dominator pruning: if a rule `r` is only ever called
+        // from a single static call site at a fixed token offset inside a memoized normal
+        // rule `caller` (and not inside a Repeat), `caller`'s memo entry uniquely dominates
+        // every invocation of `r`.
+        let mut call_count = vec![0usize; num_rules];
+        let mut sole_fixed_caller = vec![None; num_rules];
+        if plan.start.index() < num_rules {
+            call_count[plan.start.index()] += 1;
+        }
+        for (rid, rule_opt) in plan.rules.iter() {
+            if let Some(rp) = rule_opt {
+                collect_rule_call_sites(
+                    &rp.body,
+                    Some(rid),
+                    true,
+                    false,
+                    &mut call_count,
+                    &mut sole_fixed_caller,
+                );
+            }
+        }
+        for (_, pratt) in plan.pratt.iter() {
+            for atom in &pratt.atoms {
+                collect_rule_call_sites(
+                    &atom.ops,
+                    None,
+                    false,
+                    false,
+                    &mut call_count,
+                    &mut sole_fixed_caller,
+                );
+            }
+            for pref in &pratt.prefix {
+                collect_rule_call_sites(
+                    &pref.head_ops,
+                    None,
+                    false,
+                    false,
+                    &mut call_count,
+                    &mut sole_fixed_caller,
+                );
+            }
+            for led in &pratt.led {
+                collect_rule_call_sites(
+                    &led.op_ops,
+                    None,
+                    false,
+                    true,
+                    &mut call_count,
+                    &mut sole_fixed_caller,
+                );
+                collect_rule_call_sites(
+                    &led.second_ops,
+                    None,
+                    false,
+                    true,
+                    &mut call_count,
+                    &mut sole_fixed_caller,
+                );
+            }
+        }
+
+        let mut pinned = vec![false; num_rules];
+        for r in 0..num_rules {
+            if rule_memo[r]
+                && !pinned[r]
+                && call_count[r] == 1
+                && let Some(caller) = sole_fixed_caller[r]
+                && rule_memo[caller.index()]
+            {
+                rule_memo[r] = false;
+                pinned[caller.index()] = true;
+            }
+        }
+
+        let any_memo = rule_memo.iter().any(|&b| b) || pratt_memo.iter().any(|&b| b);
+        Self {
+            rule_memo,
+            pratt_memo,
+            any_memo,
         }
     }
 }
@@ -249,6 +1013,8 @@ pub(super) fn emit_packrat_parser(
     names: &RustNames,
 ) {
     let first1 = PackratFirst1::compute(compiled, plan);
+    let memo_plan = PackratMemoPlan::compute(plan, &first1);
+    let any_memo = memo_plan.any_memo;
     let eof_var = &names.eof_variant;
     let err_nk = &names.node_kind_variants[0];
     let none_fld = &names.field_none_variant;
@@ -285,11 +1051,12 @@ mod packrat_rt {{
         out.push_str(&string_literal(Language::Rust, &rule.name));
     }
     writeln!(out, "];").ok();
+    writeln!(out, "    const HAS_TRIVIA: bool = {has_trivia};").ok();
 
-    writeln!(
-        out,
-        "    const HAS_TRIVIA: bool = {has_trivia};
-    const MEMO_POS_BITS: u32 = 29;
+    if any_memo {
+        writeln!(
+            out,
+            "    const MEMO_POS_BITS: u32 = 29;
     const MEMO_POS_MASK: u32 = (1 << MEMO_POS_BITS) - 1;
     const TAG_EMPTY: u32 = 0;
     const TAG_FAIL: u32 = 1 << MEMO_POS_BITS;
@@ -371,11 +1138,19 @@ mod packrat_rt {{
     }}
 
     impl MemoTable {{
-        fn with_token_hint(token_count: usize) -> Self {{
-            let cap = token_count.next_power_of_two().clamp(64, 1 << 18);
+        #[inline]
+        fn empty() -> Self {{
             Self {{
-                slots: vec![MemoSlot::EMPTY; cap],
+                slots: Vec::new(),
                 len: 0,
+            }}
+        }}
+
+        fn init_with_token_hint(&mut self, token_count: usize) {{
+            if self.slots.is_empty() {{
+                let cap = token_count.next_power_of_two().clamp(64, 1 << 18);
+                self.slots = vec![MemoSlot::EMPTY; cap];
+                self.len = 0;
             }}
         }}
 
@@ -441,7 +1216,7 @@ mod packrat_rt {{
         }}
     }}
 
-    #[inline]
+    #[inline(always)]
     fn memo_rule_key(rule_id: u32, pos: usize) -> Option<u64> {{
         if rule_id >= (1 << 23) || pos > MEMO_POS_MASK as usize {{
             return None;
@@ -449,15 +1224,45 @@ mod packrat_rt {{
         Some(((rule_id as u64) << 40) | (pos as u64))
     }}
 
-    #[inline]
+    #[inline(always)]
     fn memo_pratt_key(op_id: u32, min_bp: u8, pos: usize) -> Option<u64> {{
         if op_id >= (1 << 23) || pos > MEMO_POS_MASK as usize {{
             return None;
         }}
         Some((1u64 << 63) | ((op_id as u64) << 40) | ((min_bp as u64) << 32) | (pos as u64))
-    }}
+    }}"
+        )
+        .ok();
+    }
 
-    struct SavedFurthest {{
+    let memo_fields_init = if any_memo {
+        "                backtracked: false,
+                memo: MemoTable::empty(),
+                memo_edges: Vec::new(),
+                memo_spans: Vec::new(),"
+    } else {
+        ""
+    };
+    let memo_fields_init_12 = if any_memo {
+        "            backtracked: false,
+            memo: MemoTable::empty(),
+            memo_edges: Vec::new(),
+            memo_spans: Vec::new(),"
+    } else {
+        ""
+    };
+    let memo_fields_decl = if any_memo {
+        "        backtracked: bool,
+        memo: MemoTable,
+        memo_edges: Vec<Edge>,
+        memo_spans: Vec<(u32, u32)>,"
+    } else {
+        ""
+    };
+
+    writeln!(
+        out,
+        "    struct SavedFurthest {{
         pos: usize,
         expected: Vec<u16>,
         rules: Vec<u32>,
@@ -466,39 +1271,44 @@ mod packrat_rt {{
     }}
 
     fn extract_non_trivia(tokens: &[Token], trivia_mask: &[bool]) -> Vec<u32> {{
-        let mut non_trivia = Vec::with_capacity(tokens.len());
+        let mut non_trivia = Vec::with_capacity(trivia_mask.len() + 1);
         for (i, &is_t) in trivia_mask.iter().enumerate() {{
             if !is_t {{
                 non_trivia.push(i as u32);
             }}
         }}
+        non_trivia.push((tokens.len() - 1) as u32);
         non_trivia
     }}
 
     pub(super) fn parse_impl<'src>(source: &'src str) -> Result<Parsed<'src>, ParseError> {{
-        let (tokens, trivia_mask) = Lexer::tokenize(source)?;
+        let (tokens, trivia_mask) = Lexer::tokenize_with_sentinels::<1>(source)?;
         let non_trivia = if HAS_TRIVIA {{
             extract_non_trivia(&tokens, &trivia_mask)
         }} else {{
             Vec::new()
         }};
         let token_count = if HAS_TRIVIA {{
-            non_trivia.len()
+            non_trivia.len() - 1
         }} else {{
-            tokens.len()
+            tokens.len() - 1
+        }};
+        let init_cur = if HAS_TRIVIA {{
+            tokens[non_trivia[0] as usize].kind
+        }} else {{
+            tokens[0].kind
         }};
         let (tokens, trivia_mask) = {{
             let mut parser = PackratParser::<'src, '_, false, false> {{
                 source,
                 non_trivia: &non_trivia,
                 token_count,
-                builder: TreeBuilder::new(source, tokens, trivia_mask),
+                builder: TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1),
                 pos: 0,
+                cur: init_cur,
                 speculative_depth: 0,
                 rule_stack: Vec::new(),
-                memo: MemoTable::with_token_hint(token_count),
-                memo_edges: Vec::new(),
-                memo_spans: Vec::new(),
+{memo_fields_init}
                 furthest_pos: 0,
                 furthest_expected: Vec::new(),
                 furthest_rules: Vec::new(),
@@ -519,13 +1329,12 @@ mod packrat_rt {{
             source,
             non_trivia: &non_trivia,
             token_count,
-            builder: TreeBuilder::new(source, tokens, trivia_mask),
+            builder: TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1),
             pos: 0,
+            cur: init_cur,
             speculative_depth: 0,
             rule_stack: Vec::new(),
-            memo: MemoTable::with_token_hint(token_count),
-            memo_edges: Vec::new(),
-            memo_spans: Vec::new(),
+{memo_fields_init_12}
             furthest_pos: 0,
             furthest_expected: Vec::new(),
             furthest_rules: Vec::new(),
@@ -543,28 +1352,32 @@ mod packrat_rt {{
         options: RecoveryOptions,
     ) -> ParseReport<'src> {{
         let (tokens, trivia_mask, errors) =
-            Lexer::tokenize_recovering(source, options.max_errors);
+            Lexer::tokenize_recovering_with_sentinels::<1>(source, options.max_errors);
         let non_trivia = if HAS_TRIVIA {{
             extract_non_trivia(&tokens, &trivia_mask)
         }} else {{
             Vec::new()
         }};
         let token_count = if HAS_TRIVIA {{
-            non_trivia.len()
+            non_trivia.len() - 1
         }} else {{
-            tokens.len()
+            tokens.len() - 1
+        }};
+        let init_cur = if HAS_TRIVIA {{
+            tokens[non_trivia[0] as usize].kind
+        }} else {{
+            tokens[0].kind
         }};
         let mut parser = PackratParser::<'src, '_, true, true> {{
             source,
             non_trivia: &non_trivia,
             token_count,
-            builder: TreeBuilder::new(source, tokens, trivia_mask),
+            builder: TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1),
             pos: 0,
+            cur: init_cur,
             speculative_depth: 0,
             rule_stack: Vec::new(),
-            memo: MemoTable::with_token_hint(token_count),
-            memo_edges: Vec::new(),
-            memo_spans: Vec::new(),
+{memo_fields_init_12}
             furthest_pos: 0,
             furthest_expected: Vec::new(),
             furthest_rules: Vec::new(),
@@ -596,11 +1409,10 @@ mod packrat_rt {{
         token_count: usize,
         builder: TreeBuilder<'src>,
         pos: usize,
+        cur: TokenKind,
         speculative_depth: usize,
         rule_stack: Vec<u32>,
-        memo: MemoTable,
-        memo_edges: Vec<Edge>,
-        memo_spans: Vec<(u32, u32)>,
+{memo_fields_decl}
         furthest_pos: usize,
         furthest_expected: Vec<u16>,
         furthest_rules: Vec<u32>,
@@ -623,11 +1435,49 @@ mod packrat_rt {{
         }}
 
         #[inline(always)]
-        fn peek0(&self) -> TokenKind {{
-            if self.pos < self.token_count {{
-                self.builder.token(self.tok_idx(self.pos)).kind
-            }} else {{
-                TokenKind::{eof_var}
+        fn load_cur(&self, pos: usize) -> TokenKind {{
+            self.builder.token(self.tok_idx(pos)).kind
+        }}
+
+        #[inline(always)]
+        fn set_pos(&mut self, pos: usize) {{
+            self.pos = pos;
+            self.cur = self.load_cur(pos);
+        }}
+
+        #[inline(always)]
+        fn bump_known(&mut self, field: FieldId) {{
+            let pos = self.pos;
+            self.builder.push_token(self.tok_idx(pos), field);
+            let next = pos + 1;
+            self.pos = next;
+            self.cur = self.load_cur(next);
+        }}
+
+        #[inline(always)]
+        fn rollback(&mut self, saved_pos: usize, saved_mark: u32) {{
+            self.set_pos(saved_pos);
+            self.builder.truncate_pending(saved_mark);
+        }}"
+    )
+    .ok();
+
+    if any_memo {
+        writeln!(
+            out,
+            "        #[cold]
+        #[inline(never)]
+        fn activate_memo(&mut self) {{
+            self.backtracked = true;
+            self.memo.init_with_token_hint(self.token_count);
+        }}
+
+        #[inline(always)]
+        fn rollback_speculative(&mut self, saved_pos: usize, saved_mark: u32) {{
+            self.set_pos(saved_pos);
+            self.builder.truncate_pending(saved_mark);
+            if !self.backtracked {{
+                self.activate_memo();
             }}
         }}
 
@@ -641,11 +1491,11 @@ mod packrat_rt {{
             match hit {{
                 MemoResult::Fail => false,
                 MemoResult::MatchEmpty {{ end_pos }} => {{
-                    self.pos = end_pos as usize;
+                    self.set_pos(end_pos as usize);
                     true
                 }}
                 MemoResult::MatchOneNone {{ end_pos, child }} => {{
-                    self.pos = end_pos as usize;
+                    self.set_pos(end_pos as usize);
                     self.builder.push_edge(Edge {{
                         child,
                         field: FieldId::{none_fld},
@@ -653,7 +1503,7 @@ mod packrat_rt {{
                     true
                 }}
                 MemoResult::MatchSpan {{ end_pos, span_idx }} => {{
-                    self.pos = end_pos as usize;
+                    self.set_pos(end_pos as usize);
                     let (start, len) = self.memo_spans[span_idx as usize];
                     let s = start as usize;
                     let e = s + len as usize;
@@ -689,14 +1539,26 @@ mod packrat_rt {{
                 MemoResult::MatchSpan {{ end_pos, span_idx }}
             }};
             self.memo.insert(key, res);
-        }}
+        }}"
+        )
+        .ok();
+    } else {
+        writeln!(
+            out,
+            "        #[inline(always)]
+        fn rollback_speculative(&mut self, saved_pos: usize, saved_mark: u32) {{
+            self.rollback(saved_pos, saved_mark);
+        }}"
+        )
+        .ok();
+    }
 
-        #[inline(always)]
+    writeln!(
+        out,
+        "        #[inline(always)]
         fn expect(&mut self, kind: TokenKind) -> bool {{
-            if self.peek0() == kind {{
-                self.builder
-                    .push_token(self.tok_idx(self.pos), FieldId::{none_fld});
-                self.pos += 1;
+            if self.cur == kind {{
+                self.bump_known(FieldId::{none_fld});
                 true
             }} else {{
                 if TRACK_ERRORS {{
@@ -708,9 +1570,8 @@ mod packrat_rt {{
 
         #[inline(always)]
         fn expect_field(&mut self, kind: TokenKind, field: FieldId) -> bool {{
-            if self.peek0() == kind {{
-                self.builder.push_token(self.tok_idx(self.pos), field);
-                self.pos += 1;
+            if self.cur == kind {{
+                self.bump_known(field);
                 true
             }} else {{
                 if TRACK_ERRORS {{
@@ -845,7 +1706,7 @@ mod packrat_rt {{
                         .push_token(self.tok_idx(i), FieldId::{none_fld});
                 }}
                 self.builder.wrap(err_mark, NodeKind::{err_nk});
-                self.pos = (self.furthest_pos + 1).min(self.token_count);
+                self.set_pos((self.furthest_pos + 1).min(self.token_count));
                 self.furthest_pos = self.pos;
                 self.furthest_expected.clear();
                 self.furthest_rules.clear();
@@ -994,6 +1855,7 @@ mod packrat_rt {{
                         .push_token(self.tok_idx(self.pos), FieldId::{none_fld});
                     self.pos += 1;
                 }}
+                self.cur = TokenKind::{eof_var};
                 self.builder.wrap(err_mark, NodeKind::{err_nk});
             }}
         }}"
@@ -1004,6 +1866,7 @@ mod packrat_rt {{
         plan,
         names,
         first1: &first1,
+        any_memo,
         var_counter: 0,
     };
 
@@ -1011,12 +1874,13 @@ mod packrat_rt {{
         let Some(rule_plan) = rule_opt else {
             continue;
         };
-        let memoize = rid != plan.start || first1.start_called;
+        let memoize = memo_plan.rule_memo[rid.index()];
         emit_rule_fn(out, rid, &rule_plan.body, memoize, &mut ctx);
     }
 
     for (op_id, pratt_plan) in plan.pratt.iter() {
-        emit_pratt_fn(out, op_id, pratt_plan, &mut ctx);
+        let memoize = memo_plan.pratt_memo[op_id.index()];
+        emit_pratt_fn(out, op_id, pratt_plan, memoize, &mut ctx);
     }
 
     writeln!(out, "    }}\n}}").ok();
@@ -1026,6 +1890,7 @@ struct EmitPackratCtx<'a> {
     plan: &'a PackratPlan,
     names: &'a RustNames,
     first1: &'a PackratFirst1,
+    any_memo: bool,
     var_counter: usize,
 }
 
@@ -1051,7 +1916,8 @@ fn emit_rule_fn(
         let op_idx = op_id.index();
         writeln!(
             out,
-            "        fn parse_rule_{idx}(&mut self) -> bool {{
+            "        #[inline(always)]
+        fn parse_rule_{idx}(&mut self) -> bool {{
             if TRACK_ERRORS {{
                 self.rule_stack.push({rid_u32});
             }}
@@ -1073,11 +1939,10 @@ fn emit_rule_fn(
             "        fn parse_rule_{idx}(&mut self) -> bool {{
             let start_pos = self.pos;
             let start_mark = self.builder.mark();
-            let errors_before = self.errors.len();
-            let key_opt = memo_rule_key({rid_u32}, start_pos);
+            let errors_before = if RECOVERING {{ self.errors.len() }} else {{ 0 }};
 
-            if self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+            if self.backtracked && self.can_use_memo(errors_before) {{
+                if let Some(key) = memo_rule_key({rid_u32}, start_pos) {{
                     if let Some(hit) = self.memo.get(key) {{
                         return self.apply_memo_hit(hit);
                     }}
@@ -1091,7 +1956,7 @@ fn emit_rule_fn(
         )
         .ok();
 
-        emit_ops_block(out, body, &lbl, ctx, 4);
+        emit_ops_block(out, body, &lbl, ctx, None, 4);
 
         writeln!(
             out,
@@ -1101,12 +1966,11 @@ fn emit_rule_fn(
             }}
 
             if !ok {{
-                self.pos = start_pos;
-                self.builder.truncate_pending(start_mark);
+                self.rollback_speculative(start_pos, start_mark);
             }}
 
-            if self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+            if self.backtracked && self.can_use_memo(errors_before) {{
+                if let Some(key) = memo_rule_key({rid_u32}, start_pos) {{
                     if ok {{
                         self.store_memo_success(key, start_mark);
                     }} else {{
@@ -1120,9 +1984,14 @@ fn emit_rule_fn(
         )
         .ok();
     } else {
+        let inline_attr = if !ops_call_rule(body, rid) {
+            "        #[inline]\n"
+        } else {
+            ""
+        };
         writeln!(
             out,
-            "        fn parse_rule_{idx}(&mut self) -> bool {{
+            "{inline_attr}        fn parse_rule_{idx}(&mut self) -> bool {{
             let start_pos = self.pos;
             let start_mark = self.builder.mark();
             if TRACK_ERRORS {{
@@ -1132,7 +2001,7 @@ fn emit_rule_fn(
         )
         .ok();
 
-        emit_ops_block(out, body, &lbl, ctx, 4);
+        emit_ops_block(out, body, &lbl, ctx, None, 4);
 
         writeln!(
             out,
@@ -1141,8 +2010,7 @@ fn emit_rule_fn(
                 self.rule_stack.pop();
             }}
             if !ok {{
-                self.pos = start_pos;
-                self.builder.truncate_pending(start_mark);
+                self.rollback(start_pos, start_mark);
             }}
             ok
         }}"
@@ -1156,10 +2024,19 @@ fn emit_ops_block(
     ops: &[PackratOp],
     fail_label: &str,
     ctx: &mut EmitPackratCtx<'_>,
+    mut known_first: Option<TermId>,
     depth: usize,
 ) {
     let mut open_nodes = Vec::new();
-    let diverged = emit_ops_inner(out, ops, fail_label, ctx, &mut open_nodes, depth);
+    let diverged = emit_ops_inner(
+        out,
+        ops,
+        fail_label,
+        ctx,
+        &mut open_nodes,
+        &mut known_first,
+        depth,
+    );
     if !diverged {
         let pad = "    ".repeat(depth);
         writeln!(out, "{pad}true").ok();
@@ -1171,47 +2048,85 @@ fn emit_ops_inner(
     ops: &[PackratOp],
     fail_label: &str,
     ctx: &mut EmitPackratCtx<'_>,
-    open_nodes: &mut Vec<(String, NodeKindId)>,
+    open_nodes: &mut Vec<(String, NodeKindId, Option<FieldId>)>,
+    known_first: &mut Option<TermId>,
     depth: usize,
 ) -> bool {
     let pad = "    ".repeat(depth);
+    let none_fld = &ctx.names.field_none_variant;
     for op in ops {
         match op {
             PackratOp::StartNode(nk) => {
                 let id = ctx.next_id();
                 let var = format!("node_mark_{id}");
                 writeln!(out, "{pad}let {var} = self.builder.mark();").ok();
-                open_nodes.push((var, *nk));
+                open_nodes.push((var, *nk, None));
             }
             PackratOp::FinishNode => {
-                let (var, nk) = open_nodes
+                *known_first = None;
+                let (var, nk, fld_opt) = open_nodes
                     .pop()
                     .expect("balanced StartNode / FinishNode in PackratOp sequence");
                 let nk_var = ctx.names.node_kind_variant(nk).expect("valid NodeKindId");
-                writeln!(out, "{pad}self.builder.wrap({var}, NodeKind::{nk_var});").ok();
+                if let Some(fld) = fld_opt {
+                    let fld_var = ctx.names.field_variant(fld);
+                    writeln!(
+                        out,
+                        "{pad}self.builder.wrap_with_field({var}, NodeKind::{nk_var}, FieldId::{fld_var});"
+                    )
+                    .ok();
+                } else {
+                    writeln!(out, "{pad}self.builder.wrap({var}, NodeKind::{nk_var});").ok();
+                }
             }
             PackratOp::TagField { field, body } => {
                 if field.is_none() {
-                    if emit_ops_inner(out, body, fail_label, ctx, open_nodes, depth) {
+                    if emit_ops_inner(out, body, fail_label, ctx, open_nodes, known_first, depth) {
                         return true;
                     }
                 } else if let [PackratOp::Expect(tid)] = body.as_slice() {
-                    let tok_var = ctx.names.token_variant(*tid).expect("valid TermId");
                     let fld_var = ctx.names.field_variant(*field);
-                    writeln!(
-                        out,
-                        "{pad}if !self.expect_field(TokenKind::{tok_var}, FieldId::{fld_var}) {{
+                    if *known_first == Some(*tid) {
+                        *known_first = None;
+                        writeln!(out, "{pad}self.bump_known(FieldId::{fld_var});").ok();
+                    } else {
+                        *known_first = None;
+                        let tok_var = ctx.names.token_variant(*tid).expect("valid TermId");
+                        writeln!(
+                            out,
+                            "{pad}if !self.expect_field(TokenKind::{tok_var}, FieldId::{fld_var}) {{
 {pad}    break {fail_label} false;
 {pad}}}"
-                    )
-                    .ok();
+                        )
+                        .ok();
+                    }
+                } else if is_single_wrapped_node(body)
+                    && let Some(PackratOp::StartNode(nk)) = body.first()
+                {
+                    let id = ctx.next_id();
+                    let var = format!("node_mark_{id}");
+                    writeln!(out, "{pad}let {var} = self.builder.mark();").ok();
+                    open_nodes.push((var, *nk, Some(*field)));
+                    if emit_ops_inner(
+                        out,
+                        &body[1..],
+                        fail_label,
+                        ctx,
+                        open_nodes,
+                        known_first,
+                        depth,
+                    ) {
+                        return true;
+                    }
+                    *known_first = None;
                 } else {
                     let id = ctx.next_id();
                     let fld_var = ctx.names.field_variant(*field);
                     writeln!(out, "{pad}let fld_start_{id} = self.builder.mark();").ok();
-                    if emit_ops_inner(out, body, fail_label, ctx, open_nodes, depth) {
+                    if emit_ops_inner(out, body, fail_label, ctx, open_nodes, known_first, depth) {
                         return true;
                     }
+                    *known_first = None;
                     writeln!(out, "{pad}let fld_end_{id} = self.builder.mark();").ok();
                     writeln!(
                         out,
@@ -1221,16 +2136,23 @@ fn emit_ops_inner(
                 }
             }
             PackratOp::Expect(tid) => {
-                let tok_var = ctx.names.token_variant(*tid).expect("valid TermId");
-                writeln!(
-                    out,
-                    "{pad}if !self.expect(TokenKind::{tok_var}) {{
+                if *known_first == Some(*tid) {
+                    *known_first = None;
+                    writeln!(out, "{pad}self.bump_known(FieldId::{none_fld});").ok();
+                } else {
+                    *known_first = None;
+                    let tok_var = ctx.names.token_variant(*tid).expect("valid TermId");
+                    writeln!(
+                        out,
+                        "{pad}if !self.expect(TokenKind::{tok_var}) {{
 {pad}    break {fail_label} false;
 {pad}}}"
-                )
-                .ok();
+                    )
+                    .ok();
+                }
             }
             PackratOp::Call(rid) => {
+                *known_first = None;
                 let target_idx = rid.index();
                 writeln!(
                     out,
@@ -1241,6 +2163,7 @@ fn emit_ops_inner(
                 .ok();
             }
             PackratOp::OrderedChoice(arms) => {
+                *known_first = None;
                 if arms.is_empty() {
                     writeln!(out, "{pad}break {fail_label} false;").ok();
                     return true;
@@ -1292,7 +2215,7 @@ fn emit_ops_inner(
                         .ok();
                     }
                     writeln!(out, "{pad}    let arm_ok_{id}_{ai} = {arm_lbl}: {{").ok();
-                    emit_ops_block(out, arm, &arm_lbl, ctx, depth + 2);
+                    emit_ops_block(out, arm, &arm_lbl, ctx, None, depth + 2);
                     writeln!(out, "{pad}    }};").ok();
                     if !is_last {
                         writeln!(
@@ -1308,8 +2231,7 @@ fn emit_ops_inner(
                         "{pad}    if arm_ok_{id}_{ai} {{
 {pad}        break {choice_lbl} true;
 {pad}    }}
-{pad}    self.pos = choice_pos_{id};
-{pad}    self.builder.truncate_pending(choice_mark_{id});"
+{pad}    self.rollback_speculative(choice_pos_{id}, choice_mark_{id});"
                     )
                     .ok();
                 }
@@ -1324,17 +2246,27 @@ fn emit_ops_inner(
                 .ok();
             }
             PackratOp::Optional(body) => {
+                *known_first = None;
                 let (b_null, b_first) = ctx.first1.ops_info(body);
                 let toks: Vec<u16> = b_first.ones().map(|t| t as u16).collect();
                 let guard = (!b_null && !toks.is_empty()).then_some(toks);
                 let id = ctx.next_id();
                 let opt_lbl = format!("'opt_{id}");
                 if let Some(ref toks) = guard {
-                    let pat = format_tok_pattern(ctx.names, toks);
+                    let (cond_expr, kf) = if toks.len() == 1 {
+                        let v = &ctx.names.token_variants[toks[0] as usize];
+                        (
+                            format!("self.cur == TokenKind::{v}"),
+                            Some(TermId(toks[0] as u32)),
+                        )
+                    } else {
+                        let pat = format_tok_pattern(ctx.names, toks);
+                        (format!("matches!(self.cur, {pat})"), None)
+                    };
                     let exp = format_u16_slice_literal(toks);
                     writeln!(
                         out,
-                        "{pad}if matches!(self.peek0(), {pat}) {{
+                        "{pad}if {cond_expr} {{
 {pad}    let opt_pos_{id} = self.pos;
 {pad}    let opt_mark_{id} = self.builder.mark();
 {pad}    if RECOVERING {{
@@ -1343,7 +2275,7 @@ fn emit_ops_inner(
 {pad}    let opt_ok_{id} = {opt_lbl}: {{"
                     )
                     .ok();
-                    emit_ops_block(out, body, &opt_lbl, ctx, depth + 2);
+                    emit_ops_block(out, body, &opt_lbl, ctx, kf, depth + 2);
                     writeln!(
                         out,
                         "{pad}    }};
@@ -1351,8 +2283,7 @@ fn emit_ops_inner(
 {pad}        self.speculative_depth -= 1;
 {pad}    }}
 {pad}    if !opt_ok_{id} {{
-{pad}        self.pos = opt_pos_{id};
-{pad}        self.builder.truncate_pending(opt_mark_{id});
+{pad}        self.rollback_speculative(opt_pos_{id}, opt_mark_{id});
 {pad}    }}
 {pad}}} else if TRACK_ERRORS {{
 {pad}    self.record_expected_slice({exp});
@@ -1370,7 +2301,7 @@ fn emit_ops_inner(
 {pad}let opt_ok_{id} = {opt_lbl}: {{"
                     )
                     .ok();
-                    emit_ops_block(out, body, &opt_lbl, ctx, depth + 1);
+                    emit_ops_block(out, body, &opt_lbl, ctx, None, depth + 1);
                     writeln!(
                         out,
                         "{pad}}};
@@ -1378,22 +2309,32 @@ fn emit_ops_inner(
 {pad}    self.speculative_depth -= 1;
 {pad}}}
 {pad}if !opt_ok_{id} {{
-{pad}    self.pos = opt_pos_{id};
-{pad}    self.builder.truncate_pending(opt_mark_{id});
+{pad}    self.rollback_speculative(opt_pos_{id}, opt_mark_{id});
 {pad}}}"
                     )
                     .ok();
                 }
             }
             PackratOp::Repeat { min, max, body } => {
+                *known_first = None;
                 if *min == 1 {
-                    if emit_ops_inner(out, body, fail_label, ctx, open_nodes, depth) {
+                    let mut kf_none = None;
+                    if emit_ops_inner(out, body, fail_label, ctx, open_nodes, &mut kf_none, depth) {
                         return true;
                     }
                 } else if *min > 1 {
                     writeln!(out, "{pad}for _ in 0..{min}u32 {{").ok();
                     let mut rep_open = Vec::new();
-                    let div = emit_ops_inner(out, body, fail_label, ctx, &mut rep_open, depth + 1);
+                    let mut kf_none = None;
+                    let div = emit_ops_inner(
+                        out,
+                        body,
+                        fail_label,
+                        ctx,
+                        &mut rep_open,
+                        &mut kf_none,
+                        depth + 1,
+                    );
                     let _ = div;
                     writeln!(out, "{pad}}}").ok();
                 }
@@ -1411,12 +2352,20 @@ fn emit_ops_inner(
                         writeln!(out, "{pad}loop {{").ok();
                     }
 
+                    let mut iter_kf = None;
                     if let Some(ref toks) = guard {
-                        let pat = format_tok_pattern(ctx.names, toks);
+                        let neg_cond = if toks.len() == 1 {
+                            iter_kf = Some(TermId(toks[0] as u32));
+                            let v = &ctx.names.token_variants[toks[0] as usize];
+                            format!("self.cur != TokenKind::{v}")
+                        } else {
+                            let pat = format_tok_pattern(ctx.names, toks);
+                            format!("!matches!(self.cur, {pat})")
+                        };
                         let exp = format_u16_slice_literal(toks);
                         writeln!(
                             out,
-                            "{pad}    if !matches!(self.peek0(), {pat}) {{
+                            "{pad}    if {neg_cond} {{
 {pad}        if TRACK_ERRORS {{
 {pad}            self.record_expected_slice({exp});
 {pad}        }}
@@ -1441,7 +2390,7 @@ fn emit_ops_inner(
 {pad}    let iter_ok_{id} = {rep_lbl}: {{"
                     )
                     .ok();
-                    emit_ops_block(out, body, &rep_lbl, ctx, depth + 2);
+                    emit_ops_block(out, body, &rep_lbl, ctx, iter_kf, depth + 2);
                     writeln!(
                         out,
                         "{pad}    }};
@@ -1463,8 +2412,7 @@ fn emit_ops_inner(
                     writeln!(
                         out,
                         "{pad}    }} else {{
-{pad}        self.pos = iter_pos_{id};
-{pad}        self.builder.truncate_pending(iter_mark_{id});
+{pad}        self.rollback_speculative(iter_pos_{id}, iter_mark_{id});
 {pad}        if let Some(sf) = saved_furthest_{id} {{
 {pad}            if self.try_repeat_recovery(iter_pos_{id}, sf) {{
 {pad}                continue;
@@ -1478,6 +2426,7 @@ fn emit_ops_inner(
                 }
             }
             PackratOp::Pratt(op_id) => {
+                *known_first = None;
                 let op_idx = op_id.index();
                 let pratt_rule_u32 = ctx.plan.pratt[*op_id].rule.as_u32();
                 let id = ctx.next_id();
@@ -1513,9 +2462,10 @@ fn emit_choice_dispatch(
 ) {
     let pad = "    ".repeat(depth);
     let id = ctx.next_id();
-    writeln!(out, "{pad}match self.peek0() {{").ok();
+    writeln!(out, "{pad}match self.cur {{").ok();
     for (gi, (arm_list, toks)) in groups.iter().enumerate() {
         let pat = format_tok_pattern(ctx.names, toks);
+        let kf = (toks.len() == 1).then(|| TermId(toks[0] as u32));
         if arm_list.len() == 1 {
             let arm_idx = arm_list[0];
             let arm_lbl = format!("'dsp_{id}_{gi}");
@@ -1525,7 +2475,7 @@ fn emit_choice_dispatch(
 {pad}        let arm_ok_{id}_{gi} = {arm_lbl}: {{"
             )
             .ok();
-            emit_ops_block(out, &arms[arm_idx], &arm_lbl, ctx, depth + 3);
+            emit_ops_block(out, &arms[arm_idx], &arm_lbl, ctx, kf, depth + 3);
             writeln!(
                 out,
                 "{pad}        }};
@@ -1562,7 +2512,7 @@ fn emit_choice_dispatch(
                     "{pad}            let arm_ok_{id}_{gi}_{k} = {arm_lbl}: {{"
                 )
                 .ok();
-                emit_ops_block(out, &arms[arm_idx], &arm_lbl, ctx, depth + 4);
+                emit_ops_block(out, &arms[arm_idx], &arm_lbl, ctx, kf, depth + 4);
                 writeln!(out, "{pad}            }};").ok();
                 if !is_last {
                     writeln!(
@@ -1578,8 +2528,7 @@ fn emit_choice_dispatch(
                     "{pad}            if arm_ok_{id}_{gi}_{k} {{
 {pad}                break {sub_lbl} true;
 {pad}            }}
-{pad}            self.pos = choice_pos_{id}_{gi};
-{pad}            self.builder.truncate_pending(choice_mark_{id}_{gi});"
+{pad}            self.rollback_speculative(choice_pos_{id}_{gi}, choice_mark_{id}_{gi});"
                 )
                 .ok();
             }
@@ -1609,6 +2558,7 @@ fn emit_choice_dispatch(
     .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_pratt_nud_arm(
     out: &mut String,
     op_idx: usize,
@@ -1616,6 +2566,7 @@ fn emit_pratt_nud_arm(
     pratt: &PackratPrattPlan,
     lbl: &str,
     ctx: &mut EmitPackratCtx<'_>,
+    mut known_first: Option<TermId>,
     depth: usize,
 ) {
     let inner_pad = "    ".repeat(depth);
@@ -1624,7 +2575,15 @@ fn emit_pratt_nud_arm(
         let p = &pratt.prefix[arm_idx];
         let id = ctx.next_id();
         let mut open_nodes = Vec::new();
-        let div = emit_ops_inner(out, &p.head_ops, lbl, ctx, &mut open_nodes, depth);
+        let div = emit_ops_inner(
+            out,
+            &p.head_ops,
+            lbl,
+            ctx,
+            &mut open_nodes,
+            &mut known_first,
+            depth,
+        );
         if !div {
             if !p.operand_field.is_none() {
                 let fld_var = ctx.names.field_variant(p.operand_field);
@@ -1667,7 +2626,15 @@ fn emit_pratt_nud_arm(
     } else {
         let a = &pratt.atoms[arm_idx - prefix_len];
         let mut open_nodes = Vec::new();
-        let div = emit_ops_inner(out, &a.ops, lbl, ctx, &mut open_nodes, depth);
+        let div = emit_ops_inner(
+            out,
+            &a.ops,
+            lbl,
+            ctx,
+            &mut open_nodes,
+            &mut known_first,
+            depth,
+        );
         if !div {
             if let Some(nk) = a.variant_node {
                 let nk_var = ctx.names.node_kind_variant(nk).expect("valid NodeKindId");
@@ -1682,13 +2649,16 @@ fn emit_pratt_nud_arm(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_pratt_led_arm(
     out: &mut String,
     op_idx: usize,
     led_idx: usize,
     pratt: &PackratPrattPlan,
     has_nonassoc: bool,
+    memoize: bool,
     ctx: &mut EmitPackratCtx<'_>,
+    known_first: Option<TermId>,
     depth: usize,
 ) {
     let pad = "    ".repeat(depth);
@@ -1701,6 +2671,119 @@ fn emit_pratt_led_arm(
     } else {
         "0"
     };
+    let fast_single_op =
+        known_first.and_then(|kf| single_expect_op(&led.op_ops).filter(|(tid, _)| *tid == kf));
+
+    if let Some((_, op_fld_opt)) = fast_single_op {
+        let op_fld_var = op_fld_opt.map_or(ctx.names.field_none_variant.as_str(), |f| {
+            ctx.names.field_variant(f)
+        });
+        if led.nonassoc {
+            let set_saw = if memoize {
+                format!("\n{pad}            saw_nonassoc_recovery = true;")
+            } else {
+                String::new()
+            };
+            let act_memo = if ctx.any_memo {
+                format!("\n{pad}    if !self.backtracked {{ self.activate_memo(); }}")
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "{pad}if locked_nonassoc == Some({tier_id}) {{
+{pad}    if TRACK_ERRORS {{
+{pad}        self.record_nonassoc(saved_pos);
+{pad}    }}
+{pad}    if RECOVERING && {speculative_line} == 0 {{
+{pad}        self.push_nonassoc_recovery(saved_pos);{set_saw}
+{pad}    }}{act_memo}
+{pad}    break 'led_loop;
+{pad}}}",
+                tier_id = led.tier_id
+            )
+            .ok();
+        }
+
+        if matches!(led.kind, PrattLedKind::Postfix) {
+            writeln!(out, "{pad}self.bump_known(FieldId::{op_fld_var});").ok();
+            if !led.lhs_field.is_none() {
+                let lhs_fld = ctx.names.field_variant(led.lhs_field);
+                writeln!(
+                    out,
+                    "{pad}self.builder.tag_range(lhs_mark, lhs_end, FieldId::{lhs_fld});"
+                )
+                .ok();
+            }
+            let nk_var = ctx
+                .names
+                .node_kind_variant(led.node_kind)
+                .expect("valid NodeKindId");
+            writeln!(out, "{pad}self.builder.wrap(lhs_mark, NodeKind::{nk_var});").ok();
+            if has_nonassoc {
+                if led.nonassoc {
+                    writeln!(out, "{pad}locked_nonassoc = Some({});", led.tier_id).ok();
+                } else {
+                    writeln!(out, "{pad}locked_nonassoc = None;").ok();
+                }
+            }
+            writeln!(out, "{pad}matched_led = true;").ok();
+            return;
+        }
+
+        writeln!(
+            out,
+            "{pad}if RECOVERING {{
+{pad}    self.speculative_depth += 1;
+{pad}}}
+{pad}self.bump_known(FieldId::{op_fld_var});"
+        )
+        .ok();
+
+        emit_pratt_led_rest(out, op_idx, led, id, &rest_lbl, ctx, depth);
+
+        writeln!(
+            out,
+            "{pad}if RECOVERING {{
+{pad}    self.speculative_depth -= 1;
+{pad}}}
+{pad}if !rest_ok_{id} {{
+{pad}    self.rollback_speculative(saved_pos, lhs_end);
+{pad}}} else {{"
+        )
+        .ok();
+        if !led.lhs_field.is_none() {
+            let lhs_fld = ctx.names.field_variant(led.lhs_field);
+            writeln!(
+                out,
+                "{pad}    self.builder.tag_range(lhs_mark, lhs_end, FieldId::{lhs_fld});"
+            )
+            .ok();
+        }
+        let nk_var = ctx
+            .names
+            .node_kind_variant(led.node_kind)
+            .expect("valid NodeKindId");
+        writeln!(
+            out,
+            "{pad}    self.builder.wrap(lhs_mark, NodeKind::{nk_var});"
+        )
+        .ok();
+        if has_nonassoc {
+            if led.nonassoc {
+                writeln!(out, "{pad}    locked_nonassoc = Some({});", led.tier_id).ok();
+            } else {
+                writeln!(out, "{pad}    locked_nonassoc = None;").ok();
+            }
+        }
+        writeln!(
+            out,
+            "{pad}    matched_led = true;
+{pad}}}"
+        )
+        .ok();
+        return;
+    }
 
     writeln!(
         out,
@@ -1710,7 +2793,7 @@ fn emit_pratt_led_arm(
 {pad}let op_ok_{id} = {op_lbl}: {{"
     )
     .ok();
-    emit_ops_block(out, &led.op_ops, &op_lbl, ctx, depth + 1);
+    emit_ops_block(out, &led.op_ops, &op_lbl, ctx, known_first, depth + 1);
     writeln!(
         out,
         "{pad}}};
@@ -1718,26 +2801,28 @@ fn emit_pratt_led_arm(
 {pad}    if RECOVERING {{
 {pad}        self.speculative_depth -= 1;
 {pad}    }}
-{pad}    self.pos = saved_pos;
-{pad}    self.builder.truncate_pending(lhs_end);
+{pad}    self.rollback_speculative(saved_pos, lhs_end);
 {pad}}} else {{"
     )
     .ok();
 
     if led.nonassoc {
+        let set_saw = if memoize {
+            format!("\n{pad}                saw_nonassoc_recovery = true;")
+        } else {
+            String::new()
+        };
         writeln!(
             out,
             "{pad}    if locked_nonassoc == Some({tier_id}) {{
 {pad}        if TRACK_ERRORS {{
 {pad}            self.record_nonassoc(saved_pos);
 {pad}        }}
-{pad}        self.pos = saved_pos;
-{pad}        self.builder.truncate_pending(lhs_end);
+{pad}        self.rollback_speculative(saved_pos, lhs_end);
 {pad}        if RECOVERING {{
 {pad}            self.speculative_depth -= 1;
 {pad}            if {speculative_line} == 0 {{
-{pad}                self.push_nonassoc_recovery(saved_pos);
-{pad}                saw_nonassoc_recovery = true;
+{pad}                self.push_nonassoc_recovery(saved_pos);{set_saw}
 {pad}            }}
 {pad}        }}
 {pad}        break 'led_loop;
@@ -1747,101 +2832,7 @@ fn emit_pratt_led_arm(
         .ok();
     }
 
-    match led.kind {
-        PrattLedKind::Postfix => {
-            writeln!(out, "{pad}    let rest_ok_{id} = true;").ok();
-        }
-        PrattLedKind::Binary => {
-            writeln!(out, "{pad}    let rest_ok_{id} = {rest_lbl}: {{").ok();
-            if !led.rhs_field.is_none() {
-                let rhs_fld = ctx.names.field_variant(led.rhs_field);
-                writeln!(
-                    out,
-                    "{pad}        let rhs_m_{id} = self.builder.mark();
-{pad}        if !self.parse_pratt_{op_idx}({rbp}) {{
-{pad}            break {rest_lbl} false;
-{pad}        }}
-{pad}        let rhs_end_{id} = self.builder.mark();
-{pad}        self.builder.tag_range(rhs_m_{id}, rhs_end_{id}, FieldId::{rhs_fld});
-{pad}        true",
-                    rbp = led.rbp
-                )
-                .ok();
-            } else {
-                writeln!(
-                    out,
-                    "{pad}        if !self.parse_pratt_{op_idx}({rbp}) {{
-{pad}            break {rest_lbl} false;
-{pad}        }}
-{pad}        true",
-                    rbp = led.rbp
-                )
-                .ok();
-            }
-            writeln!(out, "{pad}    }};").ok();
-        }
-        PrattLedKind::Ternary => {
-            writeln!(out, "{pad}    let rest_ok_{id} = {rest_lbl}: {{").ok();
-            if !led.mid_field.is_none() {
-                let mid_fld = ctx.names.field_variant(led.mid_field);
-                writeln!(
-                    out,
-                    "{pad}        let mid_m_{id} = self.builder.mark();
-{pad}        if !self.parse_pratt_{op_idx}(0) {{
-{pad}            break {rest_lbl} false;
-{pad}        }}
-{pad}        let mid_end_{id} = self.builder.mark();
-{pad}        self.builder.tag_range(mid_m_{id}, mid_end_{id}, FieldId::{mid_fld});"
-                )
-                .ok();
-            } else {
-                writeln!(
-                    out,
-                    "{pad}        if !self.parse_pratt_{op_idx}(0) {{
-{pad}            break {rest_lbl} false;
-{pad}        }}"
-                )
-                .ok();
-            }
-            let mut open_nodes = Vec::new();
-            let div = emit_ops_inner(
-                out,
-                &led.second_ops,
-                &rest_lbl,
-                ctx,
-                &mut open_nodes,
-                depth + 2,
-            );
-            if !div {
-                if !led.rhs_field.is_none() {
-                    let rhs_fld = ctx.names.field_variant(led.rhs_field);
-                    writeln!(
-                        out,
-                        "{pad}        let rhs_m_{id} = self.builder.mark();
-{pad}        if !self.parse_pratt_{op_idx}({rbp}) {{
-{pad}            break {rest_lbl} false;
-{pad}        }}
-{pad}        let rhs_end_{id} = self.builder.mark();
-{pad}        self.builder.tag_range(rhs_m_{id}, rhs_end_{id}, FieldId::{rhs_fld});
-{pad}        true",
-                        rbp = led.rbp
-                    )
-                    .ok();
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}        if !self.parse_pratt_{op_idx}({rbp}) {{
-{pad}            break {rest_lbl} false;
-{pad}        }}
-{pad}        true",
-                        rbp = led.rbp
-                    )
-                    .ok();
-                }
-            }
-            writeln!(out, "{pad}    }};").ok();
-        }
-    }
+    emit_pratt_led_rest(out, op_idx, led, id, &rest_lbl, ctx, depth + 1);
 
     writeln!(
         out,
@@ -1849,8 +2840,7 @@ fn emit_pratt_led_arm(
 {pad}        self.speculative_depth -= 1;
 {pad}    }}
 {pad}    if !rest_ok_{id} {{
-{pad}        self.pos = saved_pos;
-{pad}        self.builder.truncate_pending(lhs_end);
+{pad}        self.rollback_speculative(saved_pos, lhs_end);
 {pad}    }} else {{"
     )
     .ok();
@@ -1887,10 +2877,120 @@ fn emit_pratt_led_arm(
     .ok();
 }
 
+fn emit_pratt_led_rest(
+    out: &mut String,
+    op_idx: usize,
+    led: &crate::plan::PackratPrattLed,
+    id: usize,
+    rest_lbl: &str,
+    ctx: &mut EmitPackratCtx<'_>,
+    depth: usize,
+) {
+    let pad = "    ".repeat(depth);
+    match led.kind {
+        PrattLedKind::Postfix => {
+            writeln!(out, "{pad}let rest_ok_{id} = true;").ok();
+        }
+        PrattLedKind::Binary => {
+            writeln!(out, "{pad}let rest_ok_{id} = {rest_lbl}: {{").ok();
+            if !led.rhs_field.is_none() {
+                let rhs_fld = ctx.names.field_variant(led.rhs_field);
+                writeln!(
+                    out,
+                    "{pad}    let rhs_m_{id} = self.builder.mark();
+{pad}    if !self.parse_pratt_{op_idx}({rbp}) {{
+{pad}        break {rest_lbl} false;
+{pad}    }}
+{pad}    let rhs_end_{id} = self.builder.mark();
+{pad}    self.builder.tag_range(rhs_m_{id}, rhs_end_{id}, FieldId::{rhs_fld});
+{pad}    true",
+                    rbp = led.rbp
+                )
+                .ok();
+            } else {
+                writeln!(
+                    out,
+                    "{pad}    if !self.parse_pratt_{op_idx}({rbp}) {{
+{pad}        break {rest_lbl} false;
+{pad}    }}
+{pad}    true",
+                    rbp = led.rbp
+                )
+                .ok();
+            }
+            writeln!(out, "{pad}}};").ok();
+        }
+        PrattLedKind::Ternary => {
+            writeln!(out, "{pad}let rest_ok_{id} = {rest_lbl}: {{").ok();
+            if !led.mid_field.is_none() {
+                let mid_fld = ctx.names.field_variant(led.mid_field);
+                writeln!(
+                    out,
+                    "{pad}    let mid_m_{id} = self.builder.mark();
+{pad}    if !self.parse_pratt_{op_idx}(0) {{
+{pad}        break {rest_lbl} false;
+{pad}    }}
+{pad}    let mid_end_{id} = self.builder.mark();
+{pad}    self.builder.tag_range(mid_m_{id}, mid_end_{id}, FieldId::{mid_fld});"
+                )
+                .ok();
+            } else {
+                writeln!(
+                    out,
+                    "{pad}    if !self.parse_pratt_{op_idx}(0) {{
+{pad}        break {rest_lbl} false;
+{pad}    }}"
+                )
+                .ok();
+            }
+            let mut open_nodes = Vec::new();
+            let mut kf_none = None;
+            let div = emit_ops_inner(
+                out,
+                &led.second_ops,
+                rest_lbl,
+                ctx,
+                &mut open_nodes,
+                &mut kf_none,
+                depth + 1,
+            );
+            if !div {
+                if !led.rhs_field.is_none() {
+                    let rhs_fld = ctx.names.field_variant(led.rhs_field);
+                    writeln!(
+                        out,
+                        "{pad}    let rhs_m_{id} = self.builder.mark();
+{pad}    if !self.parse_pratt_{op_idx}({rbp}) {{
+{pad}        break {rest_lbl} false;
+{pad}    }}
+{pad}    let rhs_end_{id} = self.builder.mark();
+{pad}    self.builder.tag_range(rhs_m_{id}, rhs_end_{id}, FieldId::{rhs_fld});
+{pad}    true",
+                        rbp = led.rbp
+                    )
+                    .ok();
+                } else {
+                    writeln!(
+                        out,
+                        "{pad}    if !self.parse_pratt_{op_idx}({rbp}) {{
+{pad}        break {rest_lbl} false;
+{pad}    }}
+{pad}    true",
+                        rbp = led.rbp
+                    )
+                    .ok();
+                }
+            }
+            writeln!(out, "{pad}}};").ok();
+        }
+    }
+}
+
 fn emit_pratt_fn(
     out: &mut String,
     op_id: OpRuleId,
     pratt: &PackratPrattPlan,
+    memoize: bool,
     ctx: &mut EmitPackratCtx<'_>,
 ) {
     let idx = op_id.index();
@@ -1900,40 +3000,62 @@ fn emit_pratt_fn(
     } else {
         "min_bp: u8"
     };
+    let bp_arg = if pratt.led.is_empty() { "0" } else { "min_bp" };
 
-    writeln!(
-        out,
-        "        fn parse_pratt_{idx}(&mut self, {min_bp_param}) -> bool {{
+    if memoize {
+        writeln!(
+            out,
+            "        fn parse_pratt_{idx}(&mut self, {min_bp_param}) -> bool {{
             let start_pos = self.pos;
             let lhs_mark = self.builder.mark();
-            let errors_before = self.errors.len();
-            let key_opt = memo_pratt_key({op_u32}, {bp_arg}, start_pos);
+            let errors_before = if RECOVERING {{ self.errors.len() }} else {{ 0 }};
 
-            if self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+            if self.backtracked && self.can_use_memo(errors_before) {{
+                if let Some(key) = memo_pratt_key({op_u32}, {bp_arg}, start_pos) {{
                     if let Some(hit) = self.memo.get(key) {{
                         return self.apply_memo_hit(hit);
                     }}
                 }}
-            }}",
-        bp_arg = if pratt.led.is_empty() { "0" } else { "min_bp" },
-    )
-    .ok();
+            }}"
+        )
+        .ok();
+    } else {
+        writeln!(
+            out,
+            "        fn parse_pratt_{idx}(&mut self, {min_bp_param}) -> bool {{
+            let start_pos = self.pos;
+            let lhs_mark = self.builder.mark();"
+        )
+        .ok();
+    }
 
     let total_nud = pratt.prefix.len() + pratt.atoms.len();
     if total_nud == 0 {
-        writeln!(
-            out,
-            "            let _ = lhs_mark;
+        if memoize {
+            writeln!(
+                out,
+                "            let _ = lhs_mark;
+            if !self.backtracked {{
+                self.activate_memo();
+            }}
             if self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+                if let Some(key) = memo_pratt_key({op_u32}, {bp_arg}, start_pos) {{
                     self.memo.insert(key, MemoResult::Fail);
                 }}
             }}
             false
         }}"
-        )
-        .ok();
+            )
+            .ok();
+        } else {
+            writeln!(
+                out,
+                "            let _ = (start_pos, lhs_mark);
+            false
+        }}"
+            )
+            .ok();
+        }
         return;
     }
 
@@ -1951,9 +3073,10 @@ fn emit_pratt_fn(
         let firsts: Vec<FixedBitSet> = nud_infos.into_iter().map(|(_, f)| f).collect();
         let (groups, all_expected) = group_arms_by_first1(&firsts, ctx.first1.num_terms);
         if !groups.is_empty() {
-            writeln!(out, "            let nud_matched = match self.peek0() {{").ok();
+            writeln!(out, "            let nud_matched = match self.cur {{").ok();
             for (gi, (arm_list, toks)) in groups.iter().enumerate() {
                 let pat = format_tok_pattern(ctx.names, toks);
+                let kf = (toks.len() == 1).then(|| TermId(toks[0] as u32));
                 if arm_list.len() == 1 {
                     let arm_idx = arm_list[0];
                     let id = ctx.next_id();
@@ -1964,13 +3087,12 @@ fn emit_pratt_fn(
                     let ok = {lbl}: {{"
                     )
                     .ok();
-                    emit_pratt_nud_arm(out, idx, arm_idx, pratt, &lbl, ctx, 6);
+                    emit_pratt_nud_arm(out, idx, arm_idx, pratt, &lbl, ctx, kf, 6);
                     writeln!(
                         out,
                         "                    }};
                     if !ok {{
-                        self.pos = start_pos;
-                        self.builder.truncate_pending(lhs_mark);
+                        self.rollback(start_pos, lhs_mark);
                     }}
                     ok
                 }}"
@@ -2011,7 +3133,7 @@ fn emit_pratt_fn(
                             .ok();
                         }
                         writeln!(out, "{pad}let nud_ok_{gi}_{k} = {lbl}: {{").ok();
-                        emit_pratt_nud_arm(out, idx, arm_idx, pratt, &lbl, ctx, depth + 1);
+                        emit_pratt_nud_arm(out, idx, arm_idx, pratt, &lbl, ctx, kf, depth + 1);
                         writeln!(out, "{pad}}};").ok();
                         if !is_last {
                             writeln!(
@@ -2027,8 +3149,7 @@ fn emit_pratt_fn(
                             "{pad}if nud_ok_{gi}_{k} {{
 {pad}    sub_ok = true;
 {pad}}} else {{
-{pad}    self.pos = start_pos;
-{pad}    self.builder.truncate_pending(lhs_mark);
+{pad}    self.rollback_speculative(start_pos, lhs_mark);
 {pad}}}"
                         )
                         .ok();
@@ -2058,28 +3179,43 @@ fn emit_pratt_fn(
         emit_pratt_nud_linear(out, idx, pratt, ctx);
     }
 
-    writeln!(
-        out,
-        "            if !nud_matched {{
+    if memoize {
+        writeln!(
+            out,
+            "            if !nud_matched {{
+                if !self.backtracked {{
+                    self.activate_memo();
+                }}
                 if self.can_use_memo(errors_before) {{
-                    if let Some(key) = key_opt {{
+                    if let Some(key) = memo_pratt_key({op_u32}, {bp_arg}, start_pos) {{
                         self.memo.insert(key, MemoResult::Fail);
                     }}
                 }}
                 return false;
             }}"
-    )
-    .ok();
+        )
+        .ok();
+    } else {
+        writeln!(
+            out,
+            "            if !nud_matched {{
+                return false;
+            }}"
+        )
+        .ok();
+    }
 
     if !pratt.led.is_empty() {
         let has_nonassoc = pratt.led.iter().any(|l| l.nonassoc);
         if has_nonassoc {
             writeln!(
                 out,
-                "            let mut locked_nonassoc: Option<u16> = None;
-            let mut saw_nonassoc_recovery = false;"
+                "            let mut locked_nonassoc: Option<u16> = None;"
             )
             .ok();
+            if memoize {
+                writeln!(out, "            let mut saw_nonassoc_recovery = false;").ok();
+            }
         }
         writeln!(out, "            'led_loop: loop {{").ok();
         writeln!(
@@ -2111,9 +3247,10 @@ fn emit_pratt_fn(
             let (groups, _) = group_arms_by_first1(&firsts, ctx.first1.num_terms);
             if !groups.is_empty() {
                 used_led_dispatch = true;
-                writeln!(out, "                match self.peek0() {{").ok();
+                writeln!(out, "                match self.cur {{").ok();
                 for (arm_list, toks) in &groups {
                     let pat = format_tok_pattern(ctx.names, toks);
+                    let kf = (toks.len() == 1).then(|| TermId(toks[0] as u32));
                     writeln!(out, "                    {pat} => {{").ok();
                     for (k, &led_idx) in arm_list.iter().enumerate() {
                         let lbp = pratt.led[led_idx].lbp;
@@ -2123,7 +3260,17 @@ fn emit_pratt_fn(
                             format!("!matched_led && {lbp} >= min_bp")
                         };
                         writeln!(out, "                        if {cond} {{").ok();
-                        emit_pratt_led_arm(out, idx, led_idx, pratt, has_nonassoc, ctx, 7);
+                        emit_pratt_led_arm(
+                            out,
+                            idx,
+                            led_idx,
+                            pratt,
+                            has_nonassoc,
+                            memoize,
+                            ctx,
+                            kf,
+                            7,
+                        );
                         writeln!(out, "                        }}").ok();
                     }
                     writeln!(out, "                    }}").ok();
@@ -2135,10 +3282,10 @@ fn emit_pratt_fn(
                 )
                 .ok();
             } else {
-                emit_pratt_led_linear(out, idx, pratt, has_nonassoc, ctx);
+                emit_pratt_led_linear(out, idx, pratt, has_nonassoc, memoize, ctx);
             }
         } else {
-            emit_pratt_led_linear(out, idx, pratt, has_nonassoc, ctx);
+            emit_pratt_led_linear(out, idx, pratt, has_nonassoc, memoize, ctx);
         }
 
         if used_led_dispatch {
@@ -2178,40 +3325,56 @@ fn emit_pratt_fn(
             .ok();
         }
 
-        if has_nonassoc {
-            writeln!(
-                out,
-                "            if !saw_nonassoc_recovery && self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+        if memoize {
+            if has_nonassoc {
+                writeln!(
+                    out,
+                    "            if self.backtracked && !saw_nonassoc_recovery && self.can_use_memo(errors_before) {{
+                if let Some(key) = memo_pratt_key({op_u32}, {bp_arg}, start_pos) {{
                     self.store_memo_success(key, lhs_mark);
                 }}
             }}
             true
         }}"
-            )
-            .ok();
-        } else {
-            writeln!(
-                out,
-                "            if self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+                )
+                .ok();
+            } else {
+                writeln!(
+                    out,
+                    "            if self.backtracked && self.can_use_memo(errors_before) {{
+                if let Some(key) = memo_pratt_key({op_u32}, {bp_arg}, start_pos) {{
                     self.store_memo_success(key, lhs_mark);
                 }}
             }}
             true
+        }}"
+                )
+                .ok();
+            }
+        } else {
+            writeln!(
+                out,
+                "            true
         }}"
             )
             .ok();
         }
-    } else {
+    } else if memoize {
         writeln!(
             out,
-            "            if self.can_use_memo(errors_before) {{
-                if let Some(key) = key_opt {{
+            "            if self.backtracked && self.can_use_memo(errors_before) {{
+                if let Some(key) = memo_pratt_key({op_u32}, {bp_arg}, start_pos) {{
                     self.store_memo_success(key, lhs_mark);
                 }}
             }}
             true
+        }}"
+        )
+        .ok();
+    } else {
+        writeln!(
+            out,
+            "            true
         }}"
         )
         .ok();
@@ -2249,7 +3412,7 @@ fn emit_pratt_nud_linear(
             .ok();
         }
         writeln!(out, "{pad}let nud_ok_{id} = {lbl}: {{").ok();
-        emit_pratt_nud_arm(out, op_idx, nud_idx, pratt, &lbl, ctx, depth + 1);
+        emit_pratt_nud_arm(out, op_idx, nud_idx, pratt, &lbl, ctx, None, depth + 1);
         writeln!(out, "{pad}}};").ok();
         if !is_last {
             writeln!(
@@ -2265,8 +3428,7 @@ fn emit_pratt_nud_linear(
             "{pad}if nud_ok_{id} {{
 {pad}    nud_matched = true;
 {pad}}} else {{
-{pad}    self.pos = start_pos;
-{pad}    self.builder.truncate_pending(lhs_mark);
+{pad}    self.rollback_speculative(start_pos, lhs_mark);
 {pad}}}"
         )
         .ok();
@@ -2281,6 +3443,7 @@ fn emit_pratt_led_linear(
     op_idx: usize,
     pratt: &PackratPrattPlan,
     has_nonassoc: bool,
+    memoize: bool,
     ctx: &mut EmitPackratCtx<'_>,
 ) {
     for (li, led) in pratt.led.iter().enumerate() {
@@ -2290,7 +3453,7 @@ fn emit_pratt_led_linear(
             format!("!matched_led && {} >= min_bp", led.lbp)
         };
         writeln!(out, "                if {cond} {{").ok();
-        emit_pratt_led_arm(out, op_idx, li, pratt, has_nonassoc, ctx, 5);
+        emit_pratt_led_arm(out, op_idx, li, pratt, has_nonassoc, memoize, ctx, None, 5);
         writeln!(out, "                }}").ok();
     }
 }
@@ -2725,5 +3888,93 @@ fn main() {{
             rec_def_code0 = rec_def.errors[0].code,
         );
         run_driver(dir.path(), &emitted, &driver, "pk_err_parity");
+    }
+
+    #[test]
+    fn selective_memo_pruning_and_adversarial_right_assoc_pratt_invalid_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Disjoint LL(1) JSON grammar emits zero MemoTable.
+        let json_grammar = r#"
+            use std.json.{NUMBER, STRING, WHITESPACE}
+            skip WHITESPACE
+            start value = object -> Obj | array -> Arr | raw:STRING -> Str | raw:NUMBER -> Num | "true" -> True | "false" -> False | "null" -> Null ;
+            object = "{" (pairs:pair ("," pairs:pair)*)? "}" ;
+            pair = key:STRING ":" val:value ;
+            array = "[" (items:value ("," items:value)*)? "]" ;
+        "#;
+        let json_pk = compile_grammar(json_grammar, EngineKind::Packrat);
+        let json_emitted = emit_rust(&json_pk).expect("emit json");
+        assert!(
+            !json_emitted.contains("struct MemoTable"),
+            "disjoint LL(1) JSON grammar should omit MemoTable entirely"
+        );
+        rustc_check_lib_and_empty_bin(dir.path(), &json_emitted, "pk_json_nomemo");
+
+        // 2. TS-arrow grammar memoizes ONLY `expr` (dominator-pruning `params` & `group`).
+        let arrow_grammar = r#"
+            use std.ascii.IDENT
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+            start program = items:stmt* ;
+            stmt = value:expr ";" ;
+            expr = "(" params ")" "=>" body:expr -> Arrow
+                 | "(" group ")"                 -> Paren
+                 | IDENT                         -> Var ;
+            params = args:IDENT ("," args:IDENT)* ;
+            group = items:expr ("," items:expr)* ;
+        "#;
+        let arrow_pk = compile_grammar(arrow_grammar, EngineKind::Packrat);
+        let arrow_emitted = emit_rust(&arrow_pk).expect("emit arrow");
+        assert!(arrow_emitted.contains("struct MemoTable"));
+        let memo_rule_calls = arrow_emitted.matches("= memo_rule_key(").count();
+        assert_eq!(
+            memo_rule_calls, 2,
+            "only `expr` should emit memo_rule_key (1 entry + 1 exit), got {memo_rule_calls}"
+        );
+        rustc_check_lib_and_empty_bin(dir.path(), &arrow_emitted, "pk_arrow_dom");
+
+        // 3. Adversarial invalid right-associative Pratt input (`a = a = ... = (a + a` at depth 40)
+        // must fail fast in O(N) time without exponential re-parsing.
+        let pratt_grammar = r#"
+            use std.ascii.IDENT
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+            start stmt = val:expr ";" ;
+            expr = IDENT -> Var
+                 | "(" inner:expr ")" -> Group
+                 > left lhs:expr "+" rhs:expr -> Add
+                 > right lhs:expr "=" rhs:expr -> Assign ;
+        "#;
+        let pratt_pk = compile_grammar(pratt_grammar, EngineKind::Packrat);
+        let pratt_emitted = emit_rust(&pratt_pk).expect("emit pratt");
+        assert!(pratt_emitted.contains("struct MemoTable"));
+        assert_eq!(
+            pratt_emitted.matches("= memo_rule_key(").count(),
+            0,
+            "statement wrapper rule should not be memoized"
+        );
+        rustc_check_lib_and_empty_bin(dir.path(), &pratt_emitted, "pk_adv_pratt");
+
+        let mut adv_input = String::new();
+        for _ in 0..40 {
+            adv_input.push_str("a = ");
+        }
+        adv_input.push_str("(a + (a + (a + a");
+
+        let driver = format!(
+            r#"
+fn main() {{
+    let ok = parse("a = b = (c + d);").expect("valid parses");
+    assert!(ok.tree().format_sexpr().contains("Assign"));
+
+    let t0 = std::time::Instant::now();
+    let err = parse({adv_input:?}).expect_err("invalid input must fail");
+    assert!(t0.elapsed().as_secs_f64() < 1.0, "adversarial right-assoc input took too long");
+    assert_eq!(err.code, "E_PARSE_UNEXPECTED");
+}}
+"#
+        );
+        run_driver(dir.path(), &pratt_emitted, &driver, "pk_adv_pratt");
     }
 }

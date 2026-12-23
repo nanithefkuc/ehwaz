@@ -1,13 +1,126 @@
 use std::fmt::Write;
 
 use crate::hir::TokenChannel;
-use crate::plan::CompiledGrammar;
+use crate::plan::{CompiledGrammar, ModeDfa};
 
 use super::names::RustNames;
 
 const ACT_DEAD: u16 = 0xFFFF;
 const ACT_PURE_SKIP: u16 = 0xFFFE;
 const ACT_SINGLE_BASE: u16 = 0x8000;
+const ACT_RUN_BASE: u16 = 0x4000;
+
+struct DelimSpec {
+    orig_state: usize,
+    is_accepting: bool,
+    predicate: String,
+}
+
+fn check_utf8_seq(dfa: &ModeDfa, start_s: usize, ranges: &[(u8, u8)]) -> bool {
+    let cc = dfa.class_count as usize;
+    let mut current_states = vec![start_s];
+    for (step_idx, &(lo, hi)) in ranges.iter().enumerate() {
+        let mut step_classes = Vec::new();
+        for b in lo..=hi {
+            let c = dfa.classes[b as usize] as usize;
+            if !step_classes.contains(&c) {
+                step_classes.push(c);
+            }
+        }
+        let is_last = step_idx + 1 == ranges.len();
+        let mut next_states = Vec::new();
+        for &s in &current_states {
+            for &c in &step_classes {
+                let ns = dfa.transitions[s * cc + c] as usize;
+                if is_last {
+                    if ns != start_s {
+                        return false;
+                    }
+                } else {
+                    if ns == 0 || dfa.accept[ns] != 0 {
+                        return false;
+                    }
+                    if !next_states.contains(&ns) {
+                        next_states.push(ns);
+                    }
+                }
+            }
+        }
+        current_states = next_states;
+    }
+    true
+}
+
+fn utf8_self_loops(dfa: &ModeDfa, s: usize) -> bool {
+    const UTF8_PATHS: &[&[(u8, u8)]] = &[
+        &[(0xC2, 0xDF), (0x80, 0xBF)],
+        &[(0xE0, 0xE0), (0xA0, 0xBF), (0x80, 0xBF)],
+        &[(0xE1, 0xEC), (0x80, 0xBF), (0x80, 0xBF)],
+        &[(0xED, 0xED), (0x80, 0x9F), (0x80, 0xBF)],
+        &[(0xEE, 0xEF), (0x80, 0xBF), (0x80, 0xBF)],
+        &[(0xF0, 0xF0), (0x90, 0xBF), (0x80, 0xBF), (0x80, 0xBF)],
+        &[(0xF1, 0xF3), (0x80, 0xBF), (0x80, 0xBF), (0x80, 0xBF)],
+        &[(0xF4, 0xF4), (0x80, 0x8F), (0x80, 0xBF), (0x80, 0xBF)],
+    ];
+    UTF8_PATHS.iter().all(|path| check_utf8_seq(dfa, s, path))
+}
+
+fn detect_delim_predicate(dfa: &ModeDfa, s: usize) -> Option<String> {
+    let cc = dfa.class_count as usize;
+    let mut exits = Vec::new();
+    for b in 0u8..128 {
+        let c = dfa.classes[b as usize] as usize;
+        if dfa.transitions[s * cc + c] as usize != s {
+            exits.push(b);
+        }
+    }
+    if exits.is_empty() || exits.len() >= 96 {
+        return None;
+    }
+    if !utf8_self_loops(dfa, s) {
+        return None;
+    }
+
+    if exits.len() <= 3 {
+        let mut pred = String::new();
+        for (i, &b) in exits.iter().enumerate() {
+            if i > 0 {
+                pred.push_str(" || ");
+            }
+            write!(pred, "b == {b}").ok();
+        }
+        return Some(pred);
+    }
+
+    // Check contiguous control prefix `0..lo` (`1 <= lo <= 0x20`) + up to 2 extra bytes.
+    let mut lo = 0usize;
+    while lo < exits.len() && exits[lo] as usize == lo {
+        lo += 1;
+    }
+    if (1..=0x20).contains(&lo) && exits.len() - lo <= 2 {
+        let mut pred = format!("b < {lo}");
+        for &b in &exits[lo..] {
+            write!(pred, " || b == {b}").ok();
+        }
+        return Some(pred);
+    }
+
+    None
+}
+
+fn is_pure_self_loop(dfa: &ModeDfa, s: usize) -> bool {
+    let cc = dfa.class_count as usize;
+    let mut has_self = false;
+    for c in 0..cc {
+        let ns = dfa.transitions[s * cc + c] as usize;
+        if ns == s {
+            has_self = true;
+        } else if ns != 0 {
+            return false;
+        }
+    }
+    has_self
+}
 
 pub(super) fn emit_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNames) {
     let dfa = compiled.lex.default_mode();
@@ -19,12 +132,14 @@ pub(super) fn emit_lexer(out: &mut String, compiled: &CompiledGrammar, names: &R
 
     let use_2d_u8 = num_states <= 256 && class_count.next_power_of_two() <= 128;
     let use_u16_states = !use_2d_u8 && num_states <= u16::MAX as usize;
-    let use_u8_accept = num_terms < u8::MAX as usize;
-
     let use_start_action = num_states > 0
-        && num_states < ACT_SINGLE_BASE as usize
+        && dfa.dead == 0
+        && dfa.start != 0
+        && num_states < ACT_RUN_BASE as usize
         && num_terms < (ACT_PURE_SKIP - ACT_SINGLE_BASE) as usize
         && dfa.accept[dfa.start as usize] == 0;
+
+    let use_fast_u8 = use_2d_u8 && use_start_action;
 
     writeln!(
         out,
@@ -44,6 +159,448 @@ pub(super) fn emit_lexer(out: &mut String, compiled: &CompiledGrammar, names: &R
     }
     writeln!(out, "];").ok();
 
+    if use_fast_u8 {
+        emit_fast_u8_lexer(out, compiled, dfa, names, eof_var, has_trivia);
+    } else {
+        emit_fallback_lexer(
+            out,
+            compiled,
+            dfa,
+            names,
+            eof_var,
+            has_trivia,
+            use_u16_states,
+            use_start_action,
+        );
+    }
+}
+
+fn emit_fast_u8_lexer(
+    out: &mut String,
+    compiled: &CompiledGrammar,
+    dfa: &ModeDfa,
+    names: &RustNames,
+    eof_var: &str,
+    has_trivia: bool,
+) {
+    let num_states = dfa.accept.len();
+    let class_count = dfa.class_count as usize;
+    let stride = class_count.next_power_of_two().max(1);
+    let stride_mask = stride - 1;
+    let orig_start = dfa.start as usize;
+
+    // Detect delimiter-scan interior/accepting self-loop states (excluding dead, start,
+    // and pure single-class skip/sink states that are handled even faster directly).
+    let mut delim_non_acc: Vec<DelimSpec> = Vec::new();
+    let mut delim_acc: Vec<DelimSpec> = Vec::new();
+    for s in 1..num_states {
+        if s == orig_start {
+            continue;
+        }
+        let acc = dfa.accept[s];
+        if acc != 0 && is_pure_self_loop(dfa, s) {
+            continue;
+        }
+        if let Some(predicate) = detect_delim_predicate(dfa, s) {
+            let spec = DelimSpec {
+                orig_state: s,
+                is_accepting: acc != 0,
+                predicate,
+            };
+            if acc == 0 {
+                if delim_non_acc.len() < 6 {
+                    delim_non_acc.push(spec);
+                }
+            } else if delim_acc.len() < 4 {
+                delim_acc.push(spec);
+            }
+        }
+    }
+
+    // Reorder states in the emitted u8 table:
+    //   0                         = DEAD
+    //   1 .. delim_lo             = regular non-accepting (with start = 1)
+    //   delim_lo ..= max_non_acc  = non-accepting delim-scan states
+    //   max_non_acc+1 ..= delim_hi = accepting delim-scan states
+    //   delim_hi+1 .. num_states  = regular accepting states
+    let mut is_delim_orig = vec![false; num_states];
+    for d in delim_non_acc.iter().chain(delim_acc.iter()) {
+        is_delim_orig[d.orig_state] = true;
+    }
+
+    let mut new_to_orig: Vec<usize> = Vec::with_capacity(num_states);
+    new_to_orig.push(0); // dead
+    new_to_orig.push(orig_start);
+    for (s, &is_delim) in is_delim_orig.iter().enumerate().take(num_states).skip(1) {
+        if s != orig_start && dfa.accept[s] == 0 && !is_delim {
+            new_to_orig.push(s);
+        }
+    }
+    let delim_lo = new_to_orig.len();
+    for d in &delim_non_acc {
+        new_to_orig.push(d.orig_state);
+    }
+    let max_non_accept = new_to_orig.len() - 1;
+    for d in &delim_acc {
+        new_to_orig.push(d.orig_state);
+    }
+    let delim_hi_excl = new_to_orig.len();
+    for (s, &is_delim) in is_delim_orig.iter().enumerate().take(num_states).skip(1) {
+        if dfa.accept[s] != 0 && !is_delim {
+            new_to_orig.push(s);
+        }
+    }
+    debug_assert_eq!(new_to_orig.len(), num_states);
+
+    let mut orig_to_new = vec![0usize; num_states];
+    for (new_s, &orig_s) in new_to_orig.iter().enumerate() {
+        orig_to_new[orig_s] = new_s;
+    }
+
+    let new_start = orig_to_new[orig_start];
+    debug_assert_eq!(new_start, 1);
+
+    // Build remapped transitions and accept arrays.
+    let mut remapped_trans = vec![0u8; num_states * class_count];
+    let mut remapped_accept = vec![0u16; num_states];
+    for new_s in 1..num_states {
+        let orig_s = new_to_orig[new_s];
+        remapped_accept[new_s] = dfa.accept[orig_s];
+        for c in 0..class_count {
+            let orig_t = dfa.transitions[orig_s * class_count + c] as usize;
+            remapped_trans[new_s * class_count + c] = orig_to_new[orig_t] as u8;
+        }
+    }
+
+    writeln!(
+        out,
+        "#[allow(dead_code)]
+pub const LEX_CLASS_COUNT: usize = {class_count};
+#[allow(dead_code)]
+pub const LEX_START: u32 = {new_start};
+#[allow(dead_code)]
+pub const LEX_DEAD: u32 = 0;
+#[allow(dead_code)]
+pub const LEX_HAS_TRIVIA: bool = {has_trivia};"
+    )
+    .ok();
+
+    write_wrapped_array(
+        out,
+        "#[allow(dead_code)]\nconst LEX_TRANS_RAW: &[u8]",
+        &remapped_trans,
+        |v| *v,
+    );
+
+    writeln!(
+        out,
+        "#[allow(dead_code)]
+const LEX_NUM_STATES: usize = {num_states};
+#[allow(dead_code)]
+const LEX_MAX_NON_ACCEPT: u8 = {max_non_accept};
+#[allow(dead_code)]
+const LEX_STRIDE_MASK: usize = {stride_mask};
+#[allow(dead_code)]
+const LEX_TRANSITIONS: [[u8; {stride}]; 256] = {{
+    let mut table = [[0u8; {stride}]; 256];
+    let mut s = 0usize;
+    while s < LEX_NUM_STATES {{
+        let mut c = 0usize;
+        while c < LEX_CLASS_COUNT {{
+            table[s][c] = LEX_TRANS_RAW[s * LEX_CLASS_COUNT + c];
+            c += 1;
+        }}
+        s += 1;
+    }}
+    table
+}};"
+    )
+    .ok();
+
+    // Direct (TokenKind, channel) lookup indexed by u8 accepting state (zero bounds checks).
+    writeln!(
+        out,
+        "#[allow(dead_code)]\nconst LEX_OUTCOME: [(TokenKind, u8); 256] = ["
+    )
+    .ok();
+    for s in 0..256usize {
+        if s % 4 == 0 {
+            out.push_str("    ");
+        }
+        let (tok_var, ch) = if let Some(&acc) = remapped_accept.get(s)
+            && acc != 0
+        {
+            let tid = (acc - 1) as usize;
+            let ch: u8 = match compiled.lex.terminals[tid].channel {
+                TokenChannel::Normal => 0,
+                TokenChannel::Skip => 1,
+                TokenChannel::Trivia => 2,
+            };
+            (names.token_variants[tid].as_str(), ch)
+        } else {
+            (eof_var, 0u8)
+        };
+        write!(out, "(TokenKind::{tok_var}, {ch}),").ok();
+        if s % 4 == 3 || s + 1 == 256 {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+    }
+    writeln!(out, "];").ok();
+
+    write_term_channel_and_eof(out, compiled);
+
+    // Identify up to 8 pure self-loop sink-accept Normal states reachable in 1 step from start.
+    let mut run_states: Vec<usize> = Vec::new();
+    for b in 0..256usize {
+        let c = dfa.classes[b] as usize;
+        let s1 = remapped_trans[new_start * class_count + c] as usize;
+        if s1 <= max_non_accept || run_states.contains(&s1) {
+            continue;
+        }
+        let tid = (remapped_accept[s1] - 1) as usize;
+        if compiled.lex.terminals[tid].channel != TokenChannel::Normal {
+            continue;
+        }
+        let mut has_self = false;
+        let mut pure = true;
+        for k in 0..class_count {
+            let ns = remapped_trans[s1 * class_count + k] as usize;
+            if ns == s1 {
+                has_self = true;
+            } else if ns != 0 {
+                pure = false;
+                break;
+            }
+        }
+        if pure && has_self && run_states.len() < 8 {
+            run_states.push(s1);
+        }
+    }
+
+    let has_runs = !run_states.is_empty();
+    if has_runs {
+        let mut run_mask = [0u8; 256];
+        for (ri, &rs) in run_states.iter().enumerate() {
+            let bit = 1u8 << ri;
+            for (b, slot) in run_mask.iter_mut().enumerate() {
+                let c = dfa.classes[b] as usize;
+                if remapped_trans[rs * class_count + c] as usize == rs {
+                    *slot |= bit;
+                }
+            }
+        }
+        writeln!(
+            out,
+            "#[allow(dead_code)]\nconst LEX_ACT_RUN_BASE: u16 = {ACT_RUN_BASE};\n#[allow(dead_code)]\nconst LEX_RUN_MASK: [u8; 256] = ["
+        )
+        .ok();
+        for (i, &m) in run_mask.iter().enumerate() {
+            if i % 16 == 0 {
+                out.push_str("    ");
+            }
+            write!(out, "{m},").ok();
+            if i % 16 == 15 || i + 1 == 256 {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        }
+        writeln!(out, "];").ok();
+    }
+
+    writeln!(
+        out,
+        "#[allow(dead_code)]
+const LEX_ACT_DEAD: u16 = {ACT_DEAD};
+#[allow(dead_code)]
+const LEX_ACT_PURE_SKIP: u16 = {ACT_PURE_SKIP};
+#[allow(dead_code)]
+const LEX_ACT_SINGLE_BASE: u16 = {ACT_SINGLE_BASE};
+#[allow(dead_code)]
+const LEX_START_ACTION: [u16; 256] = ["
+    )
+    .ok();
+
+    for b in 0..256usize {
+        if b % 16 == 0 {
+            out.push_str("    ");
+        }
+        let c = dfa.classes[b] as usize;
+        let s1 = remapped_trans[new_start * class_count + c] as usize;
+        let entry = if s1 == 0 {
+            ACT_DEAD
+        } else if s1 > max_non_accept {
+            let tid = (remapped_accept[s1] - 1) as usize;
+            let chan = compiled.lex.terminals[tid].channel;
+            let is_pure_skip = chan == TokenChannel::Skip
+                && (0..class_count).all(|k| {
+                    let ns = remapped_trans[s1 * class_count + k] as usize;
+                    ns == 0
+                        || (ns == s1 && remapped_trans[new_start * class_count + k] as usize == s1)
+                });
+            if is_pure_skip {
+                ACT_PURE_SKIP
+            } else if chan == TokenChannel::Normal
+                && (0..class_count).all(|k| remapped_trans[s1 * class_count + k] == 0)
+            {
+                ACT_SINGLE_BASE | (s1 as u16)
+            } else if let Some(ri) = run_states.iter().position(|&rs| rs == s1) {
+                ACT_RUN_BASE | ((ri as u16) << 8) | (s1 as u16)
+            } else {
+                s1 as u16
+            }
+        } else {
+            s1 as u16
+        };
+        write!(out, "{entry},").ok();
+        if b % 16 == 15 || b + 1 == 256 {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+    }
+    writeln!(out, "];").ok();
+
+    let run_branch = if has_runs {
+        "            if act >= LEX_ACT_RUN_BASE {
+                let bit = 1u8 << ((act >> 8) & 7);
+                let mut idx = p + 1;
+                while idx < len && (LEX_RUN_MASK[bytes[idx] as usize] & bit) != 0 {
+                    idx += 1;
+                }
+                let kind = LEX_OUTCOME[(act as u8) as usize].0;
+                *pos = idx;
+                return ScanStep::Token(Token::new(kind, p as u32, idx as u32), false);
+            }\n"
+    } else {
+        ""
+    };
+
+    let has_delims = delim_lo < delim_hi_excl;
+    let delim_block = if has_delims {
+        let delim_hi = delim_hi_excl - 1;
+        let mut arms = String::new();
+        for d in delim_non_acc.iter().chain(delim_acc.iter()) {
+            let new_s = orig_to_new[d.orig_state];
+            if d.is_accepting {
+                writeln!(
+                    arms,
+                    "                        {new_s} => {{
+                            if let Some(off) = bytes[idx..].iter().position(|&b| {pred}) {{
+                                idx += off;
+                                best_state = state;
+                                best_end = idx;
+                            }} else {{
+                                best_state = state;
+                                best_end = len;
+                                break;
+                            }}
+                        }}",
+                    pred = d.predicate
+                )
+                .ok();
+            } else {
+                writeln!(
+                    arms,
+                    "                        {new_s} => {{
+                            if let Some(off) = bytes[idx..].iter().position(|&b| {pred}) {{
+                                idx += off;
+                            }} else {{
+                                break;
+                            }}
+                        }}",
+                    pred = d.predicate
+                )
+                .ok();
+            }
+        }
+        let delim_cond = if delim_lo == delim_hi {
+            format!("state == {delim_lo}")
+        } else {
+            format!("state >= {delim_lo} && state <= {delim_hi}")
+        };
+        format!(
+            "                if {delim_cond} {{
+                    match state {{
+{arms}                        _ => {{}}
+                    }}
+                }}\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let build_step_body = format!(
+        "        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut p = *pos;
+        while p < len {{
+            let act = LEX_START_ACTION[bytes[p] as usize];
+            if act == LEX_ACT_PURE_SKIP {{
+                p += 1;
+                while p < len && LEX_START_ACTION[bytes[p] as usize] == LEX_ACT_PURE_SKIP {{
+                    p += 1;
+                }}
+                continue;
+            }}
+            if act >= LEX_ACT_SINGLE_BASE {{
+                if act == LEX_ACT_DEAD {{
+                    return ScanStep::Error(p);
+                }}
+                let kind = LEX_OUTCOME[(act as u8) as usize].0;
+                *pos = p + 1;
+                return ScanStep::Token(Token::new(kind, p as u32, (p + 1) as u32), false);
+            }}
+{run_branch}            let mut state = act as u8;
+            let mut idx = p + 1;
+            let mut best_end = idx;
+            let mut best_state: u8 = if state > LEX_MAX_NON_ACCEPT {{ state }} else {{ 0 }};
+
+            while idx < len {{
+{delim_block}                let cls = LEX_CLASSES[bytes[idx] as usize] as usize;
+                state = LEX_TRANSITIONS[state as usize][cls & LEX_STRIDE_MASK];
+                if state == 0 {{
+                    break;
+                }}
+                idx += 1;
+                if state > LEX_MAX_NON_ACCEPT {{
+                    best_state = state;
+                    best_end = idx;
+                }}
+            }}
+
+            if best_state == 0 {{
+                return ScanStep::Error(p);
+            }}
+            let (kind, channel) = LEX_OUTCOME[best_state as usize];
+            if channel == 1 {{
+                p = best_end;
+                continue;
+            }}
+            *pos = best_end;
+            return ScanStep::Token(Token::new(kind, p as u32, best_end as u32), channel == 2);
+        }}
+        *pos = p;
+        ScanStep::Eof"
+    );
+
+    emit_lexer_struct(out, &build_step_body, eof_var, has_trivia);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fallback_lexer(
+    out: &mut String,
+    compiled: &CompiledGrammar,
+    dfa: &ModeDfa,
+    _names: &RustNames,
+    eof_var: &str,
+    has_trivia: bool,
+    use_u16_states: bool,
+    use_start_action: bool,
+) {
+    let class_count = dfa.class_count as usize;
     writeln!(
         out,
         "#[allow(dead_code)]
@@ -58,40 +615,7 @@ pub const LEX_HAS_TRIVIA: bool = {};",
     )
     .ok();
 
-    let dead_u8 = dfa.dead as u8;
-    if use_2d_u8 {
-        let stride = class_count.next_power_of_two().max(1);
-        let stride_mask = stride - 1;
-        write_wrapped_array(
-            out,
-            "#[allow(dead_code)]\nconst LEX_TRANS_RAW: &[u8]",
-            &dfa.transitions,
-            |v| *v as u8,
-        );
-
-        writeln!(
-            out,
-            "#[allow(dead_code)]
-const LEX_NUM_STATES: usize = {num_states};
-#[allow(dead_code)]
-const LEX_STRIDE_MASK: usize = {stride_mask};
-#[allow(dead_code)]
-const LEX_TRANSITIONS: [[u8; {stride}]; 256] = {{
-    let mut table = [[{dead_u8}u8; {stride}]; 256];
-    let mut s = 0usize;
-    while s < LEX_NUM_STATES {{
-        let mut c = 0usize;
-        while c < LEX_CLASS_COUNT {{
-            table[s][c] = LEX_TRANS_RAW[s * LEX_CLASS_COUNT + c];
-            c += 1;
-        }}
-        s += 1;
-    }}
-    table
-}};"
-        )
-        .ok();
-    } else if use_u16_states {
+    if use_u16_states {
         write_wrapped_array(
             out,
             "#[allow(dead_code)]\npub const LEX_TRANSITIONS: &[u16]",
@@ -107,84 +631,14 @@ const LEX_TRANSITIONS: [[u8; {stride}]; 256] = {{
         );
     }
 
-    if use_2d_u8 && use_u8_accept {
-        write_wrapped_array(
-            out,
-            "#[allow(dead_code)]\nconst LEX_ACCEPT_RAW: &[u8]",
-            &dfa.accept,
-            |v| *v as u8,
-        );
-
-        writeln!(
-            out,
-            "#[allow(dead_code)]
-const LEX_ACCEPT: [u8; 256] = {{
-    let mut arr = [0u8; 256];
-    let mut s = 0usize;
-    while s < LEX_NUM_STATES {{
-        arr[s] = LEX_ACCEPT_RAW[s];
-        s += 1;
-    }}
-    arr
-}};"
-        )
-        .ok();
-    } else if use_2d_u8 {
-        write_wrapped_array(
-            out,
-            "#[allow(dead_code)]\nconst LEX_ACCEPT_RAW: &[u16]",
-            &dfa.accept,
-            |v| *v,
-        );
-
-        writeln!(
-            out,
-            "#[allow(dead_code)]
-const LEX_ACCEPT: [u16; 256] = {{
-    let mut arr = [0u16; 256];
-    let mut s = 0usize;
-    while s < LEX_NUM_STATES {{
-        arr[s] = LEX_ACCEPT_RAW[s];
-        s += 1;
-    }}
-    arr
-}};"
-        )
-        .ok();
-    } else {
-        write_wrapped_array(
-            out,
-            "#[allow(dead_code)]\npub const LEX_ACCEPT: &[u16]",
-            &dfa.accept,
-            |v| *v,
-        );
-    }
-
-    write!(
+    write_wrapped_array(
         out,
-        "#[allow(dead_code)]\npub const TERM_CHANNEL: &[u8] = &["
-    )
-    .ok();
-    for (i, info) in compiled.lex.terminals.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let ch: u8 = match info.channel {
-            TokenChannel::Normal => 0,
-            TokenChannel::Skip => 1,
-            TokenChannel::Trivia => 2,
-        };
-        write!(out, "{ch}").ok();
-    }
-    writeln!(out, "];").ok();
+        "#[allow(dead_code)]\npub const LEX_ACCEPT: &[u16]",
+        &dfa.accept,
+        |v| *v,
+    );
 
-    writeln!(
-        out,
-        "#[allow(dead_code)]
-pub const EOF_KIND: u16 = {};",
-        compiled.lex.eof_kind
-    )
-    .ok();
+    write_term_channel_and_eof(out, compiled);
 
     if use_start_action {
         let start = dfa.start as usize;
@@ -201,7 +655,6 @@ const LEX_ACT_SINGLE_BASE: u16 = {ACT_SINGLE_BASE};
 const LEX_START_ACTION: [u16; 256] = ["
         )
         .ok();
-
         for b in 0..256usize {
             if b % 16 == 0 {
                 out.push_str("    ");
@@ -245,66 +698,59 @@ const LEX_START_ACTION: [u16; 256] = ["
         writeln!(out, "];").ok();
     }
 
-    let step_state_transition = if use_2d_u8 {
-        "state = LEX_TRANSITIONS[state][cls & LEX_STRIDE_MASK] as usize;"
-    } else {
-        "state = LEX_TRANSITIONS[state * LEX_CLASS_COUNT + cls] as usize;"
-    };
-
     let build_step_body = if use_start_action {
-        format!(
-            "        let bytes = source.as_bytes();
+        "        let bytes = source.as_bytes();
         let len = bytes.len();
         let mut p = *pos;
-        while p < len {{
+        while p < len {
             let act = LEX_START_ACTION[bytes[p] as usize];
-            if act == LEX_ACT_DEAD {{
-                return ScanStep::Error(p);
-            }}
-            if act == LEX_ACT_PURE_SKIP {{
+            if act == LEX_ACT_PURE_SKIP {
                 p += 1;
-                while p < len && LEX_START_ACTION[bytes[p] as usize] == LEX_ACT_PURE_SKIP {{
+                while p < len && LEX_START_ACTION[bytes[p] as usize] == LEX_ACT_PURE_SKIP {
                     p += 1;
-                }}
+                }
                 continue;
-            }}
-            if act >= LEX_ACT_SINGLE_BASE {{
+            }
+            if act >= LEX_ACT_SINGLE_BASE {
+                if act == LEX_ACT_DEAD {
+                    return ScanStep::Error(p);
+                }
                 let tid = act - LEX_ACT_SINGLE_BASE;
                 *pos = p + 1;
                 return ScanStep::Token(
                     Token::new(TokenKind::from_u16_lossy(tid), p as u32, (p + 1) as u32),
                     false,
                 );
-            }}
+            }
 
             let mut state = act as usize;
             let mut idx = p + 1;
             let mut best_end = idx;
-            let mut best_acc = LEX_ACCEPT[state] as u16;
+            let mut best_acc = LEX_ACCEPT[state];
 
-            while idx < len {{
+            while idx < len {
                 let cls = LEX_CLASSES[bytes[idx] as usize] as usize;
-                {step_state_transition}
-                if state == LEX_DEAD as usize {{
+                state = LEX_TRANSITIONS[state * LEX_CLASS_COUNT + cls] as usize;
+                if state == LEX_DEAD as usize {
                     break;
-                }}
+                }
                 idx += 1;
-                let acc = LEX_ACCEPT[state] as u16;
-                if acc != 0 {{
+                let acc = LEX_ACCEPT[state];
+                if acc != 0 {
                     best_acc = acc;
                     best_end = idx;
-                }}
-            }}
+                }
+            }
 
-            if best_acc == 0 {{
+            if best_acc == 0 {
                 return ScanStep::Error(p);
-            }}
+            }
             let term_idx = best_acc - 1;
             let channel = TERM_CHANNEL[term_idx as usize];
-            if channel == 1 {{
+            if channel == 1 {
                 p = best_end;
                 continue;
-            }}
+            }
             *pos = best_end;
             let is_trivia = channel == 2;
             return ScanStep::Token(
@@ -315,44 +761,43 @@ const LEX_START_ACTION: [u16; 256] = ["
                 ),
                 is_trivia,
             );
-        }}
+        }
         *pos = p;
         ScanStep::Eof"
-        )
+            .to_string()
     } else {
-        format!(
-            "        let bytes = source.as_bytes();
+        "        let bytes = source.as_bytes();
         let len = bytes.len();
         let mut p = *pos;
-        while p < len {{
+        while p < len {
             let mut state = LEX_START as usize;
             let mut idx = p;
             let mut best_end = p;
             let mut best_acc = 0u16;
 
-            while idx < len && state != LEX_DEAD as usize {{
+            while idx < len && state != LEX_DEAD as usize {
                 let cls = LEX_CLASSES[bytes[idx] as usize] as usize;
-                {step_state_transition}
-                if state == LEX_DEAD as usize {{
+                state = LEX_TRANSITIONS[state * LEX_CLASS_COUNT + cls] as usize;
+                if state == LEX_DEAD as usize {
                     break;
-                }}
+                }
                 idx += 1;
-                let acc = LEX_ACCEPT[state] as u16;
-                if acc != 0 {{
+                let acc = LEX_ACCEPT[state];
+                if acc != 0 {
                     best_acc = acc;
                     best_end = idx;
-                }}
-            }}
+                }
+            }
 
-            if best_acc == 0 {{
+            if best_acc == 0 {
                 return ScanStep::Error(p);
-            }}
+            }
             let term_idx = best_acc - 1;
             let channel = TERM_CHANNEL.get(term_idx as usize).copied().unwrap_or(0);
-            if channel == 1 {{
+            if channel == 1 {
                 p = best_end;
                 continue;
-            }}
+            }
             *pos = best_end;
             let is_trivia = channel == 2;
             return ScanStep::Token(
@@ -363,95 +808,157 @@ const LEX_START_ACTION: [u16; 256] = ["
                 ),
                 is_trivia,
             );
-        }}
+        }
         *pos = p;
         ScanStep::Eof"
+            .to_string()
+    };
+
+    emit_lexer_struct(out, &build_step_body, eof_var, has_trivia);
+}
+
+fn write_term_channel_and_eof(out: &mut String, compiled: &CompiledGrammar) {
+    write!(
+        out,
+        "#[allow(dead_code)]\npub const TERM_CHANNEL: &[u8] = &["
+    )
+    .ok();
+    for (i, info) in compiled.lex.terminals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let ch: u8 = match info.channel {
+            TokenChannel::Normal => 0,
+            TokenChannel::Skip => 1,
+            TokenChannel::Trivia => 2,
+        };
+        write!(out, "{ch}").ok();
+    }
+    writeln!(out, "];").ok();
+
+    writeln!(
+        out,
+        "#[allow(dead_code)]
+pub const EOF_KIND: u16 = {};",
+        compiled.lex.eof_kind
+    )
+    .ok();
+}
+
+fn emit_lexer_struct(out: &mut String, build_step_body: &str, eof_var: &str, has_trivia: bool) {
+    let tokenize_body = if has_trivia {
+        format!(
+            "        let cap = (source.len() / 3 + 16 + SENTINELS).clamp(16, 1 << 23);
+        let mut tokens = Vec::with_capacity(cap);
+        let mut trivia_mask = Vec::with_capacity(cap);
+        let mut pos = 0usize;
+        loop {{
+            match Self::scan_step(source, &mut pos) {{
+                ScanStep::Token(tok, is_trivia) => {{
+                    tokens.push(tok);
+                    trivia_mask.push(is_trivia);
+                }}
+                ScanStep::Eof => break,
+                ScanStep::Error(bad_pos) => return Err(Self::build_lex_error(source, bad_pos)),
+            }}
+        }}
+        if SENTINELS > 0 {{
+            let eof = source.len() as u32;
+            for _ in 0..SENTINELS {{
+                tokens.push(Token::new(TokenKind::{eof_var}, eof, eof));
+            }}
+        }}
+        Ok((tokens, trivia_mask))"
+        )
+    } else {
+        format!(
+            "        let cap = (source.len() / 3 + 16 + SENTINELS).clamp(16, 1 << 23);
+        let mut tokens = Vec::with_capacity(cap);
+        let mut pos = 0usize;
+        loop {{
+            match Self::scan_step(source, &mut pos) {{
+                ScanStep::Token(tok, _) => {{
+                    tokens.push(tok);
+                }}
+                ScanStep::Eof => break,
+                ScanStep::Error(bad_pos) => return Err(Self::build_lex_error(source, bad_pos)),
+            }}
+        }}
+        if SENTINELS > 0 {{
+            let eof = source.len() as u32;
+            for _ in 0..SENTINELS {{
+                tokens.push(Token::new(TokenKind::{eof_var}, eof, eof));
+            }}
+        }}
+        Ok((tokens, Vec::new()))"
         )
     };
 
-    let tokenize_body = if has_trivia {
-        "        let cap = (source.len() / 5).clamp(16, 1 << 23);
-        let mut tokens = Vec::with_capacity(cap);
-        let mut trivia_mask = Vec::with_capacity(cap);
-        let mut pos = 0usize;
-        loop {
-            match Self::scan_step(source, &mut pos) {
-                ScanStep::Token(tok, is_trivia) => {
-                    tokens.push(tok);
-                    trivia_mask.push(is_trivia);
-                }
-                ScanStep::Eof => break,
-                ScanStep::Error(bad_pos) => return Err(Self::build_lex_error(source, bad_pos)),
-            }
-        }
-        Ok((tokens, trivia_mask))"
-    } else {
-        "        let cap = (source.len() / 5).clamp(16, 1 << 23);
-        let mut tokens = Vec::with_capacity(cap);
-        let mut pos = 0usize;
-        loop {
-            match Self::scan_step(source, &mut pos) {
-                ScanStep::Token(tok, _) => {
-                    tokens.push(tok);
-                }
-                ScanStep::Eof => break,
-                ScanStep::Error(bad_pos) => return Err(Self::build_lex_error(source, bad_pos)),
-            }
-        }
-        Ok((tokens, Vec::new()))"
-    };
-
     let recover_body = if has_trivia {
-        "        let cap = (source.len() / 5).clamp(16, 1 << 23);
+        format!(
+            "        let cap = (source.len() / 3 + 16 + SENTINELS).clamp(16, 1 << 23);
         let mut tokens = Vec::with_capacity(cap);
         let mut trivia_mask = Vec::with_capacity(cap);
         let mut errors = Vec::new();
         let mut pos = 0usize;
-        loop {
-            match Self::scan_step(source, &mut pos) {
-                ScanStep::Token(tok, is_trivia) => {
+        loop {{
+            match Self::scan_step(source, &mut pos) {{
+                ScanStep::Token(tok, is_trivia) => {{
                     tokens.push(tok);
                     trivia_mask.push(is_trivia);
-                }
+                }}
                 ScanStep::Eof => break,
-                ScanStep::Error(bad_pos) => {
+                ScanStep::Error(bad_pos) => {{
                     let err = Self::build_lex_error(source, bad_pos);
                     pos = err.end as usize;
-                    if errors.len() < max_errors {
+                    if errors.len() < max_errors {{
                         errors.push(err);
-                    } else {
+                    }} else {{
                         break;
-                    }
-                }
-            }
-        }
+                    }}
+                }}
+            }}
+        }}
+        if SENTINELS > 0 {{
+            let eof = source.len() as u32;
+            for _ in 0..SENTINELS {{
+                tokens.push(Token::new(TokenKind::{eof_var}, eof, eof));
+            }}
+        }}
         (tokens, trivia_mask, errors)"
+        )
     } else {
-        "        let cap = (source.len() / 5).clamp(16, 1 << 23);
+        format!(
+            "        let cap = (source.len() / 3 + 16 + SENTINELS).clamp(16, 1 << 23);
         let mut tokens = Vec::with_capacity(cap);
         let mut errors = Vec::new();
         let mut pos = 0usize;
-        loop {
-            match Self::scan_step(source, &mut pos) {
-                ScanStep::Token(tok, _) => {
+        loop {{
+            match Self::scan_step(source, &mut pos) {{
+                ScanStep::Token(tok, _) => {{
                     tokens.push(tok);
-                }
+                }}
                 ScanStep::Eof => break,
-                ScanStep::Error(bad_pos) => {
+                ScanStep::Error(bad_pos) => {{
                     let err = Self::build_lex_error(source, bad_pos);
                     pos = err.end as usize;
-                    if errors.len() < max_errors {
+                    if errors.len() < max_errors {{
                         errors.push(err);
-                    } else {
+                    }} else {{
                         break;
-                    }
-                }
-            }
-        }
+                    }}
+                }}
+            }}
+        }}
+        if SENTINELS > 0 {{
+            let eof = source.len() as u32;
+            for _ in 0..SENTINELS {{
+                tokens.push(Token::new(TokenKind::{eof_var}, eof, eof));
+            }}
+        }}
         (tokens, Vec::new(), errors)"
+        )
     };
-
-    let _ = eof_var;
 
     writeln!(
         out,
@@ -515,10 +1022,25 @@ impl<'src> Lexer<'src> {{
     }}
 
     pub fn tokenize(source: &'src str) -> Result<(Vec<Token>, Vec<bool>), ParseError> {{
+        Self::tokenize_with_sentinels::<0>(source)
+    }}
+
+    #[inline]
+    fn tokenize_with_sentinels<const SENTINELS: usize>(
+        source: &'src str,
+    ) -> Result<(Vec<Token>, Vec<bool>), ParseError> {{
 {tokenize_body}
     }}
 
     pub fn tokenize_recovering(
+        source: &'src str,
+        max_errors: usize,
+    ) -> (Vec<Token>, Vec<bool>, Vec<ParseError>) {{
+        Self::tokenize_recovering_with_sentinels::<0>(source, max_errors)
+    }}
+
+    #[inline]
+    fn tokenize_recovering_with_sentinels<const SENTINELS: usize>(
         source: &'src str,
         max_errors: usize,
     ) -> (Vec<Token>, Vec<bool>, Vec<ParseError>) {{

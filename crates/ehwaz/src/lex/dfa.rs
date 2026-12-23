@@ -357,14 +357,250 @@ fn lower_mode_dfa(
         return Err(diags);
     }
 
-    Ok(ModeDfa {
+    Ok(optimize_mode_dfa(ModeDfa {
         classes,
         class_count,
         start: start_logical,
         dead: 0,
         transitions,
         accept,
-    })
+    }))
+}
+
+/// Prune non-live ("zombie") delayed-match states, apply deterministic Moore
+/// state minimization, merge equivalent byte classes, and partition state IDs
+/// into `0 = dead`, `1..=max_non_accept` (with `start = 1`), and accepting states.
+fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
+    let n = dfa.accept.len();
+    let cc = dfa.class_count as usize;
+    if dfa.start == dfa.dead || n <= 1 || cc == 0 {
+        return dfa;
+    }
+
+    // 1. Reverse reachability from accepting states to prune zombie states.
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for s in 0..n {
+        let row = s * cc;
+        for c in 0..cc {
+            let t = dfa.transitions[row + c] as usize;
+            if t != 0 {
+                rev[t].push(s);
+            }
+        }
+    }
+    let mut live = vec![false; n];
+    let mut stack = Vec::new();
+    for (s, &acc) in dfa.accept.iter().enumerate() {
+        if acc != 0 {
+            live[s] = true;
+            stack.push(s);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        for &p in &rev[u] {
+            if !live[p] {
+                live[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+
+    if !live[dfa.start as usize] {
+        return empty_mode_dfa();
+    }
+
+    // Collect dead (0) + all live states in ascending order.
+    let mut live_states = Vec::with_capacity(n);
+    live_states.push(0usize);
+    for (s, &is_live) in live.iter().enumerate().skip(1) {
+        if is_live {
+            live_states.push(s);
+        }
+    }
+
+    // Rewrite transitions to dead (0) for any pruned target.
+    let mut pruned_tr = vec![0usize; n * cc];
+    for &s in &live_states {
+        let row = s * cc;
+        for c in 0..cc {
+            let t = dfa.transitions[row + c] as usize;
+            if t != 0 && live[t] {
+                pruned_tr[row + c] = t;
+            }
+        }
+    }
+
+    // 2. Deterministic Moore partition refinement.
+    // Initial partition: group 0 = dead, group 1 = non-accepting live,
+    // distinct accept values sorted deterministically thereafter.
+    let mut accept_groups: FxHashMap<u16, usize> = FxHashMap::default();
+    let mut part = vec![0usize; n];
+    let mut num_groups = 1usize; // 0 reserved for dead
+    let has_non_accept = live_states.iter().skip(1).any(|&s| dfa.accept[s] == 0);
+    if has_non_accept {
+        accept_groups.insert(0, num_groups);
+        num_groups += 1;
+    }
+    let mut distinct_accepts: Vec<u16> = live_states
+        .iter()
+        .skip(1)
+        .map(|&s| dfa.accept[s])
+        .filter(|&a| a != 0)
+        .collect();
+    distinct_accepts.sort_unstable();
+    distinct_accepts.dedup();
+    for acc in distinct_accepts {
+        accept_groups.insert(acc, num_groups);
+        num_groups += 1;
+    }
+    for &s in live_states.iter().skip(1) {
+        part[s] = accept_groups[&dfa.accept[s]];
+    }
+
+    let mut sig_map: FxHashMap<(usize, Vec<usize>), usize> = FxHashMap::default();
+    let mut next_part = vec![0usize; n];
+    loop {
+        sig_map.clear();
+        // Reserve group 0 exclusively for dead state 0.
+        let mut next_groups = 1usize;
+        next_part[0] = 0;
+
+        for &s in live_states.iter().skip(1) {
+            let row = s * cc;
+            let mut row_sig = Vec::with_capacity(cc);
+            for c in 0..cc {
+                row_sig.push(part[pruned_tr[row + c]]);
+            }
+            let key = (part[s], row_sig);
+            let gid = if let Some(&existing) = sig_map.get(&key) {
+                existing
+            } else {
+                let id = next_groups;
+                next_groups += 1;
+                sig_map.insert(key, id);
+                id
+            };
+            next_part[s] = gid;
+        }
+
+        std::mem::swap(&mut part, &mut next_part);
+        if next_groups == num_groups {
+            break;
+        }
+        num_groups = next_groups;
+    }
+
+    // Representative old state per minimized group.
+    let mut rep = vec![0usize; num_groups];
+    let mut has_rep = vec![false; num_groups];
+    rep[0] = 0;
+    has_rep[0] = true;
+    for &s in live_states.iter().skip(1) {
+        let g = part[s];
+        if !has_rep[g] {
+            rep[g] = s;
+            has_rep[g] = true;
+        }
+    }
+
+    let min_start = part[dfa.start as usize];
+
+    // 3. Byte-class column minimization (canonical order by smallest byte 0..=255).
+    let mut col_map: FxHashMap<Vec<usize>, u8> = FxHashMap::default();
+    let mut old_to_new_class: Vec<Option<u8>> = vec![None; cc];
+    let mut new_to_old_class: Vec<usize> = Vec::with_capacity(cc);
+    let mut new_classes = [0u8; 256];
+
+    for (b, slot) in new_classes.iter_mut().enumerate() {
+        let old_c = dfa.classes[b] as usize;
+        if let Some(nc) = old_to_new_class[old_c] {
+            *slot = nc;
+            continue;
+        }
+        let mut col_sig = Vec::with_capacity(num_groups);
+        for &r in &rep {
+            col_sig.push(part[pruned_tr[r * cc + old_c]]);
+        }
+        let nc = if let Some(&existing) = col_map.get(&col_sig) {
+            existing
+        } else {
+            let id = u8::try_from(new_to_old_class.len()).expect("at most 256 byte classes");
+            col_map.insert(col_sig, id);
+            new_to_old_class.push(old_c);
+            id
+        };
+        old_to_new_class[old_c] = Some(nc);
+        *slot = nc;
+    }
+    let new_cc = new_to_old_class.len();
+
+    // 4. Forward BFS from `min_start` + state ID partitioning:
+    // 0 = dead, 1..=max_non_accept = non-accepting (with start = 1), rest = accepting.
+    let mut seen = vec![false; num_groups];
+    let mut bfs_order = Vec::with_capacity(num_groups);
+    let mut q = VecDeque::new();
+    seen[min_start] = true;
+    q.push_back(min_start);
+    while let Some(g) = q.pop_front() {
+        bfs_order.push(g);
+        let r = rep[g];
+        for &old_c in &new_to_old_class {
+            let tg = part[pruned_tr[r * cc + old_c]];
+            if tg != 0 && !seen[tg] {
+                seen[tg] = true;
+                q.push_back(tg);
+            }
+        }
+    }
+
+    let mut non_accept_groups = Vec::new();
+    let mut accept_state_groups = Vec::new();
+    for g in bfs_order {
+        if dfa.accept[rep[g]] == 0 {
+            non_accept_groups.push(g);
+        } else {
+            accept_state_groups.push(g);
+        }
+    }
+
+    let mut group_to_final = vec![0u32; num_groups];
+    let mut final_groups =
+        Vec::with_capacity(1 + non_accept_groups.len() + accept_state_groups.len());
+    final_groups.push(0usize); // dead
+    for g in non_accept_groups {
+        group_to_final[g] = final_groups.len() as u32;
+        final_groups.push(g);
+    }
+    for g in accept_state_groups {
+        group_to_final[g] = final_groups.len() as u32;
+        final_groups.push(g);
+    }
+
+    let final_n = final_groups.len();
+    let mut final_accept = vec![0u16; final_n];
+    let mut final_transitions = vec![0u32; final_n * new_cc];
+
+    for (fs, &g) in final_groups.iter().enumerate().skip(1) {
+        let r = rep[g];
+        final_accept[fs] = dfa.accept[r];
+        let out_row = fs * new_cc;
+        for (nc, &old_c) in new_to_old_class.iter().enumerate() {
+            let tg = part[pruned_tr[r * cc + old_c]];
+            final_transitions[out_row + nc] = group_to_final[tg];
+        }
+    }
+
+    let final_start = group_to_final[min_start];
+    debug_assert_ne!(final_start, 0);
+
+    ModeDfa {
+        classes: new_classes,
+        class_count: u16::try_from(new_cc).expect("at most 256 byte classes"),
+        start: final_start,
+        dead: 0,
+        transitions: final_transitions,
+        accept: final_accept,
+    }
 }
 
 fn resolve_accept(

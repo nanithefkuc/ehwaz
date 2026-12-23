@@ -625,38 +625,59 @@ pub struct TreeBuilder<'src> {{
     nodes: Vec<NodeData>,
     edges: Vec<Edge>,
     pending: Vec<Edge>,
+    sentinel_count: usize,
 }}
 
 #[allow(dead_code)]
 impl<'src> TreeBuilder<'src> {{
     pub fn new(source: &'src str, tokens: Vec<Token>, trivia_mask: Vec<bool>) -> Self {{
-        let cap = tokens.len();
+        Self::new_with_sentinels(source, tokens, trivia_mask, 0)
+    }}
+
+    fn new_with_sentinels(
+        source: &'src str,
+        tokens: Vec<Token>,
+        trivia_mask: Vec<bool>,
+        sentinel_count: usize,
+    ) -> Self {{
+        let cap = tokens.len().saturating_sub(sentinel_count);
+        Self::new_with_cap_and_sentinels(source, tokens, trivia_mask, cap, sentinel_count)
+    }}
+
+    fn new_with_cap_and_sentinels(
+        source: &'src str,
+        tokens: Vec<Token>,
+        trivia_mask: Vec<bool>,
+        cap: usize,
+        sentinel_count: usize,
+    ) -> Self {{
         Self {{
             source,
             tokens,
             trivia_mask,
-            nodes: Vec::with_capacity(cap / 2 + 16),
-            edges: Vec::with_capacity(cap.saturating_add(cap / 2) + 16),
-            pending: Vec::with_capacity(64),
+            nodes: Vec::with_capacity(cap.saturating_add(16)),
+            edges: Vec::with_capacity(cap.saturating_mul(2).saturating_add(16)),
+            pending: Vec::with_capacity((cap / 8).clamp(64, 4096)),
+            sentinel_count,
         }}
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn pending_len(&self) -> usize {{
         self.pending.len()
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn mark(&self) -> u32 {{
         self.pending.len() as u32
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn token(&self, tok_idx: u32) -> Token {{
         self.tokens[tok_idx as usize]
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn push_token(&mut self, tok_idx: u32, field: FieldId) {{
         self.pending.push(Edge {{
             child: ElementId::token(tok_idx),
@@ -664,7 +685,7 @@ impl<'src> TreeBuilder<'src> {{
         }});
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn push_node(&mut self, node_idx: u32, field: FieldId) {{
         self.pending.push(Edge {{
             child: ElementId::node(node_idx),
@@ -672,24 +693,35 @@ impl<'src> TreeBuilder<'src> {{
         }});
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn truncate_pending(&mut self, mark: u32) {{
         self.pending.truncate(mark as usize);
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn pending_slice(&self, start: u32, end: u32) -> &[Edge] {{
         let s = (start as usize).min(self.pending.len());
         let e = (end as usize).clamp(s, self.pending.len());
         &self.pending[s..e]
     }}
 
-    #[inline]
+    #[inline(always)]
     pub fn push_edge(&mut self, edge: Edge) {{
         self.pending.push(edge);
     }}
 
-    #[inline]
+    #[inline(always)]
+    pub fn tag_at(&mut self, idx: u32, field: FieldId) {{
+        if !field.is_none() {{
+            if let Some(edge) = self.pending.get_mut(idx as usize) {{
+                if edge.field.is_none() {{
+                    edge.field = field;
+                }}
+            }}
+        }}
+    }}
+
+    #[inline(always)]
     pub fn tag_range(&mut self, start: u32, end: u32, field: FieldId) {{
         if field.is_none() {{
             return;
@@ -706,8 +738,8 @@ impl<'src> TreeBuilder<'src> {{
         }}
     }}
 
-    #[inline]
-    pub fn wrap(&mut self, mark: u32, kind: NodeKind) -> u32 {{
+    #[inline(always)]
+    pub fn wrap_with_field(&mut self, mark: u32, kind: NodeKind, field: FieldId) -> u32 {{
         let start = (mark as usize).min(self.pending.len());
         let first_edge = self.edges.len() as u32;
         let edge_count = (self.pending.len() - start) as u32;
@@ -721,13 +753,22 @@ impl<'src> TreeBuilder<'src> {{
         }});
         self.pending.push(Edge {{
             child: ElementId::node(node_id),
-            field: FieldId::{none_fld},
+            field,
         }});
         node_id
     }}
 
+    #[inline(always)]
+    pub fn wrap(&mut self, mark: u32, kind: NodeKind) -> u32 {{
+        self.wrap_with_field(mark, kind, FieldId::{none_fld})
+    }}
+
     #[inline]
-    pub fn finish(self, root: u32) -> Tree<'src> {{
+    pub fn finish(mut self, root: u32) -> Tree<'src> {{
+        if self.sentinel_count > 0 {{
+            let new_len = self.tokens.len().saturating_sub(self.sentinel_count);
+            self.tokens.truncate(new_len);
+        }}
         Tree {{
             source: self.source,
             tokens: self.tokens,

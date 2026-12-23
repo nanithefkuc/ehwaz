@@ -96,7 +96,7 @@ pub(super) fn build_glr_plan_from_bnf(
         for (k_offset, &item) in state.kernel.iter().enumerate() {
             ws.add_bits(item, &kernel_la[base_k + k_offset]);
         }
-        ws.run_closure(grammar, &nullable, &first1);
+        ws.run_closure_rn(grammar, &nullable, &first1);
 
         for (item_idx, &(prod_id, dot)) in ws.keys.iter().enumerate() {
             let rhs = &grammar.productions[prod_id as usize].rhs;

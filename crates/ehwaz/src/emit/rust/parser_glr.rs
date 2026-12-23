@@ -20,11 +20,32 @@ pub(super) fn emit_glr_parser(
     let has_trivia = !compiled.hir.trivia_terms.is_empty();
     let eof_col = plan.num_terminals.saturating_sub(1);
     let has_ambiguous_eps = plan.eps_nodes.iter().any(|en| en.families_len > 1);
+    let has_conflicts = !plan.conflict_ranges.is_empty();
+
+    let is_unit_rn: Vec<bool> = plan
+        .rn_reductions
+        .iter()
+        .map(|rn| {
+            rn.pop_len == 1
+                && rn.eps_tail_len == 0
+                && plan.productions.get(rn.prod_id as usize).is_some_and(
+                    |p| matches!(&p.recipe, TreeRecipe::Transparent { slots } if slots.is_empty()),
+                )
+        })
+        .collect();
 
     let use_u16_action = plan.num_states < (1 << 13)
         && plan.rn_reductions.len() < (1 << 13)
         && plan.conflict_ranges.len() < (1 << 13);
     let use_u16_goto = plan.num_states < u16::MAX as u32;
+
+    let state_stride = (plan.num_states as usize).next_power_of_two().max(1);
+    let act_stride = (plan.num_terminals as usize).next_power_of_two().max(1);
+    let goto_stride = (plan.num_nonterminals as usize).next_power_of_two().max(1);
+    let use_2d_tables = use_u16_action
+        && use_u16_goto
+        && state_stride.saturating_mul(act_stride) <= 65_536
+        && state_stride.saturating_mul(goto_stride) <= 65_536;
 
     writeln!(
         out,
@@ -43,7 +64,8 @@ mod glr_rt {{
     const ACTION_SHIFT: u16 = 1 << 13;
     const ACTION_REDUCE: u16 = 2 << 13;
     const ACTION_ACCEPT: u16 = 3 << 13;
-    const ACTION_MULTI: u16 = 4 << 13;"
+    const ACTION_MULTI: u16 = 4 << 13;
+    const ACTION_UNIT: u16 = 5 << 13;"
         )
         .ok();
     } else {
@@ -54,7 +76,8 @@ mod glr_rt {{
     const ACTION_SHIFT: u32 = 1 << {GLR_ACTION_TAG_SHIFT};
     const ACTION_REDUCE: u32 = 2 << {GLR_ACTION_TAG_SHIFT};
     const ACTION_ACCEPT: u32 = 3 << {GLR_ACTION_TAG_SHIFT};
-    const ACTION_MULTI: u32 = 4 << {GLR_ACTION_TAG_SHIFT};"
+    const ACTION_MULTI: u32 = 4 << {GLR_ACTION_TAG_SHIFT};
+    const ACTION_UNIT: u32 = 5 << {GLR_ACTION_TAG_SHIFT};"
         )
         .ok();
     }
@@ -66,6 +89,7 @@ mod glr_rt {{
     const NUM_NONTERMINALS: usize = {};
     const EOF_COL: u16 = {};
     const HAS_AMBIGUOUS_EPS: bool = {};
+    const HAS_CONFLICTS: bool = {};
     const HAS_TRIVIA: bool = {};
     const NONE: u32 = u32::MAX;",
         plan.num_states,
@@ -73,34 +97,108 @@ mod glr_rt {{
         plan.num_nonterminals,
         eof_col,
         has_ambiguous_eps,
+        has_conflicts,
         has_trivia,
     )
     .ok();
 
-    if use_u16_action {
+    let encode_action_tag = |raw: u32| -> (u32, u32) {
+        let tag = raw >> GLR_ACTION_TAG_SHIFT;
+        let payload = raw & GLR_ACTION_PAYLOAD_MASK;
+        if tag == 2 && is_unit_rn.get(payload as usize).copied().unwrap_or(false) {
+            (5, payload)
+        } else {
+            (tag, payload)
+        }
+    };
+
+    if use_2d_tables {
         let packed_action: Vec<u16> = plan
             .action
             .iter()
             .map(|&raw| {
-                let tag = ((raw >> GLR_ACTION_TAG_SHIFT) as u16) << 13;
-                let payload = (raw & GLR_ACTION_PAYLOAD_MASK) as u16;
-                tag | payload
+                let (tag, payload) = encode_action_tag(raw);
+                ((tag as u16) << 13) | (payload as u16)
             })
             .collect();
-        emit_u16_array(out, "ACTION", &packed_action);
-    } else {
-        emit_u32_array(out, "ACTION", &plan.action);
-    }
+        emit_u16_array(out, "ACTION_RAW", &packed_action);
 
-    if use_u16_goto {
         let packed_goto: Vec<u16> = plan
             .goto
             .iter()
             .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
             .collect();
-        emit_u16_array(out, "GOTO", &packed_goto);
+        emit_u16_array(out, "GOTO_RAW", &packed_goto);
+
+        let state_mask = state_stride - 1;
+        let act_mask = act_stride - 1;
+        let goto_mask = goto_stride - 1;
+        writeln!(
+            out,
+            "    const STATE_MASK: usize = {state_mask};
+    const ACT_MASK: usize = {act_mask};
+    const GOTO_MASK: usize = {goto_mask};
+    const ACTION: [[u16; {act_stride}]; {state_stride}] = {{
+        let mut table = [[0u16; {act_stride}]; {state_stride}];
+        let mut s = 0usize;
+        while s < NUM_STATES {{
+            let mut c = 0usize;
+            while c < NUM_TERMINALS {{
+                table[s][c] = ACTION_RAW[s * NUM_TERMINALS + c];
+                c += 1;
+            }}
+            s += 1;
+        }}
+        table
+    }};
+    const GOTO: [[u16; {goto_stride}]; {state_stride}] = {{
+        let mut table = [[u16::MAX; {goto_stride}]; {state_stride}];
+        let mut s = 0usize;
+        while s < NUM_STATES {{
+            let mut n = 0usize;
+            while n < NUM_NONTERMINALS {{
+                table[s][n] = GOTO_RAW[s * NUM_NONTERMINALS + n];
+                n += 1;
+            }}
+            s += 1;
+        }}
+        table
+    }};"
+        )
+        .ok();
     } else {
-        emit_u32_array(out, "GOTO", &plan.goto);
+        if use_u16_action {
+            let packed_action: Vec<u16> = plan
+                .action
+                .iter()
+                .map(|&raw| {
+                    let (tag, payload) = encode_action_tag(raw);
+                    ((tag as u16) << 13) | (payload as u16)
+                })
+                .collect();
+            emit_u16_array(out, "ACTION", &packed_action);
+        } else {
+            let packed_action: Vec<u32> = plan
+                .action
+                .iter()
+                .map(|&raw| {
+                    let (tag, payload) = encode_action_tag(raw);
+                    (tag << GLR_ACTION_TAG_SHIFT) | payload
+                })
+                .collect();
+            emit_u32_array(out, "ACTION", &packed_action);
+        }
+
+        if use_u16_goto {
+            let packed_goto: Vec<u16> = plan
+                .goto
+                .iter()
+                .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
+                .collect();
+            emit_u16_array(out, "GOTO", &packed_goto);
+        } else {
+            emit_u32_array(out, "GOTO", &plan.goto);
+        }
     }
 
     if plan.conflict_ranges.is_empty() {
@@ -140,22 +238,25 @@ mod glr_rt {{
         out,
         "    #[derive(Clone, Copy)]
     struct Prod {{
-        node_kind: u32,
+        node_kind: Option<NodeKind>,
         slots_start: u32,
         slots_len: u16,
     }}"
     )
     .ok();
 
-    let mut flat_slots: Vec<(u16, u32)> = Vec::new();
+    let mut flat_slots: Vec<(u16, String)> = Vec::new();
     if plan.productions.is_empty() {
         writeln!(out, "    const PRODS: &[Prod] = &[];").ok();
     } else {
         writeln!(out, "    const PRODS: &[Prod] = &[").ok();
         for p in &plan.productions {
-            let nk = match p.recipe {
-                TreeRecipe::Transparent { .. } => u32::MAX,
-                TreeRecipe::Construct { kind, .. } => kind.as_u32(),
+            let nk_expr = match p.recipe {
+                TreeRecipe::Transparent { .. } => "None".to_string(),
+                TreeRecipe::Construct { kind, .. } => {
+                    let var = names.node_kind_variant(kind).expect("valid NodeKindId");
+                    format!("Some(NodeKind::{var})")
+                }
             };
             let slots = match &p.recipe {
                 TreeRecipe::Transparent { slots } | TreeRecipe::Construct { slots, .. } => slots,
@@ -163,11 +264,11 @@ mod glr_rt {{
             let s_start = flat_slots.len() as u32;
             let s_len = slots.len() as u16;
             for sr in slots {
-                flat_slots.push((sr.slot, sr.field.as_u32()));
+                flat_slots.push((sr.slot, names.field_variant(sr.field).to_string()));
             }
             writeln!(
                 out,
-                "        Prod {{ node_kind: {nk}, slots_start: {s_start}, slots_len: {s_len} }},"
+                "        Prod {{ node_kind: {nk_expr}, slots_start: {s_start}, slots_len: {s_len} }},"
             )
             .ok();
         }
@@ -175,15 +276,15 @@ mod glr_rt {{
     }
 
     if flat_slots.is_empty() {
-        writeln!(out, "    const SLOTS: &[(u16, u32)] = &[];").ok();
+        writeln!(out, "    const SLOTS: &[(u16, FieldId)] = &[];").ok();
     } else {
-        writeln!(out, "    const SLOTS: &[(u16, u32)] = &[").ok();
-        for (i, &(slot, field_raw)) in flat_slots.iter().enumerate() {
-            if i % 10 == 0 {
+        writeln!(out, "    const SLOTS: &[(u16, FieldId)] = &[").ok();
+        for (i, (slot, field_var)) in flat_slots.iter().enumerate() {
+            if i % 6 == 0 {
                 out.push_str("        ");
             }
-            write!(out, "({slot}, {field_raw}),").ok();
-            if i % 10 == 9 || i + 1 == flat_slots.len() {
+            write!(out, "({slot}, FieldId::{field_var}),").ok();
+            if i % 6 == 5 || i + 1 == flat_slots.len() {
                 out.push('\n');
             } else {
                 out.push(' ');
@@ -311,38 +412,81 @@ mod glr_rt {{
     emit_u32_array(out, "STATE_CTX_RULES", &ctx_rules);
 
     let action_ty = if use_u16_action { "u16" } else { "u32" };
-    let goto_body = if use_u16_goto {
-        "match GOTO.get(idx).copied() {
+    let (action_fn_body, goto_fn_body, err_row_loop) = if use_2d_tables {
+        (
+            "        ACTION[(state as usize) & STATE_MASK][(col as usize) & ACT_MASK]".to_string(),
+            "        let v = GOTO[(state as usize) & STATE_MASK][(nt as usize) & GOTO_MASK];
+        if v != u16::MAX {
+            Some(v as u32)
+        } else {
+            None
+        }"
+            .to_string(),
+            "            if (state as usize) < NUM_STATES {
+                for (col, &raw) in ACTION[state as usize][..NUM_TERMINALS].iter().enumerate() {
+                    if (raw & !ACTION_PAYLOAD_MASK) != ACTION_ERROR && !seen_cols[col] {
+                        seen_cols[col] = true;
+                        expected_cols.push(col as u16);
+                    }
+                }
+            }"
+            .to_string(),
+        )
+    } else {
+        let goto_body = if use_u16_goto {
+            "        let n = nt as usize;
+        if n >= NUM_NONTERMINALS {
+            return None;
+        }
+        let idx = state as usize * NUM_NONTERMINALS + n;
+        match GOTO.get(idx).copied() {
             Some(v) if v != u16::MAX => Some(v as u32),
             _ => None,
         }"
-    } else {
-        "match GOTO.get(idx).copied() {
+        } else {
+            "        let n = nt as usize;
+        if n >= NUM_NONTERMINALS {
+            return None;
+        }
+        let idx = state as usize * NUM_NONTERMINALS + n;
+        match GOTO.get(idx).copied() {
             Some(v) if v != u32::MAX => Some(v),
             _ => None,
         }"
+        };
+        (
+            "        let c = col as usize;
+        if c >= NUM_TERMINALS {
+            return ACTION_ERROR;
+        }
+        let idx = state as usize * NUM_TERMINALS + c;
+        ACTION.get(idx).copied().unwrap_or(ACTION_ERROR)"
+                .to_string(),
+            goto_body.to_string(),
+            "            let row_start = state as usize * NUM_TERMINALS;
+            let row_end = row_start + NUM_TERMINALS;
+            if let Some(row) = ACTION.get(row_start..row_end) {
+                for (col, &raw) in row.iter().enumerate() {
+                    if (raw & !ACTION_PAYLOAD_MASK) != ACTION_ERROR && !seen_cols[col] {
+                        seen_cols[col] = true;
+                        expected_cols.push(col as u16);
+                    }
+                }
+            }"
+            .to_string(),
+        )
     };
 
     writeln!(
         out,
         "    #[inline(always)]
     fn action_raw(state: u32, col: u16) -> {action_ty} {{
-        let c = col as usize;
-        if c >= NUM_TERMINALS {{
-            return ACTION_ERROR;
-        }}
-        let idx = state as usize * NUM_TERMINALS + c;
-        ACTION.get(idx).copied().unwrap_or(ACTION_ERROR)
+{action_fn_body}
     }}
 
     #[inline(always)]
     fn goto(state: u32, nt: u32) -> Option<u32> {{
-        let n = nt as usize;
-        if n >= NUM_NONTERMINALS {{
-            return None;
-        }}
-        let idx = state as usize * NUM_NONTERMINALS + n;
-        {goto_body}
+{goto_fn_body}
     }}
 
     #[inline(always)]
@@ -368,10 +512,12 @@ mod glr_rt {{
 
     struct GssNode {{
         state: u32,
-        pos: usize,
+        pos: u32,
         first_edge: u32,
         last_edge: u32,
         edge_count: u32,
+        cont_epoch: u32,
+        first_cont: u32,
     }}
 
     #[derive(Clone, Copy)]
@@ -388,12 +534,12 @@ mod glr_rt {{
         }},
         Eps {{
             eps_id: u32,
-            pos: usize,
+            pos: u32,
         }},
         NonTerm {{
             nt: u32,
-            left: usize,
-            right: usize,
+            left: u32,
+            right: u32,
             first_family: u32,
             last_family: u32,
             family_count: u16,
@@ -424,6 +570,27 @@ mod glr_rt {{
             match self {{
                 Self::Inline {{ buf, len }} => &buf[..*len as usize],
                 Self::Heap(v) => v.as_slice(),
+            }}
+        }}
+
+        #[inline]
+        fn push_in_place(&mut self, v: u32) {{
+            match self {{
+                Self::Inline {{ buf, len }} => {{
+                    let l = *len as usize;
+                    if l < 8 {{
+                        buf[l] = v;
+                        *len = (l + 1) as u8;
+                    }} else {{
+                        let mut hv = Vec::with_capacity(l + 1);
+                        hv.extend_from_slice(&buf[..l]);
+                        hv.push(v);
+                        *self = Self::Heap(hv);
+                    }}
+                }}
+                Self::Heap(hv) => {{
+                    hv.push(v);
+                }}
             }}
         }}
 
@@ -469,10 +636,10 @@ mod glr_rt {{
         prefix: SmallPrefix,
     }}
 
-    #[derive(Clone, PartialEq, Eq)]
-    struct Continuation {{
+    struct ContEntry {{
         rn_id: u32,
         rem: u16,
+        next: u32,
         prefix: SmallPrefix,
     }}
 
@@ -480,7 +647,7 @@ mod glr_rt {{
     struct NtCacheSlot {{
         epoch: u32,
         nt: u32,
-        left: usize,
+        left: u32,
         sppf: u32,
     }}
 
@@ -507,11 +674,12 @@ mod glr_rt {{
         cur_eps_val: Vec<u32>,
         cur_nt_table: Vec<NtCacheSlot>,
         cur_nt_len: usize,
-        continuations: Vec<(u32, Vec<Continuation>)>,
+        cont_pool: Vec<ContEntry>,
         reduction_queue: VecDeque<ReductionTask>,
         shift_queue: Vec<(u32, u32)>,
         children_buf: Vec<u32>,
         accepted_sppf: Option<u32>,
+        any_ambiguous_family: bool,
     }}
 
     impl GlrEngine {{
@@ -523,6 +691,8 @@ mod glr_rt {{
                 first_edge: NONE,
                 last_edge: NONE,
                 edge_count: 0,
+                cont_epoch: 0,
+                first_cont: NONE,
             }});
             let mut state_to_gss = vec![NONE; NUM_STATES];
             if !state_to_gss.is_empty() {{
@@ -542,11 +712,12 @@ mod glr_rt {{
                 cur_eps_val: vec![NONE; EPS_NODES.len()],
                 cur_nt_table: vec![NtCacheSlot::EMPTY; 128],
                 cur_nt_len: 0,
-                continuations: Vec::new(),
+                cont_pool: Vec::with_capacity(64),
                 reduction_queue: VecDeque::with_capacity(32),
                 shift_queue: Vec::with_capacity(16),
                 children_buf: Vec::with_capacity(16),
                 accepted_sppf: None,
+                any_ambiguous_family: false,
             }}
         }}
 
@@ -559,13 +730,16 @@ mod glr_rt {{
                 for slot in &mut self.cur_nt_table {{
                     slot.epoch = 0;
                 }}
+                for node in &mut self.gss {{
+                    node.cont_epoch = 0;
+                }}
             }}
             self.cur_nt_len = 0;
-            self.continuations.clear();
+            self.cont_pool.clear();
         }}
 
         #[inline]
-        fn intern_eps(&mut self, eps_id: u32, pos: usize) -> u32 {{
+        fn intern_eps(&mut self, eps_id: u32, pos: u32) -> u32 {{
             let idx = eps_id as usize;
             if self.cur_eps_gen[idx] == self.step_gen {{
                 return self.cur_eps_val[idx];
@@ -578,8 +752,10 @@ mod glr_rt {{
         }}
 
         #[inline]
-        fn nt_hash(nt: u32, left: usize) -> usize {{
-            let h = (nt as usize).wrapping_mul(0x9e37_79b9).wrapping_add(left.wrapping_mul(0x517c_c1b7));
+        fn nt_hash(nt: u32, left: u32) -> usize {{
+            let h = (nt as usize)
+                .wrapping_mul(0x9e37_79b9)
+                .wrapping_add((left as usize).wrapping_mul(0x517c_c1b7));
             h ^ (h >> 16)
         }}
 
@@ -604,8 +780,8 @@ mod glr_rt {{
         fn intern_nonterm_from_buf(
             &mut self,
             nt: u32,
-            left: usize,
-            right: usize,
+            left: u32,
+            right: u32,
             prod_id: u32,
         ) -> u32 {{
             if (self.cur_nt_len + 1) * 10 >= self.cur_nt_table.len() * 6 {{
@@ -617,14 +793,25 @@ mod glr_rt {{
             let id = loop {{
                 let slot = self.cur_nt_table[idx];
                 if slot.epoch != epoch_now {{
+                    let cand = self.children_buf.as_slice();
+                    let children_start = self.sppf_children.len() as u32;
+                    let children_len = cand.len() as u16;
+                    self.sppf_children.extend_from_slice(cand);
+                    let fam_id = self.sppf_families.len() as u32;
+                    self.sppf_families.push(SppfFamilyEntry {{
+                        prod_id,
+                        children_start,
+                        children_len,
+                        next: NONE,
+                    }});
                     let new_id = self.sppf.len() as u32;
                     self.sppf.push(SppfNode::NonTerm {{
                         nt,
                         left,
                         right,
-                        first_family: NONE,
-                        last_family: NONE,
-                        family_count: 0,
+                        first_family: fam_id,
+                        last_family: fam_id,
+                        family_count: 1,
                     }});
                     self.cur_nt_table[idx] = NtCacheSlot {{
                         epoch: epoch_now,
@@ -633,7 +820,7 @@ mod glr_rt {{
                         sppf: new_id,
                     }};
                     self.cur_nt_len += 1;
-                    break new_id;
+                    return new_id;
                 }}
                 if slot.nt == nt && slot.left == left {{
                     break slot.sppf;
@@ -677,6 +864,7 @@ mod glr_rt {{
             let new_first = if first_family == NONE {{
                 fam_id
             }} else {{
+                self.any_ambiguous_family = true;
                 self.sppf_families[last_family as usize].next = fam_id;
                 first_family
             }};
@@ -742,7 +930,7 @@ mod glr_rt {{
                         self.accepted_sppf = Some(self.gss_edges[first_edge as usize].sppf);
                     }}
                 }}
-                ACTION_REDUCE => {{
+                ACTION_REDUCE | ACTION_UNIT => {{
                     self.enqueue_node_reduction(w, payload, first_edge, edge_count);
                 }}
                 ACTION_MULTI => {{
@@ -756,7 +944,7 @@ mod glr_rt {{
                                         Some(self.gss_edges[first_edge as usize].sppf);
                                 }}
                             }}
-                            ACTION_REDUCE => {{
+                            ACTION_REDUCE | ACTION_UNIT => {{
                                 self.enqueue_node_reduction(w, sub_payload, first_edge, edge_count);
                             }}
                             _ => {{}}
@@ -808,7 +996,7 @@ mod glr_rt {{
                         self.accepted_sppf = Some(sppf);
                     }}
                 }}
-                ACTION_REDUCE => {{
+                ACTION_REDUCE | ACTION_UNIT => {{
                     let pop_len = RN_REDUCTIONS[payload as usize].pop_len;
                     if pop_len > 0 {{
                         self.reduction_queue.push_back(ReductionTask {{
@@ -829,7 +1017,7 @@ mod glr_rt {{
                                     self.accepted_sppf = Some(sppf);
                                 }}
                             }}
-                            ACTION_REDUCE => {{
+                            ACTION_REDUCE | ACTION_UNIT => {{
                                 let pop_len = RN_REDUCTIONS[sub_payload as usize].pop_len;
                                 if pop_len > 0 {{
                                     self.reduction_queue.push_back(ReductionTask {{
@@ -847,118 +1035,155 @@ mod glr_rt {{
                 _ => {{}}
             }}
 
-            if let Some((_, conts)) = self.continuations.iter().find(|(node, _)| *node == w) {{
-                for cont in conts {{
+            if self.gss[w as usize].cont_epoch == self.step_gen {{
+                let mut c = self.gss[w as usize].first_cont;
+                while c != NONE {{
+                    let entry = &self.cont_pool[c as usize];
+                    let rn_id = entry.rn_id;
+                    let rem = entry.rem;
+                    let prefix = entry.prefix.pushed(sppf);
+                    c = entry.next;
                     self.reduction_queue.push_back(ReductionTask {{
-                        rn_id: cont.rn_id,
+                        rn_id,
                         node: base,
-                        rem: cont.rem - 1,
-                        prefix: cont.prefix.pushed(sppf),
+                        rem: rem - 1,
+                        prefix,
                     }});
                 }}
             }}
         }}
 
-        fn record_continuation(&mut self, node: u32, cont: Continuation) -> bool {{
-            for (k, list) in &mut self.continuations {{
-                if *k == node {{
-                    if list.contains(&cont) {{
+        #[inline]
+        fn record_continuation(
+            &mut self,
+            node: u32,
+            rn_id: u32,
+            rem: u16,
+            prefix: &SmallPrefix,
+        ) -> bool {{
+            let epoch = self.step_gen;
+            let next = if self.gss[node as usize].cont_epoch == epoch {{
+                let first = self.gss[node as usize].first_cont;
+                let mut c = first;
+                while c != NONE {{
+                    let entry = &self.cont_pool[c as usize];
+                    if entry.rn_id == rn_id && entry.rem == rem && entry.prefix == *prefix {{
                         return false;
                     }}
-                    list.push(cont);
-                    return true;
+                    c = entry.next;
                 }}
-            }}
-            self.continuations.push((node, vec![cont]));
+                first
+            }} else {{
+                self.gss[node as usize].cont_epoch = epoch;
+                NONE
+            }};
+            let cid = self.cont_pool.len() as u32;
+            self.cont_pool.push(ContEntry {{
+                rn_id,
+                rem,
+                next,
+                prefix: prefix.clone(),
+            }});
+            self.gss[node as usize].first_cont = cid;
             true
         }}
 
         fn process_reductions(&mut self, cur_step: usize, cur_col: u16) {{
-            while let Some(task) = self.reduction_queue.pop_front() {{
-                if task.rem == 0 {{
-                    let rn = RN_REDUCTIONS[task.rn_id as usize];
-                    let tail_start = rn.eps_tail_start as usize;
-                    let tail_end = tail_start + rn.eps_tail_len as usize;
-                    let base = task.node;
+            let cur_step_u32 = cur_step as u32;
+            while let Some(mut task) = self.reduction_queue.pop_front() {{
+                let mut skip = false;
+                while task.rem > 0 {{
+                    let curr = task.node;
+                    let (curr_pos, first_edge, edge_count) = {{
+                        let n = &self.gss[curr as usize];
+                        (n.pos, n.first_edge, n.edge_count)
+                    }};
+                    if curr_pos == cur_step_u32
+                        && !self.record_continuation(curr, task.rn_id, task.rem, &task.prefix)
+                    {{
+                        skip = true;
+                        break;
+                    }}
+                    if edge_count == 1 {{
+                        let edge = self.gss_edges[first_edge as usize];
+                        task.prefix.push_in_place(edge.sppf);
+                        task.node = edge.to;
+                        task.rem -= 1;
+                    }} else {{
+                        let mut e = first_edge;
+                        for _ in 0..edge_count {{
+                            let edge = self.gss_edges[e as usize];
+                            e = edge.next;
+                            self.reduction_queue.push_back(ReductionTask {{
+                                rn_id: task.rn_id,
+                                node: edge.to,
+                                rem: task.rem - 1,
+                                prefix: task.prefix.pushed(edge.sppf),
+                            }});
+                        }}
+                        skip = true;
+                        break;
+                    }}
+                }}
+                if skip {{
+                    continue;
+                }}
 
+                let rn = RN_REDUCTIONS[task.rn_id as usize];
+                let base = task.node;
+                let left = if rn.pop_len == 0 {{
+                    cur_step_u32
+                }} else {{
+                    self.gss[base as usize].pos
+                }};
+
+                let sppf_id = if left == cur_step_u32 {{
+                    let eps_id = NT_TO_EPS[rn.lhs as usize];
+                    self.intern_eps(eps_id, cur_step_u32)
+                }} else {{
                     self.children_buf.clear();
                     self.children_buf
                         .extend(task.prefix.as_slice().iter().rev().copied());
-                    for idx in tail_start..tail_end {{
-                        let eps_id = EPS_TAIL_POOL[idx];
-                        let eps_sppf = self.intern_eps(eps_id, cur_step);
-                        self.children_buf.push(eps_sppf);
-                    }}
-
-                    let left = if rn.pop_len == 0 {{
-                        cur_step
-                    }} else {{
-                        self.gss[base as usize].pos
-                    }};
-                    let right = cur_step;
-                    let all_eps_here = self.children_buf.iter().all(|&cid| {{
-                        matches!(self.sppf[cid as usize], SppfNode::Eps {{ pos, .. }} if pos == cur_step)
-                    }});
-
-                    let sppf_id = if left == right || all_eps_here {{
-                        let eps_id = NT_TO_EPS[rn.lhs as usize];
-                        self.intern_eps(eps_id, cur_step)
-                    }} else {{
-                        self.intern_nonterm_from_buf(rn.lhs, left, right, rn.prod_id)
-                    }};
-
-                    let base_state = self.gss[base as usize].state;
-                    let Some(goto_state) = goto(base_state, rn.lhs) else {{
-                        continue;
-                    }};
-
-                    let existing_w = self.state_to_gss[goto_state as usize];
-                    if existing_w == NONE {{
-                        let w = self.gss.len() as u32;
-                        let eid = self.gss_edges.len() as u32;
-                        self.gss_edges.push(GssEdgeEntry {{
-                            to: base,
-                            sppf: sppf_id,
-                            next: NONE,
-                        }});
-                        self.gss.push(GssNode {{
-                            state: goto_state,
-                            pos: cur_step,
-                            first_edge: eid,
-                            last_edge: eid,
-                            edge_count: 1,
-                        }});
-                        self.state_to_gss[goto_state as usize] = w;
-                        self.frontier.push(w);
-                        self.seed_node_all_edges(w, cur_col);
-                    }} else if self.add_edge_if_absent(existing_w, base, sppf_id) {{
-                        self.seed_new_edge(existing_w, base, sppf_id, cur_col);
-                    }}
-                }} else {{
-                    let curr = task.node;
-                    if self.gss[curr as usize].pos == cur_step {{
-                        let cont = Continuation {{
-                            rn_id: task.rn_id,
-                            rem: task.rem,
-                            prefix: task.prefix.clone(),
-                        }};
-                        if !self.record_continuation(curr, cont) {{
-                            continue;
+                    if rn.eps_tail_len > 0 {{
+                        let tail_start = rn.eps_tail_start as usize;
+                        let tail_end = tail_start + rn.eps_tail_len as usize;
+                        for idx in tail_start..tail_end {{
+                            let eps_id = EPS_TAIL_POOL[idx];
+                            let eps_sppf = self.intern_eps(eps_id, cur_step_u32);
+                            self.children_buf.push(eps_sppf);
                         }}
                     }}
+                    self.intern_nonterm_from_buf(rn.lhs, left, cur_step_u32, rn.prod_id)
+                }};
 
-                    let mut e = self.gss[curr as usize].first_edge;
-                    let edge_count = self.gss[curr as usize].edge_count;
-                    for _ in 0..edge_count {{
-                        let edge = self.gss_edges[e as usize];
-                        e = edge.next;
-                        self.reduction_queue.push_back(ReductionTask {{
-                            rn_id: task.rn_id,
-                            node: edge.to,
-                            rem: task.rem - 1,
-                            prefix: task.prefix.pushed(edge.sppf),
-                        }});
-                    }}
+                let base_state = self.gss[base as usize].state;
+                let Some(goto_state) = goto(base_state, rn.lhs) else {{
+                    continue;
+                }};
+
+                let existing_w = self.state_to_gss[goto_state as usize];
+                if existing_w == NONE {{
+                    let w = self.gss.len() as u32;
+                    let eid = self.gss_edges.len() as u32;
+                    self.gss_edges.push(GssEdgeEntry {{
+                        to: base,
+                        sppf: sppf_id,
+                        next: NONE,
+                    }});
+                    self.gss.push(GssNode {{
+                        state: goto_state,
+                        pos: cur_step_u32,
+                        first_edge: eid,
+                        last_edge: eid,
+                        edge_count: 1,
+                        cont_epoch: 0,
+                        first_cont: NONE,
+                    }});
+                    self.state_to_gss[goto_state as usize] = w;
+                    self.frontier.push(w);
+                    self.seed_node_all_edges(w, cur_col);
+                }} else if self.add_edge_if_absent(existing_w, base, sppf_id) {{
+                    self.seed_new_edge(existing_w, base, sppf_id, cur_col);
                 }}
             }}
         }}
@@ -993,7 +1218,7 @@ mod glr_rt {{
                 let st = self.gss[w as usize].state as usize;
                 self.state_to_gss[st] = NONE;
             }}
-            let next_step = cur_step + 1;
+            let next_step = (cur_step + 1) as u32;
             self.next_frontier.clear();
             for i in 0..self.shift_queue.len() {{
                 let (from_gss, target_state) = self.shift_queue[i];
@@ -1012,6 +1237,8 @@ mod glr_rt {{
                         first_edge: eid,
                         last_edge: eid,
                         edge_count: 1,
+                        cont_epoch: 0,
+                        first_cont: NONE,
                     }});
                     self.state_to_gss[target_state as usize] = nid;
                     self.next_frontier.push(nid);
@@ -1071,16 +1298,7 @@ mod glr_rt {{
 
         for &w in frontier {{
             let state = gss[w as usize].state;
-            let row_start = state as usize * NUM_TERMINALS;
-            let row_end = row_start + NUM_TERMINALS;
-            if let Some(row) = ACTION.get(row_start..row_end) {{
-                for (col, &raw) in row.iter().enumerate() {{
-                    if (raw & !ACTION_PAYLOAD_MASK) != ACTION_ERROR && !seen_cols[col] {{
-                        seen_cols[col] = true;
-                        expected_cols.push(col as u16);
-                    }}
-                }}
-            }}
+{err_row_loop}
             if let (Some(&c_start), Some(&c_len)) = (
                 STATE_CTX_START.get(state as usize),
                 STATE_CTX_LEN.get(state as usize),
@@ -1220,7 +1438,12 @@ mod glr_rt {{
         if visiting[idx] {{
             if let SppfNode::NonTerm {{ nt, left, right, .. }} = &sppf[idx] {{
                 return Some(make_ambiguous_error(
-                    source, tokens, non_trivia, *nt, *left, *right,
+                    source,
+                    tokens,
+                    non_trivia,
+                    *nt,
+                    *left as usize,
+                    *right as usize,
                 ));
             }}
             return None;
@@ -1233,9 +1456,14 @@ mod glr_rt {{
         match &sppf[idx] {{
             SppfNode::Token {{ .. }} => {{}}
             SppfNode::Eps {{ eps_id, pos }} => {{
-                if let Some(err) =
-                    find_ambiguity_eps(*eps_id, *pos, source, tokens, non_trivia, visited_eps)
-                {{
+                if let Some(err) = find_ambiguity_eps(
+                    *eps_id,
+                    *pos as usize,
+                    source,
+                    tokens,
+                    non_trivia,
+                    visited_eps,
+                ) {{
                     return Some(err);
                 }}
             }}
@@ -1249,7 +1477,12 @@ mod glr_rt {{
             }} => {{
                 if *family_count > 1 {{
                     return Some(make_ambiguous_error(
-                        source, tokens, non_trivia, *nt, *left, *right,
+                        source,
+                        tokens,
+                        non_trivia,
+                        *nt,
+                        *left as usize,
+                        *right as usize,
                     ));
                 }}
                 if *first_family != NONE {{
@@ -1435,6 +1668,67 @@ mod glr_rt {{
         sppfs
     }}
 
+    fn materialize_sppf_unambiguous(
+        sppf_id: u32,
+        sppf: &[SppfNode],
+        sppf_families: &[SppfFamilyEntry],
+        sppf_children: &[u32],
+        mark_stack: &mut Vec<u32>,
+        builder: &mut TreeBuilder<'_>,
+    ) {{
+        match &sppf[sppf_id as usize] {{
+            SppfNode::Token {{ tok_idx }} => {{
+                builder.push_token(*tok_idx, FieldId::{none_fld});
+            }}
+            SppfNode::Eps {{ eps_id, .. }} => {{
+                materialize_eps(*eps_id, mark_stack, builder);
+            }}
+            SppfNode::NonTerm {{ first_family, .. }} => {{
+                let fam_id = *first_family;
+                if fam_id == NONE {{
+                    return;
+                }}
+                let fam = sppf_families[fam_id as usize];
+                let prod = PRODS[fam.prod_id as usize];
+                let lhs_mark = builder.mark();
+                let c_start = fam.children_start as usize;
+                let c_len = fam.children_len as usize;
+                if prod.slots_len == 0 {{
+                    for i in 0..c_len {{
+                        let child = sppf_children[c_start + i];
+                        materialize_sppf_unambiguous(
+                            child,
+                            sppf,
+                            sppf_families,
+                            sppf_children,
+                            mark_stack,
+                            builder,
+                        );
+                    }}
+                    if let Some(nk) = prod.node_kind {{
+                        builder.wrap(lhs_mark, nk);
+                    }}
+                }} else {{
+                    let base = mark_stack.len();
+                    for i in 0..c_len {{
+                        mark_stack.push(builder.mark());
+                        let child = sppf_children[c_start + i];
+                        materialize_sppf_unambiguous(
+                            child,
+                            sppf,
+                            sppf_families,
+                            sppf_children,
+                            mark_stack,
+                            builder,
+                        );
+                    }}
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
+                    mark_stack.truncate(base);
+                }}
+            }}
+        }}
+    }}
+
     fn materialize_sppf(
         sppf_id: u32,
         sppf: &[SppfNode],
@@ -1465,24 +1759,42 @@ mod glr_rt {{
                 let fam = sppf_families[fam_id as usize];
                 let prod = PRODS[fam.prod_id as usize];
                 let lhs_mark = builder.mark();
-                let base = mark_stack.len();
                 let c_start = fam.children_start as usize;
                 let c_len = fam.children_len as usize;
-                for i in 0..c_len {{
-                    mark_stack.push(builder.mark());
-                    let child = sppf_children[c_start + i];
-                    materialize_sppf(
-                        child,
-                        sppf,
-                        sppf_families,
-                        sppf_children,
-                        best_fam,
-                        mark_stack,
-                        builder,
-                    );
+                if prod.slots_len == 0 {{
+                    for i in 0..c_len {{
+                        let child = sppf_children[c_start + i];
+                        materialize_sppf(
+                            child,
+                            sppf,
+                            sppf_families,
+                            sppf_children,
+                            best_fam,
+                            mark_stack,
+                            builder,
+                        );
+                    }}
+                    if let Some(nk) = prod.node_kind {{
+                        builder.wrap(lhs_mark, nk);
+                    }}
+                }} else {{
+                    let base = mark_stack.len();
+                    for i in 0..c_len {{
+                        mark_stack.push(builder.mark());
+                        let child = sppf_children[c_start + i];
+                        materialize_sppf(
+                            child,
+                            sppf,
+                            sppf_families,
+                            sppf_children,
+                            best_fam,
+                            mark_stack,
+                            builder,
+                        );
+                    }}
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
+                    mark_stack.truncate(base);
                 }}
-                apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
-                mark_stack.truncate(base);
             }}
         }}
     }}
@@ -1501,14 +1813,24 @@ mod glr_rt {{
         let lhs_mark = builder.mark();
         let start = fam.children_start as usize;
         let len = fam.children_len as usize;
-        let base = mark_stack.len();
-        for i in 0..len {{
-            mark_stack.push(builder.mark());
-            let child_eps = EPS_CHILD_POOL[start + i];
-            materialize_eps(child_eps, mark_stack, builder);
+        if prod.slots_len == 0 {{
+            for i in 0..len {{
+                let child_eps = EPS_CHILD_POOL[start + i];
+                materialize_eps(child_eps, mark_stack, builder);
+            }}
+            if let Some(nk) = prod.node_kind {{
+                builder.wrap(lhs_mark, nk);
+            }}
+        }} else {{
+            let base = mark_stack.len();
+            for i in 0..len {{
+                mark_stack.push(builder.mark());
+                let child_eps = EPS_CHILD_POOL[start + i];
+                materialize_eps(child_eps, mark_stack, builder);
+            }}
+            apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
+            mark_stack.truncate(base);
         }}
-        apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
-        mark_stack.truncate(base);
     }}
 
     #[inline(always)]
@@ -1522,7 +1844,7 @@ mod glr_rt {{
             let s_start = prod.slots_start as usize;
             let s_end = s_start + prod.slots_len as usize;
             let rhs_len = slot_marks.len();
-            for &(slot_u16, field_raw) in &SLOTS[s_start..s_end] {{
+            for &(slot_u16, field) in &SLOTS[s_start..s_end] {{
                 let slot_i = slot_u16 as usize;
                 let start = if slot_i < rhs_len {{
                     slot_marks[slot_i]
@@ -1534,20 +1856,20 @@ mod glr_rt {{
                 }} else {{
                     builder.pending_len() as u32
                 }};
-                builder.tag_range(start, end, FieldId::from_u32(field_raw));
+                builder.tag_range(start, end, field);
             }}
         }}
-        if prod.node_kind != u32::MAX {{
-            builder.wrap(lhs_mark, NodeKind::from_u32(prod.node_kind));
+        if let Some(nk) = prod.node_kind {{
+            builder.wrap(lhs_mark, nk);
         }}
     }}
 
     #[inline(always)]
     fn nt_len(tokens: &[Token], non_trivia: &[u32]) -> usize {{
         if HAS_TRIVIA {{
-            non_trivia.len()
+            non_trivia.len().saturating_sub(1)
         }} else {{
-            tokens.len()
+            tokens.len().saturating_sub(1)
         }}
     }}
 
@@ -1562,10 +1884,9 @@ mod glr_rt {{
 
     #[inline(always)]
     fn nt_get(tokens: &[Token], non_trivia: &[u32], pos: usize) -> Option<u32> {{
-        if HAS_TRIVIA {{
-            non_trivia.get(pos).copied()
-        }} else if pos < tokens.len() {{
-            Some(pos as u32)
+        let len = nt_len(tokens, non_trivia);
+        if pos < len {{
+            Some(nt_at(non_trivia, pos))
         }} else {{
             None
         }}
@@ -1573,9 +1894,8 @@ mod glr_rt {{
 
     #[inline(always)]
     fn col_at(tokens: &[Token], non_trivia: &[u32], pos: usize) -> u16 {{
-        nt_get(tokens, non_trivia, pos)
-            .and_then(|ti| tokens.get(ti as usize))
-            .map_or(EOF_COL, |t| t.kind.as_u16())
+        let ti = nt_at(non_trivia, pos) as usize;
+        tokens[ti].kind.as_u16()
     }}
 
     enum DetResult<'src> {{
@@ -1590,44 +1910,67 @@ mod glr_rt {{
         non_trivia: &[u32],
     ) -> DetResult<'src> {{
         let len = nt_len(&tokens, non_trivia);
-        let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
+        let mut builder = if HAS_CONFLICTS {{
+            TreeBuilder::new_with_cap_and_sentinels(source, tokens, trivia_mask, 64, 1)
+        }} else {{
+            TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1)
+        }};
         let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
         stack.push((0, 0));
-        let mut det_marks: Vec<u32> = Vec::with_capacity(16);
-        let mut eps_marks: Vec<u32> = Vec::with_capacity(16);
+        let mut det_marks: Vec<u32> = Vec::new();
+        let mut eps_marks: Vec<u32> = Vec::new();
         let mut pos = 0usize;
         let mut state = 0u32;
         let mut reduce_streak = 0usize;
         let max_streak = PRODS.len().saturating_add(16);
-        let (mut col, mut tok_idx_raw) = if pos < len {{
-            let ti = nt_at(non_trivia, pos);
-            (builder.token(ti).kind.as_u16(), ti)
-        }} else {{
-            (EOF_COL, NONE)
-        }};
+        let mut col = builder.token(nt_at(non_trivia, 0)).kind.as_u16();
+        let mut raw = action_raw(state, col);
 
         loop {{
-            let raw = action_raw(state, col);
             let tag = raw & !ACTION_PAYLOAD_MASK;
             let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
             match tag {{
                 ACTION_SHIFT => {{
-                    if tok_idx_raw == NONE {{
+                    if pos >= len {{
                         let (t, m) = builder.into_tokens();
                         return DetResult::Fallback(t, m);
                     }}
                     let mark = builder.mark();
-                    builder.push_token(tok_idx_raw, FieldId::{none_fld});
+                    builder.push_token(nt_at(non_trivia, pos), FieldId::{none_fld});
                     stack.push((payload, mark));
                     state = payload;
                     pos += 1;
                     reduce_streak = 0;
-                    (col, tok_idx_raw) = if pos < len {{
-                        let ti = nt_at(non_trivia, pos);
-                        (builder.token(ti).kind.as_u16(), ti)
-                    }} else {{
-                        (EOF_COL, NONE)
-                    }};
+                    col = builder.token(nt_at(non_trivia, pos)).kind.as_u16();
+                    raw = action_raw(state, col);
+                }}
+                ACTION_UNIT => {{
+                    let slen = stack.len();
+                    if slen < 2 {{
+                        let (t, m) = builder.into_tokens();
+                        return DetResult::Fallback(t, m);
+                    }}
+                    let base_state = stack[slen - 2].0;
+                    let mut rn_id = payload;
+                    loop {{
+                        reduce_streak += 1;
+                        if reduce_streak > max_streak {{
+                            let (t, m) = builder.into_tokens();
+                            return DetResult::Fallback(t, m);
+                        }}
+                        let lhs = RN_REDUCTIONS[rn_id as usize].lhs;
+                        let Some(goto_state) = goto(base_state, lhs) else {{
+                            let (t, m) = builder.into_tokens();
+                            return DetResult::Fallback(t, m);
+                        }};
+                        state = goto_state;
+                        raw = action_raw(state, col);
+                        if (raw & !ACTION_PAYLOAD_MASK) != ACTION_UNIT {{
+                            break;
+                        }}
+                        rn_id = (raw & ACTION_PAYLOAD_MASK) as u32;
+                    }}
+                    stack[slen - 1].0 = state;
                 }}
                 ACTION_REDUCE => {{
                     reduce_streak += 1;
@@ -1637,15 +1980,14 @@ mod glr_rt {{
                     }}
                     let rn = RN_REDUCTIONS[payload as usize];
                     let prod = PRODS[rn.prod_id as usize];
-                    if rn.pop_len == 1
-                        && rn.eps_tail_len == 0
-                        && prod.slots_len == 0
-                        && prod.node_kind == u32::MAX
-                    {{
+                    if rn.pop_len == 1 && rn.eps_tail_len == 0 && prod.slots_len == 0 {{
                         let slen = stack.len();
                         if slen < 2 {{
                             let (t, m) = builder.into_tokens();
                             return DetResult::Fallback(t, m);
+                        }}
+                        if let Some(nk) = prod.node_kind {{
+                            builder.wrap(stack[slen - 1].1, nk);
                         }}
                         let Some(goto_state) = goto(stack[slen - 2].0, rn.lhs) else {{
                             let (t, m) = builder.into_tokens();
@@ -1653,6 +1995,7 @@ mod glr_rt {{
                         }};
                         stack[slen - 1].0 = goto_state;
                         state = goto_state;
+                        raw = action_raw(state, col);
                     }} else {{
                         let pop_len = rn.pop_len as usize;
                         if stack.len() <= pop_len {{
@@ -1666,8 +2009,28 @@ mod glr_rt {{
                             builder.mark()
                         }};
                         if prod.slots_len == 0 && rn.eps_tail_len == 0 {{
-                            if prod.node_kind != u32::MAX {{
-                                builder.wrap(lhs_mark, NodeKind::from_u32(prod.node_kind));
+                            if let Some(nk) = prod.node_kind {{
+                                builder.wrap(lhs_mark, nk);
+                            }}
+                        }} else if rn.eps_tail_len == 0 {{
+                            let s_start = prod.slots_start as usize;
+                            let s_end = s_start + prod.slots_len as usize;
+                            for &(slot_u16, field) in &SLOTS[s_start..s_end] {{
+                                let slot_i = slot_u16 as usize;
+                                let start = if slot_i < pop_len {{
+                                    stack[base + slot_i].1
+                                }} else {{
+                                    builder.pending_len() as u32
+                                }};
+                                let end = if slot_i + 1 < pop_len {{
+                                    stack[base + slot_i + 1].1
+                                }} else {{
+                                    builder.pending_len() as u32
+                                }};
+                                builder.tag_range(start, end, field);
+                            }}
+                            if let Some(nk) = prod.node_kind {{
+                                builder.wrap(lhs_mark, nk);
                             }}
                         }} else {{
                             det_marks.clear();
@@ -1690,6 +2053,7 @@ mod glr_rt {{
                         }};
                         stack.push((goto_state, lhs_mark));
                         state = goto_state;
+                        raw = action_raw(state, col);
                     }}
                 }}
                 ACTION_ACCEPT => {{
@@ -1751,25 +2115,26 @@ mod glr_rt {{
         }}
 
         if let Some(root_sppf) = engine.accepted_sppf {{
-            if let Some(err) = find_ambiguity(
-                source,
-                &tokens,
-                non_trivia,
-                &engine.sppf,
-                &engine.sppf_families,
-                &engine.sppf_children,
-                root_sppf,
-            ) {{
+            if (HAS_AMBIGUOUS_EPS || engine.any_ambiguous_family)
+                && let Some(err) = find_ambiguity(
+                    source,
+                    &tokens,
+                    non_trivia,
+                    &engine.sppf,
+                    &engine.sppf_families,
+                    &engine.sppf_children,
+                    root_sppf,
+                )
+            {{
                 return Err(err);
             }}
-            let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
+            let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
             let mut mark_stack = Vec::with_capacity(16);
-            materialize_sppf(
+            materialize_sppf_unambiguous(
                 root_sppf,
                 &engine.sppf,
                 &engine.sppf_families,
                 &engine.sppf_children,
-                None,
                 &mut mark_stack,
                 &mut builder,
             );
@@ -1836,25 +2201,32 @@ mod glr_rt {{
 
         if pos >= total_toks {{
             if let Some(root_sppf) = engine.accepted_sppf {{
-                if let Some(err) = find_ambiguity(
-                    source,
-                    &tokens,
-                    non_trivia,
-                    &engine.sppf,
-                    &engine.sppf_families,
-                    &engine.sppf_children,
-                    root_sppf,
-                ) {{
-                    if errors.len() < max_errors {{
-                        errors.push(err);
+                let maybe_ambig = HAS_AMBIGUOUS_EPS || engine.any_ambiguous_family;
+                if maybe_ambig {{
+                    if let Some(err) = find_ambiguity(
+                        source,
+                        &tokens,
+                        non_trivia,
+                        &engine.sppf,
+                        &engine.sppf_families,
+                        &engine.sppf_children,
+                        root_sppf,
+                    ) {{
+                        if errors.len() < max_errors {{
+                            errors.push(err);
+                        }}
                     }}
                 }}
-                let best_fam = compute_best_families(
-                    &engine.sppf,
-                    &engine.sppf_families,
-                    &engine.sppf_children,
-                );
-                let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
+                let best_fam = if maybe_ambig {{
+                    Some(compute_best_families(
+                        &engine.sppf,
+                        &engine.sppf_families,
+                        &engine.sppf_children,
+                    ))
+                }} else {{
+                    None
+                }};
+                let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
                 let mut mark_stack = Vec::with_capacity(16);
                 for &tok_idx in &skipped_tokens {{
                     let m = builder.mark();
@@ -1866,7 +2238,7 @@ mod glr_rt {{
                     &engine.sppf,
                     &engine.sppf_families,
                     &engine.sppf_children,
-                    Some(&best_fam),
+                    best_fam.as_deref(),
                     &mut mark_stack,
                     &mut builder,
                 );
@@ -1888,12 +2260,16 @@ mod glr_rt {{
             ));
         }}
 
-        let best_fam = compute_best_families(
-            &engine.sppf,
-            &engine.sppf_families,
-            &engine.sppf_children,
-        );
-        let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
+        let best_fam = if HAS_AMBIGUOUS_EPS || engine.any_ambiguous_family {{
+            Some(compute_best_families(
+                &engine.sppf,
+                &engine.sppf_families,
+                &engine.sppf_children,
+            ))
+        }} else {{
+            None
+        }};
+        let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
         let mut mark_stack = Vec::with_capacity(16);
         for sppf_id in collect_partial_derivations(&engine.gss, &engine.gss_edges, &engine.frontier) {{
             materialize_sppf(
@@ -1901,7 +2277,7 @@ mod glr_rt {{
                 &engine.sppf,
                 &engine.sppf_families,
                 &engine.sppf_children,
-                Some(&best_fam),
+                best_fam.as_deref(),
                 &mut mark_stack,
                 &mut builder,
             );
@@ -1930,12 +2306,13 @@ mod glr_rt {{
     .ok();
 
     let init_nt = if has_trivia {
-        "    let mut non_trivia = Vec::with_capacity(tokens.len());
+        "    let mut non_trivia = Vec::with_capacity(trivia_mask.len() + 1);
     for (i, &is_t) in trivia_mask.iter().enumerate() {
         if !is_t {
             non_trivia.push(i as u32);
         }
-    }"
+    }
+    non_trivia.push((tokens.len() - 1) as u32);"
     } else {
         "    let non_trivia: [u32; 0] = [];"
     };
@@ -1944,7 +2321,7 @@ mod glr_rt {{
         out,
         "#[allow(dead_code)]
 pub fn parse<'src>(source: &'src str) -> Result<Parsed<'src>, ParseError> {{
-    let (tokens, trivia_mask) = Lexer::tokenize(source)?;
+    let (tokens, trivia_mask) = Lexer::tokenize_with_sentinels::<1>(source)?;
 {init_nt}
     let tree = glr_rt::parse_tokens(source, tokens, trivia_mask, &non_trivia)?;
     Ok(Parsed {{ tree }})
@@ -1956,7 +2333,7 @@ pub fn parse_recovering<'src>(
     options: RecoveryOptions,
 ) -> ParseReport<'src> {{
     let (tokens, trivia_mask, errors) =
-        Lexer::tokenize_recovering(source, options.max_errors);
+        Lexer::tokenize_recovering_with_sentinels::<1>(source, options.max_errors);
 {init_nt}
     glr_rt::parse_tokens_recovering(
         source,

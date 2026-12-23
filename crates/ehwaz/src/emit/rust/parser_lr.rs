@@ -2,10 +2,141 @@ use std::fmt::Write;
 
 use crate::arena::Idx;
 use crate::emit::symbols::{Language, string_literal};
-use crate::plan::{ACTION_PAYLOAD_MASK, ACTION_TAG_SHIFT, CompiledGrammar, LrPlan};
+use crate::plan::{
+    ACTION_ACCEPT, ACTION_ERROR, ACTION_PAYLOAD_MASK, ACTION_REDUCE, ACTION_SHIFT,
+    ACTION_TAG_SHIFT, CompiledGrammar, LrPlan,
+};
 use crate::schema::TreeRecipe;
 
 use super::names::RustNames;
+
+const TAG_ERR: u8 = 0;
+const TAG_SHIFT: u8 = 1;
+const TAG_REDUCE: u8 = 2;
+const TAG_ACCEPT: u8 = 3;
+const TAG_UNIT: u8 = 4;
+
+fn build_optimized_actions(plan: &LrPlan) -> Vec<(u8, u32)> {
+    let num_states = plan.num_states as usize;
+    let num_terms = plan.num_terminals as usize;
+    let num_nts = plan.num_nonterminals as usize;
+
+    // Identify transparent unit productions (rhs_len == 1, no slots, transparent).
+    let unit_lhs: Vec<Option<u32>> = plan
+        .productions
+        .iter()
+        .map(|p| {
+            if p.rhs_len == 1
+                && matches!(&p.recipe, TreeRecipe::Transparent { slots } if slots.is_empty())
+            {
+                Some(p.lhs)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut actions: Vec<(u8, u32)> = Vec::with_capacity(plan.action.len());
+    for &raw in &plan.action {
+        let tag = raw & !ACTION_PAYLOAD_MASK;
+        let payload = raw & ACTION_PAYLOAD_MASK;
+        let entry = match tag {
+            ACTION_SHIFT => (TAG_SHIFT, payload),
+            ACTION_REDUCE => {
+                if let Some(lhs) = unit_lhs.get(payload as usize).copied().flatten() {
+                    (TAG_UNIT, lhs)
+                } else {
+                    (TAG_REDUCE, payload)
+                }
+            }
+            ACTION_ACCEPT => (TAG_ACCEPT, 0),
+            ACTION_ERROR => (TAG_ERR, 0),
+            _ => (TAG_ERR, 0),
+        };
+        actions.push(entry);
+    }
+
+    // Build incoming predecessor list for every state so we can perform sound,
+    // zero-state, unique-outcome unit-chain shortcutting.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); num_states];
+    for p in 0..num_states {
+        let row = p * num_terms;
+        for col in 0..num_terms {
+            if actions[row + col].0 == TAG_SHIFT {
+                let s = actions[row + col].1 as usize;
+                if s < num_states && !preds[s].contains(&p) {
+                    preds[s].push(p);
+                }
+            }
+        }
+        let grow = p * num_nts;
+        for nt in 0..num_nts {
+            let s = plan.goto[grow + nt];
+            if s != u32::MAX {
+                let su = s as usize;
+                if su < num_states && !preds[su].contains(&p) {
+                    preds[su].push(p);
+                }
+            }
+        }
+    }
+
+    // Fixed-point closure: if ACTION[s, col] == UNIT(nt1) and for every predecessor p
+    // of s, s2 = GOTO[p, nt1] exists and ACTION[s2, col] == UNIT(nt2) for the SAME
+    // nt2 (!= nt1), rewrite ACTION[s, col] = UNIT(nt2).
+    let max_passes = num_nts.clamp(1, 32);
+    let mut next_actions = actions.clone();
+    for _ in 0..max_passes {
+        let mut changed = false;
+        for (s, state_preds) in preds.iter().enumerate().take(num_states).skip(1) {
+            if state_preds.is_empty() {
+                continue;
+            }
+            let row = s * num_terms;
+            for col in 0..num_terms {
+                let (tag, nt1) = actions[row + col];
+                if tag != TAG_UNIT {
+                    continue;
+                }
+                let mut agreed_nt2: Option<u32> = None;
+                let mut all_agree = true;
+                for &p in state_preds {
+                    let s2 = plan.goto[p * num_nts + nt1 as usize];
+                    if s2 == u32::MAX || (s2 as usize) >= num_states {
+                        all_agree = false;
+                        break;
+                    }
+                    let (t2, nt2) = actions[s2 as usize * num_terms + col];
+                    if t2 != TAG_UNIT || nt2 == nt1 {
+                        all_agree = false;
+                        break;
+                    }
+                    match agreed_nt2 {
+                        None => agreed_nt2 = Some(nt2),
+                        Some(prev) if prev == nt2 => {}
+                        Some(_) => {
+                            all_agree = false;
+                            break;
+                        }
+                    }
+                }
+                if all_agree
+                    && let Some(nt2) = agreed_nt2
+                    && nt2 != nt1
+                {
+                    next_actions[row + col] = (TAG_UNIT, nt2);
+                    changed = true;
+                }
+            }
+        }
+        actions.clone_from(&next_actions);
+        if !changed {
+            break;
+        }
+    }
+
+    actions
+}
 
 pub(super) fn emit_lr_parser(
     out: &mut String,
@@ -17,43 +148,58 @@ pub(super) fn emit_lr_parser(
     let none_fld = &names.field_none_variant;
     let has_trivia = !compiled.hir.trivia_terms.is_empty();
 
-    let use_u16_action = plan.num_states < (1 << 14) && plan.productions.len() < (1 << 14);
+    let opt_actions = build_optimized_actions(plan);
+
+    let use_u16_action = plan.num_states < (1 << 13)
+        && plan.productions.len() < (1 << 13)
+        && plan.num_nonterminals < (1 << 13);
     let use_u16_goto = plan.num_states < u16::MAX as u32;
+
+    let state_stride = (plan.num_states as usize).next_power_of_two().max(1);
+    let act_stride = (plan.num_terminals as usize).next_power_of_two().max(1);
+    let goto_stride = (plan.num_nonterminals as usize).next_power_of_two().max(1);
+    let use_2d_tables = use_u16_action
+        && use_u16_goto
+        && state_stride.saturating_mul(act_stride) <= 65_536
+        && state_stride.saturating_mul(goto_stride) <= 65_536;
 
     if use_u16_action {
         writeln!(
             out,
             "#[allow(dead_code)]
-const LR_ACTION_TAG_SHIFT: u32 = 14;
-#[allow(dead_code)]
-const LR_ACTION_PAYLOAD_MASK: u16 = 0x3FFF;
+const LR_ACTION_PAYLOAD_MASK: u16 = 0x1FFF;
 #[allow(dead_code)]
 const LR_ACTION_ERROR: u16 = 0;
 #[allow(dead_code)]
-const LR_ACTION_SHIFT: u16 = 1 << 14;
+const LR_ACTION_SHIFT: u16 = 1 << 13;
 #[allow(dead_code)]
-const LR_ACTION_REDUCE: u16 = 2 << 14;
+const LR_ACTION_REDUCE: u16 = 2 << 13;
 #[allow(dead_code)]
-const LR_ACTION_ACCEPT: u16 = 3 << 14;"
+const LR_ACTION_ACCEPT: u16 = 3 << 13;
+#[allow(dead_code)]
+const LR_ACTION_UNIT: u16 = 4 << 13;"
         )
         .ok();
     } else {
+        let shift = 29u32;
+        let mask = (1u32 << shift) - 1;
         writeln!(
             out,
             "#[allow(dead_code)]
-const LR_ACTION_TAG_SHIFT: u32 = {ACTION_TAG_SHIFT};
-#[allow(dead_code)]
-const LR_ACTION_PAYLOAD_MASK: u32 = {ACTION_PAYLOAD_MASK};
+const LR_ACTION_PAYLOAD_MASK: u32 = {mask};
 #[allow(dead_code)]
 const LR_ACTION_ERROR: u32 = 0;
 #[allow(dead_code)]
-const LR_ACTION_SHIFT: u32 = 1 << {ACTION_TAG_SHIFT};
+const LR_ACTION_SHIFT: u32 = 1 << {shift};
 #[allow(dead_code)]
-const LR_ACTION_REDUCE: u32 = 2 << {ACTION_TAG_SHIFT};
+const LR_ACTION_REDUCE: u32 = 2 << {shift};
 #[allow(dead_code)]
-const LR_ACTION_ACCEPT: u32 = 3 << {ACTION_TAG_SHIFT};"
+const LR_ACTION_ACCEPT: u32 = 3 << {shift};
+#[allow(dead_code)]
+const LR_ACTION_UNIT: u32 = 4 << {shift};"
         )
         .ok();
+        let _ = (ACTION_TAG_SHIFT, ACTION_PAYLOAD_MASK);
     }
 
     writeln!(
@@ -73,30 +219,93 @@ const LR_EOF_COL: u16 = {};",
     )
     .ok();
 
-    if use_u16_action {
-        let packed_action: Vec<u16> = plan
-            .action
+    if use_2d_tables {
+        let packed_action: Vec<u16> = opt_actions
             .iter()
-            .map(|&raw| {
-                let tag = (raw >> ACTION_TAG_SHIFT) as u16;
-                let payload = (raw & ACTION_PAYLOAD_MASK) as u16;
-                (tag << 14) | payload
-            })
+            .map(|&(tag, payload)| ((tag as u16) << 13) | (payload as u16))
             .collect();
-        emit_u16_array(out, "LR_ACTION", &packed_action);
-    } else {
-        emit_u32_array(out, "LR_ACTION", &plan.action);
-    }
+        emit_u16_array(out, "LR_ACTION_RAW", &packed_action);
 
-    if use_u16_goto {
         let packed_goto: Vec<u16> = plan
             .goto
             .iter()
             .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
             .collect();
-        emit_u16_array(out, "LR_GOTO", &packed_goto);
+        emit_u16_array(out, "LR_GOTO_RAW", &packed_goto);
+
+        let state_mask = state_stride - 1;
+        let act_mask = act_stride - 1;
+        let goto_mask = goto_stride - 1;
+        writeln!(
+            out,
+            "#[allow(dead_code)]
+const LR_STATE_MASK: usize = {state_mask};
+#[allow(dead_code)]
+const LR_ACT_MASK: usize = {act_mask};
+#[allow(dead_code)]
+const LR_GOTO_MASK: usize = {goto_mask};
+#[allow(dead_code)]
+const LR_ACTION: [[u16; {act_stride}]; {state_stride}] = {{
+    let mut table = [[0u16; {act_stride}]; {state_stride}];
+    let mut s = 0usize;
+    while s < LR_NUM_STATES {{
+        let mut c = 0usize;
+        while c < LR_NUM_TERMINALS {{
+            table[s][c] = LR_ACTION_RAW[s * LR_NUM_TERMINALS + c];
+            c += 1;
+        }}
+        s += 1;
+    }}
+    table
+}};
+#[allow(dead_code)]
+const LR_GOTO: [[u16; {goto_stride}]; {state_stride}] = {{
+    let mut table = [[u16::MAX; {goto_stride}]; {state_stride}];
+    let mut s = 0usize;
+    while s < LR_NUM_STATES {{
+        let mut n = 0usize;
+        while n < LR_NUM_NONTERMINALS {{
+            table[s][n] = LR_GOTO_RAW[s * LR_NUM_NONTERMINALS + n];
+            n += 1;
+        }}
+        s += 1;
+    }}
+    table
+}};"
+        )
+        .ok();
+    } else if use_u16_action {
+        let packed_action: Vec<u16> = opt_actions
+            .iter()
+            .map(|&(tag, payload)| ((tag as u16) << 13) | (payload as u16))
+            .collect();
+        emit_u16_array(out, "LR_ACTION", &packed_action);
+        if use_u16_goto {
+            let packed_goto: Vec<u16> = plan
+                .goto
+                .iter()
+                .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
+                .collect();
+            emit_u16_array(out, "LR_GOTO", &packed_goto);
+        } else {
+            emit_u32_array(out, "LR_GOTO", &plan.goto);
+        }
     } else {
-        emit_u32_array(out, "LR_GOTO", &plan.goto);
+        let packed_action: Vec<u32> = opt_actions
+            .iter()
+            .map(|&(tag, payload)| ((tag as u32) << 29) | payload)
+            .collect();
+        emit_u32_array(out, "LR_ACTION", &packed_action);
+        if use_u16_goto {
+            let packed_goto: Vec<u16> = plan
+                .goto
+                .iter()
+                .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
+                .collect();
+            emit_u16_array(out, "LR_GOTO", &packed_goto);
+        } else {
+            emit_u32_array(out, "LR_GOTO", &plan.goto);
+        }
     }
 
     writeln!(
@@ -105,7 +314,7 @@ const LR_EOF_COL: u16 = {};",
 #[derive(Clone, Copy)]
 struct LrProd {{
     lhs: u32,
-    node_kind: u32,
+    node_kind: Option<NodeKind>,
     slots_start: u32,
     rhs_len: u16,
     slots_len: u16,
@@ -113,15 +322,18 @@ struct LrProd {{
     )
     .ok();
 
-    let mut flat_slots: Vec<(u16, u32)> = Vec::new();
+    let mut flat_slots: Vec<(u16, String)> = Vec::new();
     if plan.productions.is_empty() {
         writeln!(out, "#[allow(dead_code)]\nconst LR_PRODS: &[LrProd] = &[];").ok();
     } else {
         writeln!(out, "#[allow(dead_code)]\nconst LR_PRODS: &[LrProd] = &[").ok();
         for p in &plan.productions {
-            let nk = match p.recipe {
-                TreeRecipe::Transparent { .. } => u32::MAX,
-                TreeRecipe::Construct { kind, .. } => kind.as_u32(),
+            let nk_expr = match p.recipe {
+                TreeRecipe::Transparent { .. } => "None".to_string(),
+                TreeRecipe::Construct { kind, .. } => {
+                    let var = names.node_kind_variant(kind).expect("valid NodeKindId");
+                    format!("Some(NodeKind::{var})")
+                }
             };
             let slots = match &p.recipe {
                 TreeRecipe::Transparent { slots } | TreeRecipe::Construct { slots, .. } => slots,
@@ -129,12 +341,13 @@ struct LrProd {{
             let s_start = flat_slots.len() as u32;
             let s_len = slots.len() as u16;
             for sr in slots {
-                flat_slots.push((sr.slot, sr.field.as_u32()));
+                let fld_var = names.field_variant(sr.field).to_string();
+                flat_slots.push((sr.slot, fld_var));
             }
             writeln!(
                 out,
-                "    LrProd {{ lhs: {}, node_kind: {}, slots_start: {s_start}, rhs_len: {}, slots_len: {s_len} }},",
-                p.lhs, nk, p.rhs_len
+                "    LrProd {{ lhs: {}, node_kind: {nk_expr}, slots_start: {s_start}, rhs_len: {}, slots_len: {s_len} }},",
+                p.lhs, p.rhs_len
             )
             .ok();
         }
@@ -144,21 +357,21 @@ struct LrProd {{
     if flat_slots.is_empty() {
         writeln!(
             out,
-            "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, u32)] = &[];"
+            "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, FieldId)] = &[];"
         )
         .ok();
     } else {
         writeln!(
             out,
-            "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, u32)] = &["
+            "#[allow(dead_code)]\nconst LR_SLOTS: &[(u16, FieldId)] = &["
         )
         .ok();
-        for (i, &(slot, field_raw)) in flat_slots.iter().enumerate() {
-            if i % 10 == 0 {
+        for (i, (slot, fld_var)) in flat_slots.iter().enumerate() {
+            if i % 6 == 0 {
                 out.push_str("    ");
             }
-            write!(out, "({slot}, {field_raw}),").ok();
-            if i % 10 == 9 || i + 1 == flat_slots.len() {
+            write!(out, "({slot}, FieldId::{fld_var}),").ok();
+            if i % 6 == 5 || i + 1 == flat_slots.len() {
                 out.push('\n');
             } else {
                 out.push(' ');
@@ -195,21 +408,58 @@ struct LrProd {{
     emit_u32_array(out, "LR_STATE_CTX_RULES", &ctx_rules);
 
     let action_ret_ty = if use_u16_action { "u16" } else { "u32" };
-    let goto_body = if use_u16_goto {
-        "match LR_GOTO.get(idx).copied() {
+
+    if use_2d_tables {
+        writeln!(
+            out,
+            "#[allow(dead_code)]
+#[inline(always)]
+fn lr_action_raw(state: u32, col: u16) -> u16 {{
+    LR_ACTION[state as usize & LR_STATE_MASK][col as usize & LR_ACT_MASK]
+}}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn lr_goto(state: u32, nt: u32) -> Option<u32> {{
+    let v = LR_GOTO[state as usize & LR_STATE_MASK][nt as usize & LR_GOTO_MASK];
+    if v != u16::MAX {{ Some(v as u32) }} else {{ None }}
+}}
+
+#[cold]
+#[inline(never)]
+#[allow(dead_code)]
+fn lr_expected_terminals(state: u32) -> Vec<String> {{
+    let mut expected = Vec::new();
+    let s = state as usize;
+    if s < LR_NUM_STATES {{
+        let row = &LR_ACTION[s][..LR_NUM_TERMINALS];
+        for (col, &raw) in row.iter().enumerate() {{
+            if (raw & !LR_ACTION_PAYLOAD_MASK) != LR_ACTION_ERROR {{
+                let disp = TokenKind::from_u16(col as u16)
+                    .map_or(\"<EOF>\", TokenKind::display);
+                expected.push(disp.to_string());
+            }}
+        }}
+    }}
+    expected
+}}"
+        )
+        .ok();
+    } else {
+        let goto_body = if use_u16_goto {
+            "match LR_GOTO.get(idx).copied() {
         Some(v) if v != u16::MAX => Some(v as u32),
         _ => None,
     }"
-    } else {
-        "match LR_GOTO.get(idx).copied() {
+        } else {
+            "match LR_GOTO.get(idx).copied() {
         Some(v) if v != u32::MAX => Some(v),
         _ => None,
     }"
-    };
-
-    writeln!(
-        out,
-        "#[allow(dead_code)]
+        };
+        writeln!(
+            out,
+            "#[allow(dead_code)]
 #[inline(always)]
 fn lr_action_raw(state: u32, col: u16) -> {action_ret_ty} {{
     let c = col as usize;
@@ -248,9 +498,14 @@ fn lr_expected_terminals(state: u32) -> Vec<String> {{
         }}
     }}
     expected
-}}
+}}"
+        )
+        .ok();
+    }
 
-#[cold]
+    writeln!(
+        out,
+        "#[cold]
 #[inline(never)]
 #[allow(dead_code)]
 fn lr_state_rules(state: u32) -> Vec<String> {{
@@ -312,15 +567,27 @@ fn lr_reduce(
     stack: &mut Vec<(u32, u32)>,
 ) -> Option<u32> {{
     let rhs_len = prod.rhs_len as usize;
-    if stack.len() <= rhs_len {{
+    let slen = stack.len();
+    if slen <= rhs_len {{
         return None;
     }}
-    let base = stack.len() - rhs_len;
+    if rhs_len == 1 && prod.slots_len == 0 {{
+        let top_state = stack[slen - 2].0;
+        if let Some(nk) = prod.node_kind {{
+            let lhs_mark = stack[slen - 1].1;
+            builder.wrap(lhs_mark, nk);
+        }}
+        let goto_state = lr_goto(top_state, prod.lhs)?;
+        stack[slen - 1].0 = goto_state;
+        return Some(goto_state);
+    }}
+
+    let base = slen - rhs_len;
 
     if prod.slots_len > 0 {{
         let slots_start = prod.slots_start as usize;
         let slots_end = slots_start + prod.slots_len as usize;
-        for &(slot_u16, field_raw) in &LR_SLOTS[slots_start..slots_end] {{
+        for &(slot_u16, field) in &LR_SLOTS[slots_start..slots_end] {{
             let slot_i = slot_u16 as usize;
             let start = if slot_i < rhs_len {{
                 stack[base + slot_i].1
@@ -332,7 +599,7 @@ fn lr_reduce(
             }} else {{
                 builder.pending_len() as u32
             }};
-            builder.tag_range(start, end, FieldId::from_u32(field_raw));
+            builder.tag_range(start, end, field);
         }}
     }}
 
@@ -342,8 +609,8 @@ fn lr_reduce(
         builder.mark()
     }};
 
-    if prod.node_kind != u32::MAX {{
-        builder.wrap(lhs_mark, NodeKind::from_u32(prod.node_kind));
+    if let Some(nk) = prod.node_kind {{
+        builder.wrap(lhs_mark, nk);
     }}
 
     stack.truncate(base);
@@ -355,32 +622,40 @@ fn lr_reduce(
     )
     .ok();
 
-    let (init_nt, load_lookahead, tok_len_expr, tok_at_fn) = if has_trivia {
+    let (
+        init_nt,
+        load_col_init,
+        load_col_next,
+        shift_tok_idx,
+        cur_tok_opt,
+        tok_len_expr,
+        tok_at_fn,
+    ) = if has_trivia {
         (
-            "    let mut non_trivia = Vec::with_capacity(tokens.len());
+            "    let mut non_trivia = Vec::with_capacity(trivia_mask.len() + 1);
     for (i, &is_t) in trivia_mask.iter().enumerate() {
         if !is_t {
             non_trivia.push(i as u32);
         }
-    }",
-            "if pos < non_trivia.len() {
-        let idx = non_trivia[pos];
-        (builder.token(idx).kind.as_u16(), idx)
-    } else {
-        (LR_EOF_COL, u32::MAX)
-    }",
-            "non_trivia.len()",
+    }
+    let token_count = non_trivia.len();
+    let eof_idx = (tokens.len() - 1) as u32;
+    non_trivia.push(eof_idx);",
+            "builder.token(non_trivia[0]).kind.as_u16()",
+            "builder.token(non_trivia[pos]).kind.as_u16()",
+            "non_trivia[pos]",
+            "(pos < token_count).then(|| non_trivia[pos])",
+            "token_count",
             "non_trivia[pos]",
         )
     } else {
         (
-            "",
-            "if pos < builder.tokens.len() {
-        (builder.tokens[pos].kind.as_u16(), pos as u32)
-    } else {
-        (LR_EOF_COL, u32::MAX)
-    }",
-            "builder.tokens.len()",
+            "    let token_count = tokens.len() - 1;",
+            "builder.tokens[0].kind.as_u16()",
+            "builder.tokens[pos].kind.as_u16()",
+            "pos as u32",
+            "(pos < token_count).then_some(pos as u32)",
+            "token_count",
             "pos as u32",
         )
     };
@@ -389,62 +664,67 @@ fn lr_reduce(
         out,
         "#[allow(dead_code)]
 pub fn parse<'src>(source: &'src str) -> Result<Parsed<'src>, ParseError> {{
-    let (tokens, trivia_mask) = Lexer::tokenize(source)?;
+    let (tokens, trivia_mask) = Lexer::tokenize_with_sentinels::<1>(source)?;
 {init_nt}
-    let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
+    let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
     let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
     stack.push((0, 0));
     let mut pos = 0usize;
     let mut state = 0u32;
-    let (mut col, mut tok_idx_raw) = {load_lookahead};
+    let mut col = {load_col_init};
+    let mut raw = lr_action_raw(state, col);
 
     loop {{
-        let raw = lr_action_raw(state, col);
         let tag = raw & !LR_ACTION_PAYLOAD_MASK;
         let payload = (raw & LR_ACTION_PAYLOAD_MASK) as u32;
 
         match tag {{
             LR_ACTION_SHIFT => {{
-                if tok_idx_raw == u32::MAX {{
+                if pos >= token_count {{
                     return Err(lr_build_error(source, &builder, None, state));
                 }}
                 let mark = builder.mark();
-                builder.push_token(tok_idx_raw, FieldId::{none_fld});
+                builder.push_token({shift_tok_idx}, FieldId::{none_fld});
                 stack.push((payload, mark));
                 state = payload;
                 pos += 1;
-                (col, tok_idx_raw) = {load_lookahead};
+                col = {load_col_next};
+                raw = lr_action_raw(state, col);
+            }}
+            LR_ACTION_UNIT => {{
+                let slen = stack.len();
+                if slen < 2 {{
+                    return Err(lr_build_error(source, &builder, {cur_tok_opt}, state));
+                }}
+                let top_state = stack[slen - 2].0;
+                let mut nt = payload;
+                loop {{
+                    let Some(goto_state) = lr_goto(top_state, nt) else {{
+                        return Err(lr_build_error(source, &builder, {cur_tok_opt}, state));
+                    }};
+                    state = goto_state;
+                    raw = lr_action_raw(state, col);
+                    if (raw & !LR_ACTION_PAYLOAD_MASK) != LR_ACTION_UNIT {{
+                        break;
+                    }}
+                    nt = (raw & LR_ACTION_PAYLOAD_MASK) as u32;
+                }}
+                stack[slen - 1].0 = state;
             }}
             LR_ACTION_REDUCE => {{
                 let prod = LR_PRODS[payload as usize];
-                if prod.rhs_len == 1 && prod.slots_len == 0 && prod.node_kind == u32::MAX {{
-                    let len = stack.len();
-                    if len < 2 {{
-                        let tok_opt = (tok_idx_raw != u32::MAX).then_some(tok_idx_raw);
-                        return Err(lr_build_error(source, &builder, tok_opt, state));
-                    }}
-                    let top_state = stack[len - 2].0;
-                    let Some(goto_state) = lr_goto(top_state, prod.lhs) else {{
-                        let tok_opt = (tok_idx_raw != u32::MAX).then_some(tok_idx_raw);
-                        return Err(lr_build_error(source, &builder, tok_opt, state));
-                    }};
-                    stack[len - 1].0 = goto_state;
-                    state = goto_state;
-                }} else {{
-                    let Some(goto_state) = lr_reduce(prod, &mut builder, &mut stack) else {{
-                        let tok_opt = (tok_idx_raw != u32::MAX).then_some(tok_idx_raw);
-                        return Err(lr_build_error(source, &builder, tok_opt, state));
-                    }};
-                    state = goto_state;
-                }}
+                let Some(goto_state) = lr_reduce(prod, &mut builder, &mut stack) else {{
+                    return Err(lr_build_error(source, &builder, {cur_tok_opt}, state));
+                }};
+                state = goto_state;
+                raw = lr_action_raw(state, col);
             }}
             LR_ACTION_ACCEPT => {{
                 let tree = builder.finish_top();
                 return Ok(Parsed {{ tree }});
             }}
             _ => {{
-                let tok_opt = (tok_idx_raw != u32::MAX).then_some(tok_idx_raw);
-                return Err(lr_build_error(source, &builder, tok_opt, state));
+                return Err(lr_build_error(source, &builder, {cur_tok_opt}, state));
             }}
         }}
     }}
@@ -456,9 +736,9 @@ pub fn parse_recovering<'src>(
     options: RecoveryOptions,
 ) -> ParseReport<'src> {{
     let (tokens, trivia_mask, mut errors) =
-        Lexer::tokenize_recovering(source, options.max_errors);
+        Lexer::tokenize_recovering_with_sentinels::<1>(source, options.max_errors);
 {init_nt}
-    let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
+    let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
     let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
     stack.push((0, 0));
     let mut pos = 0usize;
@@ -487,6 +767,31 @@ pub fn parse_recovering<'src>(
                     ops_without_advance = 0;
                 }} else {{
                     break;
+                }}
+            }}
+            LR_ACTION_UNIT => {{
+                ops_without_advance += 1;
+                let slen = stack.len();
+                let next_ok = if ops_without_advance <= slen + 64 && slen >= 2 {{
+                    if let Some(goto_state) = lr_goto(stack[slen - 2].0, payload) {{
+                        stack[slen - 1].0 = goto_state;
+                        true
+                    }} else {{
+                        false
+                    }}
+                }} else {{
+                    false
+                }};
+                if !next_ok {{
+                    if let Some(tok_idx) = tok_idx_opt {{
+                        let m = builder.mark();
+                        builder.push_token(tok_idx, FieldId::{none_fld});
+                        builder.wrap(m, NodeKind::{err_nk});
+                        pos += 1;
+                        ops_without_advance = 0;
+                    }} else {{
+                        break;
+                    }}
                 }}
             }}
             LR_ACTION_REDUCE => {{

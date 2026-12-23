@@ -244,6 +244,57 @@ impl ClosureWorkspace {
             }
         }
     }
+
+    /// Right-nulled closure for RNGLR state reductions: only the augmented start
+    /// production (`prod_id == 0`, which emits `Accept` at `dot == 1` rather than an
+    /// RN reduction at `dot == 0`) propagates its inherited lookaheads across a
+    /// nullable suffix. All other items propagate only spontaneous `FIRST(tail)`
+    /// tokens into closed items so that right-nulled reductions do not collide with
+    /// redundant `pop = 0` reductions on the parent's lookahead.
+    pub(super) fn run_closure_rn(
+        &mut self,
+        grammar: &BnfGrammar,
+        nullable: &FixedBitSet,
+        first1: &[FixedBitSet],
+    ) {
+        while let Some(item_idx) = self.worklist.pop_front() {
+            self.in_worklist[item_idx] = false;
+            let (prod_id, dot) = self.keys[item_idx];
+            let rhs = &grammar.productions[prod_id as usize].rhs;
+            let Some(&Sym::NonTerm(b)) = rhs.get(dot as usize) else {
+                continue;
+            };
+            let tail = &rhs[dot as usize + 1..];
+            let inherited = if prod_id == 0 {
+                self.scratch_set.clone_from(&self.sets[item_idx]);
+                Some(&self.scratch_set)
+            } else {
+                None
+            };
+            first_of_seq(tail, inherited, nullable, first1, &mut self.scratch_follow);
+
+            for &q in &grammar.nonterminals[b as usize].prods {
+                let target_item = (q, 0u16);
+                if let Some(&q_idx) = self.item_to_idx.get(&target_item) {
+                    if union_changed(&mut self.sets[q_idx], &self.scratch_follow)
+                        && !self.in_worklist[q_idx]
+                    {
+                        self.in_worklist[q_idx] = true;
+                        self.worklist.push_back(q_idx);
+                    }
+                } else {
+                    let q_idx = self.keys.len();
+                    self.item_to_idx.insert(target_item, q_idx);
+                    self.keys.push(target_item);
+                    let mut bs = FixedBitSet::with_capacity(self.width);
+                    bs.union_with(&self.scratch_follow);
+                    self.sets.push(bs);
+                    self.in_worklist.push(true);
+                    self.worklist.push_back(q_idx);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn build_lr0_with_transfers(grammar: &BnfGrammar) -> Lr0Automaton {
