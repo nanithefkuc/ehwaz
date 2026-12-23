@@ -1147,6 +1147,7 @@ fn emit_modal_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNa
 
     let use_u16_trans = max_state <= u16::MAX as u32;
     let uses_indent = compiled.lex.uses_indent();
+    let uses_tags = compiled.lex.uses_tags();
     let start_mode = compiled.lex.start_mode as usize;
 
     write_term_channel_and_eof(out, compiled);
@@ -1319,15 +1320,28 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
         };
         let (tr_kind, tr_mode, tr_count_kind, tr_count_arg, tr_count_min) = match oc.transition {
             LexTransition::None => (0u8, 0u16, 0u8, 0u32, 0u32),
-            LexTransition::Push { mode, count } => {
+            LexTransition::Push {
+                mode,
+                count,
+                save_tag,
+            } => {
                 let (ck, ca, cm) = encode_count_expr(count);
-                (1u8, mode, ck, ca, cm)
+                (if save_tag { 5u8 } else { 1u8 }, mode, ck, ca, cm)
             }
-            LexTransition::Goto { mode, count } => match count {
-                None => (2u8, mode, 0u8, 0u32, 0u32),
-                Some(c) => {
+            LexTransition::Goto {
+                mode,
+                count,
+                save_tag,
+            } => match (count, save_tag) {
+                (None, false) => (2u8, mode, 0u8, 0u32, 0u32),
+                (Some(c), false) => {
                     let (ck, ca, cm) = encode_count_expr(c);
                     (3u8, mode, ck, ca, cm)
+                }
+                (None, true) => (6u8, mode, 0u8, 0u32, 0u32),
+                (Some(c), true) => {
+                    let (ck, ca, cm) = encode_count_expr(c);
+                    (7u8, mode, ck, ca, cm)
                 }
             },
             LexTransition::Pop => (4u8, 0u16, 0u8, 0u32, 0u32),
@@ -1338,19 +1352,30 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
             LexTrim::KeepCount => (2u8, 0u32),
             LexTrim::Drop(n) => (3u8, n),
         };
-        let (guard_kind, guard_byte, guard_fb_term, guard_fb_channel) = match oc.count_guard {
-            None => (0u8, 0u8, u16::MAX, 1u8),
-            Some(g) => (
-                if g.split_excess { 1u8 } else { 2u8 },
-                g.byte,
-                g.fallback_term.unwrap_or(u16::MAX),
-                match g.fallback_channel {
-                    TokenChannel::Normal => 0u8,
-                    TokenChannel::Skip => 1u8,
-                    TokenChannel::Trivia => 2u8,
-                },
-            ),
-        };
+        let (guard_kind, guard_byte, guard_fb_term, guard_fb_channel) =
+            match (oc.count_guard, oc.tag_guard) {
+                (Some(g), _) => (
+                    if g.split_excess { 1u8 } else { 2u8 },
+                    g.byte,
+                    g.fallback_term.unwrap_or(u16::MAX),
+                    match g.fallback_channel {
+                        TokenChannel::Normal => 0u8,
+                        TokenChannel::Skip => 1u8,
+                        TokenChannel::Trivia => 2u8,
+                    },
+                ),
+                (None, Some(tg)) => (
+                    3u8,
+                    0u8,
+                    tg.fallback_term.unwrap_or(u16::MAX),
+                    match tg.fallback_channel {
+                        TokenChannel::Normal => 0u8,
+                        TokenChannel::Skip => 1u8,
+                        TokenChannel::Trivia => 2u8,
+                    },
+                ),
+                (None, None) => (0u8, 0u8, u16::MAX, 1u8),
+            };
         if uses_indent {
             let (indent_term, dedent_term, indent_tab) = match oc.indent {
                 None => (u16::MAX, u16::MAX, 0u8),
@@ -1725,6 +1750,146 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
         ""
     };
 
+    let lexer_tag_fields = if uses_tags {
+        "\n    frame_tag_start: usize,\n    frame_tag_end: usize,\n    stack: Vec<(u16, u32, usize, usize)>,"
+    } else {
+        "\n    stack: Vec<(u16, u32)>,"
+    };
+    let lexer_tag_init = if uses_tags {
+        "\n            frame_tag_start: 0,\n            frame_tag_end: 0,\n            stack: Vec::new(),"
+    } else {
+        "\n            stack: Vec::new(),"
+    };
+    let tag_guard_branch = if uses_tags {
+        " else if oc.guard_kind == 3 {
+                    if &bytes[p..best_end] != &bytes[self.frame_tag_start..self.frame_tag_end] {
+                        self.pos = best_end;
+                        self.zero_advance = 0;
+                        if oc.guard_fb_channel == 1 || oc.guard_fb_term == u16::MAX {
+                            continue;
+                        }
+                        return ScanStep::Token(
+                            Token::new(
+                                TokenKind::from_u16_lossy(oc.guard_fb_term),
+                                p as u32,
+                                best_end as u32,
+                            ),
+                            oc.guard_fb_channel == 2,
+                        );
+                    }
+                    true
+                }"
+    } else {
+        ""
+    };
+    let transition_match_code = if uses_tags {
+        "            match oc.tr_kind {
+                1 | 5 => {
+                    let nc = Self::eval_count(
+                        oc.tr_count_kind,
+                        oc.tr_count_arg,
+                        oc.tr_count_min,
+                        bytes,
+                        p,
+                        tok_end,
+                    );
+                    self.stack.push((
+                        self.mode as u16,
+                        self.frame_count,
+                        self.frame_tag_start,
+                        self.frame_tag_end,
+                    ));
+                    self.mode = oc.tr_mode as usize;
+                    self.frame_count = nc;
+                    if oc.tr_kind == 5 {
+                        self.frame_tag_start = p;
+                        self.frame_tag_end = tok_end;
+                    } else {
+                        self.frame_tag_start = 0;
+                        self.frame_tag_end = 0;
+                    }
+                }
+                2 | 6 => {
+                    self.mode = oc.tr_mode as usize;
+                    if oc.tr_kind == 6 {
+                        self.frame_tag_start = p;
+                        self.frame_tag_end = tok_end;
+                    }
+                }
+                3 | 7 => {
+                    let nc = Self::eval_count(
+                        oc.tr_count_kind,
+                        oc.tr_count_arg,
+                        oc.tr_count_min,
+                        bytes,
+                        p,
+                        tok_end,
+                    );
+                    self.mode = oc.tr_mode as usize;
+                    self.frame_count = nc;
+                    if oc.tr_kind == 7 {
+                        self.frame_tag_start = p;
+                        self.frame_tag_end = tok_end;
+                    }
+                }
+                4 => {
+                    if let Some((pm, pc, ts, te)) = self.stack.pop() {
+                        self.mode = pm as usize;
+                        self.frame_count = pc;
+                        self.frame_tag_start = ts;
+                        self.frame_tag_end = te;
+                    } else {
+                        self.mode = 0;
+                        self.frame_count = 0;
+                        self.frame_tag_start = 0;
+                        self.frame_tag_end = 0;
+                    }
+                }
+                _ => {}
+            }"
+    } else {
+        "            match oc.tr_kind {
+                1 => {
+                    let nc = Self::eval_count(
+                        oc.tr_count_kind,
+                        oc.tr_count_arg,
+                        oc.tr_count_min,
+                        bytes,
+                        p,
+                        tok_end,
+                    );
+                    self.stack.push((self.mode as u16, self.frame_count));
+                    self.mode = oc.tr_mode as usize;
+                    self.frame_count = nc;
+                }
+                2 => {
+                    self.mode = oc.tr_mode as usize;
+                }
+                3 => {
+                    let nc = Self::eval_count(
+                        oc.tr_count_kind,
+                        oc.tr_count_arg,
+                        oc.tr_count_min,
+                        bytes,
+                        p,
+                        tok_end,
+                    );
+                    self.mode = oc.tr_mode as usize;
+                    self.frame_count = nc;
+                }
+                4 => {
+                    if let Some((pm, pc)) = self.stack.pop() {
+                        self.mode = pm as usize;
+                        self.frame_count = pc;
+                    } else {
+                        self.mode = 0;
+                        self.frame_count = 0;
+                    }
+                }
+                _ => {}
+            }"
+    };
+
     writeln!(
         out,
         "#[derive(Debug, Clone, Copy)]
@@ -1741,8 +1906,7 @@ pub struct Lexer<'src> {{
     source: &'src str,
     pos: usize,
     mode: usize,
-    frame_count: u32,
-    stack: Vec<(u16, u32)>,
+    frame_count: u32,{lexer_tag_fields}
     eof_reported: bool,
     zero_advance: u32,{lexer_indent_fields}
 }}
@@ -1755,8 +1919,7 @@ impl<'src> Lexer<'src> {{
             source,
             pos: 0,
             mode: {init_mode_expr},
-            frame_count: 0,
-            stack: Vec::new(),
+            frame_count: 0,{lexer_tag_init}
             eof_reported: false,
             zero_advance: 0,{lexer_indent_init}
         }}
@@ -1852,7 +2015,7 @@ impl<'src> Lexer<'src> {{
                         );
                     }}
                     true
-                }} else {{
+                }}{tag_guard_branch} else {{
                     let mut m = 0u32;
                     let mut k = p;
                     while k < best_end {{
@@ -1897,46 +2060,7 @@ impl<'src> Lexer<'src> {{
                 self.zero_advance = 0;
             }}
 
-            match oc.tr_kind {{
-                1 => {{
-                    let nc = Self::eval_count(
-                        oc.tr_count_kind,
-                        oc.tr_count_arg,
-                        oc.tr_count_min,
-                        bytes,
-                        p,
-                        tok_end,
-                    );
-                    self.stack.push((self.mode as u16, self.frame_count));
-                    self.mode = oc.tr_mode as usize;
-                    self.frame_count = nc;
-                }}
-                2 => {{
-                    self.mode = oc.tr_mode as usize;
-                }}
-                3 => {{
-                    let nc = Self::eval_count(
-                        oc.tr_count_kind,
-                        oc.tr_count_arg,
-                        oc.tr_count_min,
-                        bytes,
-                        p,
-                        tok_end,
-                    );
-                    self.mode = oc.tr_mode as usize;
-                    self.frame_count = nc;
-                }}
-                4 => {{
-                    if let Some((pm, pc)) = self.stack.pop() {{
-                        self.mode = pm as usize;
-                        self.frame_count = pc;
-                    }} else {{
-                        self.mode = 0;
-                        self.frame_count = 0;
-                    }}
-                }}
-                _ => {{}}
-            }}
+{transition_match_code}
 
 {indent_emit_code}
         }}

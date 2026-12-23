@@ -147,7 +147,8 @@ fn scan_modal(
     let mut pos = 0usize;
     let mut cur_mode = compiled.lex.start_mode as usize;
     let mut frame_count = 0u32;
-    let mut stack: Vec<(u16, u32)> = Vec::new();
+    let mut frame_tag: (usize, usize) = (0, 0);
+    let mut stack: Vec<(u16, u32, usize, usize)> = Vec::new();
     let mut indent_stack: Vec<(u32, u32)> = if compiled.lex.uses_indent() {
         vec![(0, 0)]
     } else {
@@ -246,6 +247,15 @@ fn scan_modal(
             }
         }
 
+        if let Some(tg) = outcome.tag_guard
+            && bytes[pos..end] != bytes[frame_tag.0..frame_tag.1]
+        {
+            emit_token(out, tg.fallback_term, tg.fallback_channel, pos, end);
+            pos = end;
+            zero_advance_steps = 0;
+            continue;
+        }
+
         let mut tok_end = match outcome.trim {
             LexTrim::None => end,
             LexTrim::Keep(n) => (pos + n as usize).min(end),
@@ -264,25 +274,39 @@ fn scan_modal(
 
         match outcome.transition {
             LexTransition::None => {}
-            LexTransition::Push { mode, count } => {
+            LexTransition::Push {
+                mode,
+                count,
+                save_tag,
+            } => {
                 let next_count = eval_count_expr(count, bytes, pos, tok_end);
-                stack.push((cur_mode as u16, frame_count));
+                stack.push((cur_mode as u16, frame_count, frame_tag.0, frame_tag.1));
                 cur_mode = mode as usize;
                 frame_count = next_count;
+                frame_tag = if save_tag { (pos, tok_end) } else { (0, 0) };
             }
-            LexTransition::Goto { mode, count } => {
+            LexTransition::Goto {
+                mode,
+                count,
+                save_tag,
+            } => {
                 cur_mode = mode as usize;
                 if let Some(c) = count {
                     frame_count = eval_count_expr(c, bytes, pos, tok_end);
                 }
+                if save_tag {
+                    frame_tag = (pos, tok_end);
+                }
             }
             LexTransition::Pop => {
-                if let Some((pm, pc)) = stack.pop() {
+                if let Some((pm, pc, ts, te)) = stack.pop() {
                     cur_mode = pm as usize;
                     frame_count = pc;
+                    frame_tag = (ts, te);
                 } else {
                     cur_mode = 0;
                     frame_count = 0;
+                    frame_tag = (0, 0);
                 }
             }
         }

@@ -9,6 +9,7 @@ use crate::plan::{
 };
 use crate::schema::TreeRecipe;
 
+use super::lr_compress::CombTable;
 use super::names::RustNames;
 
 pub(super) fn emit_glr_parser(
@@ -172,38 +173,51 @@ mod glr_rt {{
         )
         .ok();
     } else {
-        if use_u16_action {
-            let packed_action: Vec<u16> = plan
-                .action
+        let flat_action: Vec<u32> = if use_u16_action {
+            plan.action
                 .iter()
                 .map(|&raw| {
                     let (tag, payload) = encode_action_tag(raw);
-                    ((tag as u16) << 13) | (payload as u16)
+                    (tag << 13) | payload
                 })
-                .collect();
-            emit_u16_array(out, "ACTION", &packed_action);
+                .collect()
         } else {
-            let packed_action: Vec<u32> = plan
-                .action
+            plan.action
                 .iter()
                 .map(|&raw| {
                     let (tag, payload) = encode_action_tag(raw);
                     (tag << GLR_ACTION_TAG_SHIFT) | payload
                 })
-                .collect();
-            emit_u32_array(out, "ACTION", &packed_action);
-        }
+                .collect()
+        };
+        let act_comb = CombTable::build(
+            &flat_action,
+            plan.num_states as usize,
+            plan.num_terminals as usize,
+            0,
+        );
+        act_comb.emit_consts(out, "    ", "ACT", use_u16_action);
 
-        if use_u16_goto {
-            let packed_goto: Vec<u16> = plan
-                .goto
-                .iter()
-                .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
-                .collect();
-            emit_u16_array(out, "GOTO", &packed_goto);
+        let goto_default = if use_u16_goto {
+            u16::MAX as u32
         } else {
-            emit_u32_array(out, "GOTO", &plan.goto);
-        }
+            u32::MAX
+        };
+        let flat_goto: Vec<u32> = if use_u16_goto {
+            plan.goto
+                .iter()
+                .map(|&v| if v == u32::MAX { goto_default } else { v })
+                .collect()
+        } else {
+            plan.goto.clone()
+        };
+        let goto_comb = CombTable::build(
+            &flat_goto,
+            plan.num_states as usize,
+            plan.num_nonterminals as usize,
+            goto_default,
+        );
+        goto_comb.emit_consts(out, "    ", "GOTO", use_u16_goto);
     }
 
     if plan.conflict_ranges.is_empty() {
@@ -505,40 +519,36 @@ mod glr_rt {{
             .to_string(),
         )
     } else {
-        let goto_body = if use_u16_goto {
-            "        let n = nt as usize;
-        if n >= NUM_NONTERMINALS {
-            return None;
-        }
-        let idx = state as usize * NUM_NONTERMINALS + n;
-        match GOTO.get(idx).copied() {
-            Some(v) if v != u16::MAX => Some(v as u32),
-            _ => None,
-        }"
-        } else {
-            "        let n = nt as usize;
-        if n >= NUM_NONTERMINALS {
-            return None;
-        }
-        let idx = state as usize * NUM_NONTERMINALS + n;
-        match GOTO.get(idx).copied() {
-            Some(v) if v != u32::MAX => Some(v),
-            _ => None,
-        }"
-        };
         (
-            "        let c = col as usize;
-        if c >= NUM_TERMINALS {
+            "        let s = state as usize;
+        let c = col as usize;
+        if s >= NUM_STATES || c >= NUM_TERMINALS {
             return ACTION_ERROR;
         }
-        let idx = state as usize * NUM_TERMINALS + c;
-        ACTION.get(idx).copied().unwrap_or(ACTION_ERROR)"
-                .to_string(),
-            goto_body.to_string(),
-            "            let row_start = state as usize * NUM_TERMINALS;
-            let row_end = row_start + NUM_TERMINALS;
-            if let Some(row) = ACTION.get(row_start..row_end) {
-                for (col, &raw) in row.iter().enumerate() {
+        let row = ACT_ROW[s] as usize;
+        let idx = (ACT_BASE[row] as isize + c as isize) as usize;
+        if idx < ACT_CHECK.len() && ACT_CHECK[idx] as usize == row {
+            ACT_DATA[idx]
+        } else {
+            ACTION_ERROR
+        }"
+            .to_string(),
+            "        let s = state as usize;
+        let n = nt as usize;
+        if s >= NUM_STATES || n >= NUM_NONTERMINALS {
+            return None;
+        }
+        let row = GOTO_ROW[s] as usize;
+        let idx = (GOTO_BASE[row] as isize + n as isize) as usize;
+        if idx < GOTO_CHECK.len() && GOTO_CHECK[idx] as usize == row {
+            Some(GOTO_DATA[idx] as u32)
+        } else {
+            None
+        }"
+            .to_string(),
+            "            if (state as usize) < NUM_STATES {
+                for col in 0..NUM_TERMINALS {
+                    let raw = action_raw(state, col as u16);
                     if (raw & !ACTION_PAYLOAD_MASK) != ACTION_ERROR && !seen_cols[col] {
                         seen_cols[col] = true;
                         expected_cols.push(col as u16);

@@ -23,7 +23,7 @@ An `.ehwaz` file is a sequence of top-level declarations in any order (forward r
 
 ### String Literals
 
-Double-quoted string literals (`"..."`) match exact UTF-8 text:
+Double-quoted string literals (`"..."`) match exact UTF-8 text; appending the `i` suffix (`"..."i`, e.g. `"SELECT"i`) declares an **ASCII case-insensitive** keyword/literal terminal (priority **200**, literal tie-break rank, compiled with ASCII case folding `(?i-u:...)` and deduplicated case-insensitively across rules):
 
 - Unescaped newlines inside a string literal are rejected (`LEX002`).
 - Supported escape sequences:
@@ -205,9 +205,9 @@ trivia C_BLOCK
 - **`trivia`**: Preserved in `Tree::tokens` with `trivia_mask[i] == true`, skipped by the parser during lookahead and consumption, and omitted by `format_sexpr()`.
 - A terminal cannot belong to both `skip` and `trivia` (`E2015`).
 
-### Stateful Lexer Modes, Actions, Counted Delimiters & Off-Side Indentation
+### Stateful Lexer Modes, Actions, Counted/Tagged Delimiters & Off-Side Indentation
 
-Grammars with nested comments, string interpolation, newline suppression inside delimiters, counted delimiters (such as Kotlin multi-dollar strings or Rust raw strings), or off-side indentation (such as Python) can declare lexer modes and per-rule actions (`-> <actions>`):
+Grammars with nested comments, string interpolation, newline suppression inside delimiters, counted delimiters (such as Kotlin multi-dollar strings or Rust raw strings), tag-matched delimiters (such as PostgreSQL dollar-quoted strings `$$...$$` / `$tag$...$tag$`), or off-side indentation (such as Python) can declare lexer modes and per-rule actions (`-> <actions>`):
 
 ```ehwaz
 eof dedent(DEDENT)
@@ -217,6 +217,14 @@ NEWLINE = /\r\n|\r|\n/ -> goto(BOL)
 LPAREN = "(" -> push(INSIDE)
 RPAREN = ")" -> pop
 INTERP_PREFIX = /\$+"/ -> drop(1) push(STRING_PREFIX, count("$"))
+DOLLAR_OPEN = /\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$/ -> push(DOLLAR_STR, tag)
+
+mode DOLLAR_STR {
+    eof error
+    DOLLAR_CLOSE = /\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$/ -> match_tag(else: skip) pop
+    skip /[^$]+/
+    skip /\$/
+}
 
 start mode BOL {
     eof dedent(DEDENT)
@@ -241,14 +249,15 @@ mode INSIDE : DEFAULT {
 
 - **`[start] mode NAME [: PARENT] { ... }`**: Declares a lexer mode. Marking at most one mode `start mode` starts lexing in that mode while keeping `DEFAULT` as mode `0` for top-level terminals and inline string literals (duplicate `start mode` emits `E2029`). Inheriting from `: PARENT` (or `: DEFAULT`) copies parent rules unless overridden by name/pattern. Cycles (`E2027`) and undefined parent modes (`E2028`) are rejected.
 - **EOF directives (`eof error` / `eof dedent(DEDENT)`)**: Allowed at top level (for `DEFAULT`) and inside any `mode { ... }`. `eof error` makes reaching EOF in that mode a lex error; `eof dedent(DEDENT)` flushes every open indentation level on the stack as zero-width `DEDENT` tokens before returning EOF.
-- **Mode transitions**: `push(MODE [, count_expr])`, `goto(MODE [, count_expr])`, `pop`. Each stack frame carries an optional `u32` delimiter count (`INT`, `count("c")`, or `len_sub(N)`).
+- **Mode transitions**: `push(MODE [, count_expr | tag])`, `goto(MODE [, count_expr | tag])`, `pop`. Each stack frame carries an optional `u32` delimiter count (`INT`, `count("c")`, or `len_sub(N)`) and/or an optional captured source slice (`tag`, saving the matched opening delimiter slice on the mode stack for zero-allocation tag matching).
 - **Match rewriting, guards & indentation**:
   - `as TERM`: Emit matched text under another terminal's token kind.
   - `drop(N)` / `keep(N | count)`: Trim the matched span before advancing (unmatched suffix is re-lexed in the target mode).
   - `bof`: Restrict the rule to byte offset `0` (beginning of file, e.g. shebang lines or UTF-8 BOM).
   - `when_count("c", else: TERM | skip)` / `match_count("c", else: TERM | skip)`: Guard a rule against the active mode frame's delimiter count (split-excess prefix vs. exact count).
+  - `match_tag(else: TERM | skip)`: Guard a rule against the active mode frame's saved delimiter tag slice (exact byte equality); if the candidate closing tag differs from the opening tag, the rule stays in the current mode and emits `TERM` or skips the span.
   - `indent(INDENT, DEDENT [, tab: N])`: Measures leading whitespace columns (default `tab: 8`, `\f` form-feed reset, Python 3 dual-column `(col, altcol)` mixed-tab/space `TabError` and unindent `IndentationError` checks, and trailing-whitespace-at-EOF handling), emitting `INDENT` on deeper levels or one or more zero-width `DEDENT` tokens on dedent. Undeclared `INDENT` / `DEDENT` names are auto-registered as synthetic parser-visible terminals.
-- Single-mode grammars without mode blocks or actions continue to compile to Ehwaz's zero-overhead single-mode DFA fast path; modal grammars without `indent(...)` / `eof dedent(...)` emit zero indentation state or branches.
+- Single-mode grammars without mode blocks or actions continue to compile to Ehwaz's zero-overhead single-mode DFA fast path; modal grammars without `indent(...)` / `eof dedent(...)` or `tag` emit zero indentation or tag-stack state/branches.
 
 ---
 

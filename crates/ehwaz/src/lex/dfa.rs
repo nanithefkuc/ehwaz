@@ -17,7 +17,7 @@ use crate::hir::{
 };
 use crate::plan::{
     LexCountExpr, LexCountGuard, LexEofAction, LexIndentAction, LexPlan, LexRuleOutcome,
-    LexTerminalInfo, LexTransition, LexTrim, ModeDfa,
+    LexTagGuard, LexTerminalInfo, LexTransition, LexTrim, ModeDfa,
 };
 use crate::span::Span;
 
@@ -153,13 +153,23 @@ fn rule_label(rule: &LexRule) -> String {
 fn rule_to_outcome(rule: &LexRule) -> LexRuleOutcome {
     let transition = match rule.action.transition {
         ModeTransition::None => LexTransition::None,
-        ModeTransition::Push { mode, count } => LexTransition::Push {
+        ModeTransition::Push {
+            mode,
+            count,
+            save_tag,
+        } => LexTransition::Push {
             mode: mode.index() as u16,
             count: lower_count_expr_plan(count),
+            save_tag,
         },
-        ModeTransition::Goto { mode, count } => LexTransition::Goto {
+        ModeTransition::Goto {
+            mode,
+            count,
+            save_tag,
+        } => LexTransition::Goto {
             mode: mode.index() as u16,
             count: count.map(lower_count_expr_plan),
+            save_tag,
         },
         ModeTransition::Pop => LexTransition::Pop,
     };
@@ -175,6 +185,10 @@ fn rule_to_outcome(rule: &LexRule) -> LexRuleOutcome {
         fallback_term: g.fallback_term.map(|t| t.index() as u16),
         fallback_channel: g.fallback_channel,
     });
+    let tag_guard = rule.action.tag_guard.map(|g| LexTagGuard {
+        fallback_term: g.fallback_term.map(|t| t.index() as u16),
+        fallback_channel: g.fallback_channel,
+    });
     let indent = rule.action.indent.map(|ind| LexIndentAction {
         indent_term: ind.indent_term.index() as u16,
         dedent_term: ind.dedent_term.index() as u16,
@@ -186,6 +200,7 @@ fn rule_to_outcome(rule: &LexRule) -> LexRuleOutcome {
         transition,
         trim,
         count_guard,
+        tag_guard,
         indent,
     }
 }
@@ -347,6 +362,9 @@ fn prepare_rule_patterns(rules: &[LexRule]) -> Result<Vec<String>, Diagnostics> 
     for rule in rules {
         match &rule.kind {
             TerminalKind::Literal(lit) => patterns.push(regex_syntax::escape(lit)),
+            TerminalKind::CiLiteral(lit) => {
+                patterns.push(format!("(?i-u:{})", regex_syntax::escape(lit)));
+            }
             TerminalKind::Regex { pattern, flags } => {
                 match validate_and_wrap_regex_labeled(&rule_label(rule), rule.span, pattern, *flags)
                 {
@@ -564,7 +582,13 @@ fn resolve_accept_rules(
         let pid = dfa.match_pattern(eoi_state, i).as_usize();
         let ridx = pat_to_rule.map_or(pid, |m| m[pid]);
         let rule = &rules[ridx];
-        let rank = (rule.priority, matches!(rule.kind, TerminalKind::Literal(_)));
+        let rank = (
+            rule.priority,
+            matches!(
+                rule.kind,
+                TerminalKind::Literal(_) | TerminalKind::CiLiteral(_)
+            ),
+        );
 
         match best_rank {
             None => {
@@ -601,7 +625,7 @@ fn resolve_accept_rules(
                 let a = &rules[pair.0];
                 let b = &rules[pair.1];
                 let kind_label = match a.kind {
-                    TerminalKind::Literal(_) => "literal",
+                    TerminalKind::Literal(_) | TerminalKind::CiLiteral(_) => "literal",
                     TerminalKind::Regex { .. } => "regex",
                 };
                 diags.push(
@@ -648,6 +672,9 @@ fn prepare_patterns(hir: &Hir) -> Result<Vec<String>, Diagnostics> {
         match &term.kind {
             TerminalKind::Literal(lit) => {
                 patterns.push(regex_syntax::escape(lit));
+            }
+            TerminalKind::CiLiteral(lit) => {
+                patterns.push(format!("(?i-u:{})", regex_syntax::escape(lit)));
             }
             TerminalKind::Regex { pattern, flags } => {
                 match validate_and_wrap_regex(term, pattern, *flags) {
@@ -1202,7 +1229,13 @@ fn resolve_accept(
         let pid = dfa.match_pattern(eoi_state, i);
         let term_id = TermId::from_index(pid.as_usize());
         let term = &hir.terminals[term_id];
-        let rank = (term.priority, matches!(term.kind, TerminalKind::Literal(_)));
+        let rank = (
+            term.priority,
+            matches!(
+                term.kind,
+                TerminalKind::Literal(_) | TerminalKind::CiLiteral(_)
+            ),
+        );
 
         match best_rank {
             None => {
@@ -1239,7 +1272,7 @@ fn resolve_accept(
                 let a = &hir.terminals[pair.0];
                 let b = &hir.terminals[pair.1];
                 let kind_label = match a.kind {
-                    TerminalKind::Literal(_) => "literal",
+                    TerminalKind::Literal(_) | TerminalKind::CiLiteral(_) => "literal",
                     TerminalKind::Regex { .. } => "regex",
                 };
                 diags.push(

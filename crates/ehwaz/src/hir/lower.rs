@@ -349,13 +349,13 @@ struct LowerCtx {
     default_term_actions: FxHashMap<TermId, LexActionAst>,
     default_extra_terminals: Vec<TerminalDecl>,
     default_extra_channels: Vec<ChannelDecl>,
-    named_normal_literals: FxHashMap<String, Option<TermId>>,
+    named_normal_literals: FxHashMap<(String, bool), Option<TermId>>,
 
     // Channel origin spans for conflict diagnostics
     channel_spans: FxHashMap<TermId, (TokenChannel, Span)>,
 
     // Deduplication for promoted inline literals/regexes
-    inline_literals: FxHashMap<String, TermId>,
+    inline_literals: FxHashMap<(String, bool), TermId>,
     inline_regexes: FxHashMap<(String, RegexFlags), TermId>,
     anon_lit_counter: u32,
     anon_re_counter: u32,
@@ -909,8 +909,17 @@ impl LowerCtx {
         visiting.push((name.to_string(), decl.name.span));
 
         let (expanded_pat, flags) = match &decl.value {
-            TerminalValue::Literal { value, .. } => {
-                (regex_syntax::escape(value), RegexFlags::default())
+            TerminalValue::Literal {
+                value,
+                case_insensitive,
+                ..
+            } => {
+                let pat = if *case_insensitive {
+                    format!("(?i-u:{})", regex_syntax::escape(value))
+                } else {
+                    regex_syntax::escape(value)
+                };
+                (pat, RegexFlags::default())
             }
             TerminalValue::Regex {
                 pattern,
@@ -1106,14 +1115,34 @@ impl LowerCtx {
                 self.default_extra_terminals.push(decl);
                 continue;
             }
-            let lit_value = match &decl.value {
-                TerminalValue::Literal { value, .. } => Some(value.clone()),
+            let lit_key = match &decl.value {
+                TerminalValue::Literal {
+                    value,
+                    case_insensitive,
+                    ..
+                } => Some((
+                    if *case_insensitive {
+                        value.to_ascii_lowercase()
+                    } else {
+                        value.clone()
+                    },
+                    *case_insensitive,
+                )),
                 TerminalValue::Regex { .. } => None,
             };
             let (kind, display, priority) = match decl.value {
-                TerminalValue::Literal { value, .. } => {
+                TerminalValue::Literal {
+                    value,
+                    case_insensitive,
+                    ..
+                } => {
                     let display = format!("{value:?}");
-                    (TerminalKind::Literal(value), display, 200)
+                    let kind = if case_insensitive {
+                        TerminalKind::CiLiteral(value)
+                    } else {
+                        TerminalKind::Literal(value)
+                    };
+                    (kind, display, 200)
                 }
                 TerminalValue::Regex {
                     pattern,
@@ -1147,7 +1176,7 @@ impl LowerCtx {
             if let Some(act) = decl.action {
                 self.default_term_actions.insert(id, act);
             }
-            if let Some(lit) = lit_value {
+            if let Some(lit) = lit_key {
                 self.named_normal_literals
                     .entry(lit)
                     .and_modify(|slot| *slot = None)
@@ -1224,8 +1253,16 @@ impl LowerCtx {
                             continue;
                         }
                         let (kind, display, priority) = match &t.value {
-                            TerminalValue::Literal { value, .. } => (
-                                TerminalKind::Literal(value.clone()),
+                            TerminalValue::Literal {
+                                value,
+                                case_insensitive,
+                                ..
+                            } => (
+                                if *case_insensitive {
+                                    TerminalKind::CiLiteral(value.clone())
+                                } else {
+                                    TerminalKind::Literal(value.clone())
+                                },
                                 format!("{value:?}"),
                                 200,
                             ),
@@ -1414,13 +1451,21 @@ impl LowerCtx {
         }
     }
 
-    fn promote_literal(&mut self, value: &str, span: Span) -> TermId {
-        if let Some(Some(named_id)) = self.named_normal_literals.get(value)
+    fn promote_literal(&mut self, value: &str, case_insensitive: bool, span: Span) -> TermId {
+        let key = (
+            if case_insensitive {
+                value.to_ascii_lowercase()
+            } else {
+                value.to_string()
+            },
+            case_insensitive,
+        );
+        if let Some(Some(named_id)) = self.named_normal_literals.get(&key)
             && self.hir.terminals[*named_id].channel == TokenChannel::Normal
         {
             return *named_id;
         }
-        if let Some(&id) = self.inline_literals.get(value) {
+        if let Some(&id) = self.inline_literals.get(&key) {
             return id;
         }
         let name = loop {
@@ -1431,17 +1476,22 @@ impl LowerCtx {
             }
         };
         let display = format!("{value:?}");
+        let kind = if case_insensitive {
+            TerminalKind::CiLiteral(value.to_string())
+        } else {
+            TerminalKind::Literal(value.to_string())
+        };
         let id = self.hir.terminals.alloc_with(|id| Terminal {
             id,
             name,
             display,
-            kind: TerminalKind::Literal(value.to_string()),
+            kind,
             priority: 200,
             channel: TokenChannel::Normal,
             anonymous: true,
             span,
         });
-        self.inline_literals.insert(value.to_string(), id);
+        self.inline_literals.insert(key, id);
         id
     }
 
@@ -1538,8 +1588,12 @@ impl LowerCtx {
                 kind: ExprKind::Empty,
                 span: *span,
             }),
-            SurfaceExpr::Literal { value, span } => {
-                let tid = self.promote_literal(value, *span);
+            SurfaceExpr::Literal {
+                value,
+                case_insensitive,
+                span,
+            } => {
+                let tid = self.promote_literal(value, *case_insensitive, *span);
                 self.hir.exprs.alloc(Expr {
                     kind: ExprKind::Term(tid),
                     span: *span,
@@ -1737,9 +1791,11 @@ impl LowerCtx {
     ) -> CanonExpr {
         match expr {
             SurfaceExpr::Empty(_) => CanonExpr::Empty,
-            SurfaceExpr::Literal { value, span } => {
-                CanonExpr::Term(self.promote_literal(value, *span))
-            }
+            SurfaceExpr::Literal {
+                value,
+                case_insensitive,
+                span,
+            } => CanonExpr::Term(self.promote_literal(value, *case_insensitive, *span)),
             SurfaceExpr::Regex {
                 pattern,
                 flags,
@@ -2655,8 +2711,16 @@ impl LowerCtx {
 
     fn lower_mode_terminal_rule(&mut self, decl: &TerminalDecl) -> Option<LexRule> {
         let (kind, display, priority) = match &decl.value {
-            TerminalValue::Literal { value, .. } => (
-                TerminalKind::Literal(value.clone()),
+            TerminalValue::Literal {
+                value,
+                case_insensitive,
+                ..
+            } => (
+                if *case_insensitive {
+                    TerminalKind::CiLiteral(value.clone())
+                } else {
+                    TerminalKind::Literal(value.clone())
+                },
                 format!("{value:?}"),
                 200,
             ),
@@ -2747,20 +2811,29 @@ impl LowerCtx {
                         });
                     }
                 }
-                ChannelTarget::Literal { value, span } => {
+                ChannelTarget::Literal {
+                    value,
+                    case_insensitive,
+                    span,
+                } => {
                     let emit_term = if target_channel == TokenChannel::Skip && alias_term.is_none()
                     {
                         None
                     } else if let Some(at) = alias_term {
                         Some(at)
                     } else {
-                        let tid = self.promote_literal(value, *span);
+                        let tid = self.promote_literal(value, *case_insensitive, *span);
                         Some(tid)
+                    };
+                    let kind = if *case_insensitive {
+                        TerminalKind::CiLiteral(value.clone())
+                    } else {
+                        TerminalKind::Literal(value.clone())
                     };
                     let new_rule = LexRule {
                         name: None,
                         display: format!("{value:?}"),
-                        kind: TerminalKind::Literal(value.clone()),
+                        kind,
                         priority: 200,
                         channel: target_channel,
                         emit_term,
@@ -2831,11 +2904,17 @@ impl LowerCtx {
 
         if let Some(ref tr) = ast.transition {
             out.transition = match tr {
-                ModeTransitionAst::Push { mode, count, .. } => {
+                ModeTransitionAst::Push {
+                    mode,
+                    count,
+                    save_tag,
+                    ..
+                } => {
                     if let Some(&mid) = self.modes_by_name.get(&mode.name) {
                         ModeTransition::Push {
                             mode: mid,
                             count: lower_count_expr(count.as_ref()),
+                            save_tag: *save_tag,
                         }
                     } else {
                         self.diags.push(
@@ -2848,11 +2927,17 @@ impl LowerCtx {
                         ModeTransition::None
                     }
                 }
-                ModeTransitionAst::Goto { mode, count, .. } => {
+                ModeTransitionAst::Goto {
+                    mode,
+                    count,
+                    save_tag,
+                    ..
+                } => {
                     if let Some(&mid) = self.modes_by_name.get(&mode.name) {
                         ModeTransition::Goto {
                             mode: mid,
                             count: count.as_ref().map(|c| lower_count_expr(Some(c))),
+                            save_tag: *save_tag,
                         }
                     } else {
                         self.diags.push(
@@ -2903,6 +2988,30 @@ impl LowerCtx {
             });
         }
 
+        if let Some(ref tg) = ast.tag_guard {
+            let (fallback_term, fallback_channel) = match &tg.fallback {
+                FallbackTargetAst::Skip(_) => (None, TokenChannel::Skip),
+                FallbackTargetAst::Term(id) => {
+                    if let Some(&tid) = self.terminals_by_name.get(&id.name) {
+                        (Some(tid), self.hir.terminals[tid].channel)
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E2014",
+                                format!("undefined fallback terminal `{}` in `match_tag`", id.name),
+                            )
+                            .with_label(id.span, "undefined terminal"),
+                        );
+                        (None, TokenChannel::Skip)
+                    }
+                }
+            };
+            out.tag_guard = Some(crate::hir::TagGuard {
+                fallback_term,
+                fallback_channel,
+            });
+        }
+
         if let Some(ref ind) = ast.indent {
             let ind_tid = self.terminals_by_name.get(&ind.indent_term.name).copied();
             let ded_tid = self.terminals_by_name.get(&ind.dedent_term.name).copied();
@@ -2937,6 +3046,10 @@ fn upsert_mode_rule(rules: &mut Vec<LexRule>, new_rule: LexRule) {
             || matches!(
                 (&existing.kind, &new_rule.kind),
                 (TerminalKind::Literal(a), TerminalKind::Literal(b)) if a == b
+            )
+            || matches!(
+                (&existing.kind, &new_rule.kind),
+                (TerminalKind::CiLiteral(a), TerminalKind::CiLiteral(b)) if a.eq_ignore_ascii_case(b)
             )
     }) {
         rules[pos] = new_rule;
@@ -3194,6 +3307,7 @@ mod tests {
     fn lit(file: FileId, s: &str, start: u32) -> SurfaceExpr {
         SurfaceExpr::Literal {
             value: s.to_string(),
+            case_insensitive: false,
             span: sp(file, start, start + s.len() as u32 + 2),
         }
     }
@@ -4386,6 +4500,7 @@ mod tests {
                     name: id(f0, "STAR", 30),
                     value: TerminalValue::Literal {
                         value: "*".to_string(),
+                        case_insensitive: false,
                         span: sp(f0, 38, 41),
                     },
                     action: None,

@@ -2948,3 +2948,265 @@ done:
     driver.push_str("    println!(\"ok\");\n}\n");
     assert_eq!(compile_and_run_rust(&rust_src, &driver).trim(), "ok");
 }
+
+#[test]
+fn conformance_ci_literals_and_tagged_delimiters() {
+    let provider = MemorySourceProvider::new();
+    let grammar = r#"
+skip /[ \t\r\n]+/
+
+DOLLAR_OPEN = /\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$/ -> push(DOLLAR_STR, tag)
+IDENT       = /[a-zA-Z_][a-zA-Z0-9_]*/
+
+mode DOLLAR_STR {
+    eof error
+    DOLLAR_CLOSE = /\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$/ -> match_tag(else: skip) pop
+    skip /[^$]+/
+    skip /\$/
+}
+
+start query = "SELECT"i cols:item ("," cols:item)* "FROM"i tbl:IDENT ";"
+
+item = col:IDENT               -> Col
+     | DOLLAR_OPEN DOLLAR_CLOSE -> DollarStr
+"#;
+
+    let fmt1 = format_source(grammar, 100).expect("format E5 grammar");
+    let fmt2 = format_source(&fmt1, 100).expect("re-format E5 grammar");
+    assert_eq!(fmt1, fmt2, "E5 formatting must be idempotent");
+    assert!(fmt1.contains("\"SELECT\"i"));
+    assert!(fmt1.contains("push(DOLLAR_STR, tag)"));
+    assert!(fmt1.contains("match_tag(else: skip)"));
+
+    let valid_samples = [
+        "SELECT a, $$hello world$$ FROM users;",
+        "select x, $fn$ SELECT $$nested$$ and $other$ and $bare $fn$ from T;",
+        "SeLeCt col, $tag_1$ body $tag_2$ $tag_1$ FrOm tbl;",
+    ];
+    let invalid_samples = [
+        "SELECT $fn$ unclosed $$ FROM t;",
+        "SELECT $a$ wrong tag $b$ FROM t;",
+        "SELECT FROM t;",
+    ];
+
+    let mut baseline: Option<Vec<String>> = None;
+    for engine in [
+        EngineKind::Ll,
+        EngineKind::Lalr,
+        EngineKind::Ielr,
+        EngineKind::Glr,
+        EngineKind::Packrat,
+    ] {
+        let compiled = compile_source("pg_mini", "pg_mini.ehwaz", grammar, engine, &provider)
+            .unwrap_or_else(|(sm, d)| {
+                panic!("engine {engine:?} failed:\n{}", d.render_human(&sm, false))
+            });
+        let mut sexprs = Vec::new();
+        for s in &valid_samples {
+            let tree = parse_source(&compiled, s)
+                .unwrap_or_else(|e| panic!("interp {engine:?} failed on `{s}`: {e}"));
+            sexprs.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+        }
+        for bad in &invalid_samples {
+            assert!(
+                parse_source(&compiled, bad).is_err(),
+                "interp {engine:?} unexpectedly accepted `{bad}`"
+            );
+        }
+        if let Some(ref exp) = baseline {
+            assert_eq!(&sexprs, exp, "cross-engine parity mismatch on {engine:?}");
+        } else {
+            baseline = Some(sexprs.clone());
+        }
+
+        // Verify generated Rust parity on LALR and IELR (plus LL)
+        if matches!(engine, EngineKind::Ll | EngineKind::Lalr | EngineKind::Ielr) {
+            let rs = emit_rust(&compiled).expect("emit Rust for E5");
+            let mut driver = String::from("fn main() {\n");
+            for (s, exp) in valid_samples.iter().zip(sexprs.iter()) {
+                driver.push_str(&format!(
+                    "    let p = parser::parse({s}).expect(\"gen E5 accepts\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+                    s = rust_escape(s),
+                    e = rust_escape(exp),
+                ));
+            }
+            for bad in &invalid_samples {
+                driver.push_str(&format!(
+                    "    assert!(parser::parse({s}).is_err(), \"gen E5 rejects\");\n",
+                    s = rust_escape(bad),
+                ));
+            }
+            driver.push_str("    println!(\"ok\");\n}\n");
+            assert_eq!(compile_and_run_rust(&rs, &driver).trim(), "ok");
+        }
+    }
+}
+
+#[test]
+fn conformance_postgresql_18_grammar_and_parity() {
+    let grammar_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgresql/postgresql.ehwaz");
+    let source = fs::read_to_string(&grammar_path).expect("read postgresql.ehwaz");
+
+    // Formatting idempotency at canonical width 100
+    let formatted = format_source(&source, 100).expect("format postgresql.ehwaz");
+    assert_eq!(
+        source, formatted,
+        "postgresql.ehwaz must be canonically formatted at width 100"
+    );
+
+    let provider = FsSourceProvider;
+    let compiled = compile_source(
+        "postgresql",
+        "postgresql.ehwaz",
+        &source,
+        EngineKind::Ielr,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "postgresql.ehwaz IELR compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+    assert!(
+        compiled.warnings.is_empty(),
+        "postgresql.ehwaz must compile with zero warnings under IELR:\n{}",
+        compiled.warnings.render_human(&compiled.hir.files, false)
+    );
+
+    let valid_samples = [
+        // 1. Recursive CTE + Window + SQL/JSON + SQL/XML + nested block comment
+        r#"
+/* outer /* nested */ comment */
+WITH RECURSIVE tree(id, depth) AS MATERIALIZED (
+    SELECT 1, 0
+    UNION ALL
+    SELECT id + 1, depth + 1 FROM tree WHERE depth < 5
+)
+SEARCH DEPTH FIRST BY id SET ord
+SELECT
+    t.id,
+    sum(t.depth) OVER (PARTITION BY t.depth ORDER BY t.id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS running,
+    JSON_OBJECT('id': t.id, 'ok': true ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb) AS j,
+    '{"a":1}' IS JSON OBJECT WITH UNIQUE KEYS AS is_obj,
+    XMLELEMENT(NAME row, XMLATTRIBUTES(t.id AS id), t.depth) AS x
+FROM tree t
+LEFT JOIN generate_series(1, 3) WITH ORDINALITY AS gs(v, ord) ON gs.v = t.id
+ORDER BY t.id DESC NULLS LAST
+FETCH FIRST 5 ROWS WITH TIES;
+"#,
+        // 2. PG 18 DML: INSERT ON CONFLICT RETURNING WITH (OLD/NEW), UPDATE multi-assign, MERGE
+        r#"
+INSERT INTO accounts (id, balance)
+VALUES (1, 100), (2, DEFAULT)
+ON CONFLICT (id) WHERE balance >= 0
+DO UPDATE SET balance = EXCLUDED.balance
+RETURNING WITH (OLD AS o, NEW AS n) o.balance, n.balance;
+
+UPDATE accounts SET (balance, updated_at) = (balance + 50, DEFAULT) WHERE id = $1 RETURNING *;
+
+MERGE INTO accounts AS a
+USING (VALUES (1, 200)) AS v(id, amt)
+ON a.id = v.id
+WHEN MATCHED AND v.amt > 0 THEN UPDATE SET balance = a.balance + v.amt
+WHEN NOT MATCHED BY SOURCE THEN DELETE
+WHEN NOT MATCHED THEN INSERT (id, balance) VALUES (v.id, v.amt)
+RETURNING merge_action(), a.id;
+"#,
+        // 3. PG 18 DDL + tag-matched dollar-quoted function body + temporal PK + virtual generated col + NOT ENFORCED
+        r#"
+CREATE TABLE IF NOT EXISTS bookings (
+    id int GENERATED ALWAYS AS IDENTITY,
+    room_id int NOT NULL,
+    during daterange NOT NULL,
+    summary text GENERATED ALWAYS AS (room_id::text || ':' || during::text) VIRTUAL,
+    PRIMARY KEY (room_id, during WITHOUT OVERLAPS),
+    CONSTRAINT chk_room CHECK (room_id > 0) NOT ENFORCED
+) PARTITION BY RANGE (room_id);
+
+CREATE OR REPLACE FUNCTION calc_fee(a IN int, b OUT int)
+RETURNS int
+LANGUAGE plpgsql
+STABLE
+AS $fn$
+BEGIN
+    /* $$ nested dollar $$ */
+    b := a * 2;
+    RETURN b;
+END;
+$fn$;
+
+ALTER TABLE ONLY bookings
+    ADD CONSTRAINT fk_room FOREIGN KEY (room_id, PERIOD during) REFERENCES rooms (id, PERIOD active_during),
+    ALTER COLUMN id SET GENERATED BY DEFAULT SET INCREMENT BY 2 RESTART;
+
+DROP TABLE IF EXISTS bookings CASCADE;
+"#,
+        // 4. Transactions, SET/SHOW, GRANT/REVOKE, COPY, EXPLAIN
+        r#"
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE;
+SET LOCAL SESSION AUTHORIZATION 'app_user';
+EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM JSON_TABLE(jsonb '[{"a":1}]', '$[*]' COLUMNS (a int PATH '$.a' DEFAULT 0 ON EMPTY));
+GRANT SELECT, UPDATE (balance) ON TABLE accounts TO app_role WITH GRANT OPTION;
+COPY accounts (id, balance) FROM STDIN WITH (FORMAT csv, HEADER match, NULL '');
+COMMIT AND CHAIN;
+"#,
+    ];
+
+    let invalid_samples = [
+        "SELECT 1 + FROM users;",
+        "SELECT $fn$ unclosed $$ FROM t;",
+        "SELECT /* unclosed /* nested */ comment 1;",
+        "CREATE TABLE (id int);",
+        "INSERT INTO t VALUES (1, 2) ON CONFLICT DO;",
+    ];
+
+    let mut expected_sexprs = Vec::new();
+    for (idx, sample) in valid_samples.iter().enumerate() {
+        let tree = parse_source(&compiled, sample)
+            .unwrap_or_else(|e| panic!("PG 18 IELR interp failed on sample {idx}: {e}"));
+        expected_sexprs.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+    }
+
+    assert!(
+        expected_sexprs[0].contains("(SelectStmt")
+            && expected_sexprs[1].contains("(InsertStmt")
+            && expected_sexprs[1].contains("(UpdateStmt")
+            && expected_sexprs[1].contains("(MergeStmt")
+            && expected_sexprs[2].contains("(CreateStmt")
+            && expected_sexprs[2].contains("(AlterStmt")
+            && expected_sexprs[2].contains("(DropStmt")
+            && expected_sexprs[3].contains("(TransactionStmt")
+            && expected_sexprs[3].contains("(ExplainStmt")
+            && expected_sexprs[3].contains("(GrantStmt")
+            && expected_sexprs[3].contains("(CopyStmt"),
+        "expected top-level PostgreSQL statement CST nodes in interpreter output"
+    );
+
+    for bad in &invalid_samples {
+        assert!(
+            parse_source(&compiled, bad).is_err(),
+            "PG 18 IELR interp unexpectedly accepted invalid SQL: `{bad}`"
+        );
+    }
+
+    // Interpreter == generated Rust CST parity (including CombTable compression)
+    let rust_src = emit_rust(&compiled).expect("emit Rust for postgresql.ehwaz");
+    let mut driver = String::from("fn main() {\n");
+    for (sample, exp) in valid_samples.iter().zip(expected_sexprs.iter()) {
+        driver.push_str(&format!(
+            "    let p = parser::parse({s}).expect(\"gen PG18 IELR accepts valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &invalid_samples {
+        driver.push_str(&format!(
+            "    assert!(parser::parse({s}).is_err(), \"gen PG18 IELR rejects invalid SQL\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&rust_src, &driver).trim(), "ok");
+}

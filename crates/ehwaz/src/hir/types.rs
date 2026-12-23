@@ -32,6 +32,7 @@ pub enum TokenChannel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalKind {
     Literal(String),
+    CiLiteral(String),
     Regex { pattern: String, flags: RegexFlags },
 }
 
@@ -68,10 +69,12 @@ pub enum ModeTransition {
     Push {
         mode: ModeId,
         count: CountExpr,
+        save_tag: bool,
     },
     Goto {
         mode: ModeId,
         count: Option<CountExpr>,
+        save_tag: bool,
     },
     Pop,
 }
@@ -89,6 +92,12 @@ pub enum MatchTrim {
 pub struct CountGuard {
     pub byte: u8,
     pub split_excess: bool,
+    pub fallback_term: Option<TermId>,
+    pub fallback_channel: TokenChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagGuard {
     pub fallback_term: Option<TermId>,
     pub fallback_channel: TokenChannel,
 }
@@ -114,6 +123,7 @@ pub struct LexAction {
     pub trim: MatchTrim,
     pub bof_only: bool,
     pub count_guard: Option<CountGuard>,
+    pub tag_guard: Option<TagGuard>,
     pub indent: Option<IndentAction>,
 }
 
@@ -123,6 +133,7 @@ impl LexAction {
             && self.trim == MatchTrim::None
             && !self.bof_only
             && self.count_guard.is_none()
+            && self.tag_guard.is_none()
             && self.indent.is_none()
     }
 }

@@ -8,6 +8,7 @@ use crate::plan::{
 };
 use crate::schema::TreeRecipe;
 
+use super::lr_compress::CombTable;
 use super::names::RustNames;
 
 const TAG_ERR: u8 = 0;
@@ -274,38 +275,46 @@ const LR_GOTO: [[u16; {goto_stride}]; {state_stride}] = {{
 }};"
         )
         .ok();
-    } else if use_u16_action {
-        let packed_action: Vec<u16> = opt_actions
-            .iter()
-            .map(|&(tag, payload)| ((tag as u16) << 13) | (payload as u16))
-            .collect();
-        emit_u16_array(out, "LR_ACTION", &packed_action);
-        if use_u16_goto {
-            let packed_goto: Vec<u16> = plan
-                .goto
-                .iter()
-                .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
-                .collect();
-            emit_u16_array(out, "LR_GOTO", &packed_goto);
-        } else {
-            emit_u32_array(out, "LR_GOTO", &plan.goto);
-        }
     } else {
-        let packed_action: Vec<u32> = opt_actions
-            .iter()
-            .map(|&(tag, payload)| ((tag as u32) << 29) | payload)
-            .collect();
-        emit_u32_array(out, "LR_ACTION", &packed_action);
-        if use_u16_goto {
-            let packed_goto: Vec<u16> = plan
-                .goto
+        let flat_action: Vec<u32> = if use_u16_action {
+            opt_actions
                 .iter()
-                .map(|&v| if v == u32::MAX { u16::MAX } else { v as u16 })
-                .collect();
-            emit_u16_array(out, "LR_GOTO", &packed_goto);
+                .map(|&(tag, payload)| ((tag as u32) << 13) | payload)
+                .collect()
         } else {
-            emit_u32_array(out, "LR_GOTO", &plan.goto);
-        }
+            opt_actions
+                .iter()
+                .map(|&(tag, payload)| ((tag as u32) << 29) | payload)
+                .collect()
+        };
+        let act_comb = CombTable::build(
+            &flat_action,
+            plan.num_states as usize,
+            plan.num_terminals as usize,
+            0,
+        );
+        act_comb.emit_consts(out, "", "LR_ACT", use_u16_action);
+
+        let goto_default = if use_u16_goto {
+            u16::MAX as u32
+        } else {
+            u32::MAX
+        };
+        let flat_goto: Vec<u32> = if use_u16_goto {
+            plan.goto
+                .iter()
+                .map(|&v| if v == u32::MAX { goto_default } else { v })
+                .collect()
+        } else {
+            plan.goto.clone()
+        };
+        let goto_comb = CombTable::build(
+            &flat_goto,
+            plan.num_states as usize,
+            plan.num_nonterminals as usize,
+            goto_default,
+        );
+        goto_comb.emit_consts(out, "", "LR_GOTO", use_u16_goto);
     }
 
     writeln!(
@@ -446,50 +455,50 @@ fn lr_expected_terminals(state: u32) -> Vec<String> {{
         )
         .ok();
     } else {
-        let goto_body = if use_u16_goto {
-            "match LR_GOTO.get(idx).copied() {
-        Some(v) if v != u16::MAX => Some(v as u32),
-        _ => None,
-    }"
-        } else {
-            "match LR_GOTO.get(idx).copied() {
-        Some(v) if v != u32::MAX => Some(v),
-        _ => None,
-    }"
-        };
         writeln!(
             out,
             "#[allow(dead_code)]
 #[inline(always)]
 fn lr_action_raw(state: u32, col: u16) -> {action_ret_ty} {{
+    let s = state as usize;
     let c = col as usize;
-    if c >= LR_NUM_TERMINALS {{
+    if s >= LR_NUM_STATES || c >= LR_NUM_TERMINALS {{
         return LR_ACTION_ERROR;
     }}
-    let idx = state as usize * LR_NUM_TERMINALS + c;
-    LR_ACTION.get(idx).copied().unwrap_or(LR_ACTION_ERROR)
+    let row = LR_ACT_ROW[s] as usize;
+    let idx = (LR_ACT_BASE[row] as isize + c as isize) as usize;
+    if idx < LR_ACT_CHECK.len() && LR_ACT_CHECK[idx] as usize == row {{
+        LR_ACT_DATA[idx]
+    }} else {{
+        LR_ACTION_ERROR
+    }}
 }}
 
 #[allow(dead_code)]
 #[inline(always)]
 fn lr_goto(state: u32, nt: u32) -> Option<u32> {{
+    let s = state as usize;
     let n = nt as usize;
-    if n >= LR_NUM_NONTERMINALS {{
+    if s >= LR_NUM_STATES || n >= LR_NUM_NONTERMINALS {{
         return None;
     }}
-    let idx = state as usize * LR_NUM_NONTERMINALS + n;
-    {goto_body}
+    let row = LR_GOTO_ROW[s] as usize;
+    let idx = (LR_GOTO_BASE[row] as isize + n as isize) as usize;
+    if idx < LR_GOTO_CHECK.len() && LR_GOTO_CHECK[idx] as usize == row {{
+        Some(LR_GOTO_DATA[idx] as u32)
+    }} else {{
+        None
+    }}
 }}
 
 #[cold]
 #[inline(never)]
 #[allow(dead_code)]
 fn lr_expected_terminals(state: u32) -> Vec<String> {{
-    let row_start = state as usize * LR_NUM_TERMINALS;
-    let row_end = row_start + LR_NUM_TERMINALS;
     let mut expected = Vec::new();
-    if let Some(row) = LR_ACTION.get(row_start..row_end) {{
-        for (col, &raw) in row.iter().enumerate() {{
+    if (state as usize) < LR_NUM_STATES {{
+        for col in 0..LR_NUM_TERMINALS {{
+            let raw = lr_action_raw(state, col as u16);
             if (raw & !LR_ACTION_PAYLOAD_MASK) != LR_ACTION_ERROR {{
                 let disp = TokenKind::from_u16(col as u16)
                     .map_or(\"<EOF>\", TokenKind::display);

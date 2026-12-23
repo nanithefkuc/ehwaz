@@ -8,6 +8,7 @@ pub enum TokenKind {
     Ident(String),
     Int(u32),
     String(String),
+    CiString(String),
     Regex { pattern: String, flags: String },
     Arrow,
     Eq,
@@ -37,6 +38,7 @@ impl TokenKind {
             TokenKind::Ident(_) => "identifier",
             TokenKind::Int(_) => "integer literal",
             TokenKind::String(_) => "string literal",
+            TokenKind::CiString(_) => "case-insensitive string literal",
             TokenKind::Regex { .. } => "regex literal",
             TokenKind::Arrow => "`->`",
             TokenKind::Eq => "`=`",
@@ -377,7 +379,17 @@ impl<'a> Lexer<'a> {
             match b {
                 b'"' => {
                     self.pos += 1;
-                    self.push_token(TokenKind::String(value), start, self.pos);
+                    if self.bytes.get(self.pos) == Some(&b'i')
+                        && !self
+                            .bytes
+                            .get(self.pos + 1)
+                            .is_some_and(|&nb| nb.is_ascii_alphanumeric() || nb == b'_')
+                    {
+                        self.pos += 1;
+                        self.push_token(TokenKind::CiString(value), start, self.pos);
+                    } else {
+                        self.push_token(TokenKind::String(value), start, self.pos);
+                    }
                     return;
                 }
                 b'\n' | b'\r' => {

@@ -403,7 +403,11 @@ impl<'a> Formatter<'a> {
             .iter()
             .map(|t| match t {
                 ChannelTarget::Ident(id) => id.name.clone(),
-                ChannelTarget::Literal { value, .. } => format_string_literal(value),
+                ChannelTarget::Literal {
+                    value,
+                    case_insensitive,
+                    ..
+                } => format_string_literal_ci(value, *case_insensitive),
                 ChannelTarget::Regex { pattern, flags, .. } => format!("/{pattern}/{flags}"),
             })
             .collect();
@@ -566,8 +570,12 @@ impl<'a> Formatter<'a> {
                 self.push_char('/');
                 self.push_str(flags);
             }
-            TerminalValue::Literal { value, .. } => {
-                self.push_str(&format_string_literal(value));
+            TerminalValue::Literal {
+                value,
+                case_insensitive,
+                ..
+            } => {
+                self.push_str(&format_string_literal_ci(value, *case_insensitive));
             }
         }
         if let Some(ref action) = decl.action {
@@ -1044,8 +1052,12 @@ impl<'a> Formatter<'a> {
                 )?;
                 self.write_single_line_expr(inner, idx, out)
             }
-            SurfaceExpr::Literal { value, .. } => {
-                out.push_str(&format_string_literal(value));
+            SurfaceExpr::Literal {
+                value,
+                case_insensitive,
+                ..
+            } => {
+                out.push_str(&format_string_literal_ci(value, *case_insensitive));
                 Some(idx)
             }
             SurfaceExpr::Regex { pattern, flags, .. } => {
@@ -1293,7 +1305,11 @@ impl<'a> Formatter<'a> {
                     trailing_reserve,
                 );
             }
-            SurfaceExpr::Literal { value, .. } => self.push_str(&format_string_literal(value)),
+            SurfaceExpr::Literal {
+                value,
+                case_insensitive,
+                ..
+            } => self.push_str(&format_string_literal_ci(value, *case_insensitive)),
             SurfaceExpr::Regex { pattern, flags, .. } => {
                 self.push_char('/');
                 self.push_str(pattern);
@@ -1710,14 +1726,34 @@ fn format_lex_action(act: &LexActionAst) -> String {
     }
     if let Some(ref tr) = act.transition {
         match tr {
-            ModeTransitionAst::Push { mode, count, .. } => match count {
-                Some(c) => parts.push(format!("push({}, {})", mode.name, format_count_expr(c))),
-                None => parts.push(format!("push({})", mode.name)),
-            },
-            ModeTransitionAst::Goto { mode, count, .. } => match count {
-                Some(c) => parts.push(format!("goto({}, {})", mode.name, format_count_expr(c))),
-                None => parts.push(format!("goto({})", mode.name)),
-            },
+            ModeTransitionAst::Push {
+                mode,
+                count,
+                save_tag,
+                ..
+            } => {
+                if *save_tag {
+                    parts.push(format!("push({}, tag)", mode.name));
+                } else if let Some(c) = count {
+                    parts.push(format!("push({}, {})", mode.name, format_count_expr(c)));
+                } else {
+                    parts.push(format!("push({})", mode.name));
+                }
+            }
+            ModeTransitionAst::Goto {
+                mode,
+                count,
+                save_tag,
+                ..
+            } => {
+                if *save_tag {
+                    parts.push(format!("goto({}, tag)", mode.name));
+                } else if let Some(c) = count {
+                    parts.push(format!("goto({}, {})", mode.name, format_count_expr(c)));
+                } else {
+                    parts.push(format!("goto({})", mode.name));
+                }
+            }
             ModeTransitionAst::Pop(_) => parts.push("pop".to_string()),
         }
     }
@@ -1734,6 +1770,13 @@ fn format_lex_action(act: &LexActionAst) -> String {
         };
         parts.push(format!("{kw}({}, else: {fb})", format_string_literal(&bs)));
     }
+    if let Some(ref tg) = act.tag_guard {
+        let fb = match &tg.fallback {
+            FallbackTargetAst::Term(id) => id.name.as_str(),
+            FallbackTargetAst::Skip(_) => "skip",
+        };
+        parts.push(format!("match_tag(else: {fb})"));
+    }
     parts.join(" ")
 }
 
@@ -1744,6 +1787,14 @@ fn terminal_lhs_len(decl: &TerminalDecl) -> usize {
         0
     };
     prefix + decl.name.name.chars().count()
+}
+
+fn format_string_literal_ci(s: &str, ci: bool) -> String {
+    let mut out = format_string_literal(s);
+    if ci {
+        out.push('i');
+    }
+    out
 }
 
 fn format_string_literal(s: &str) -> String {

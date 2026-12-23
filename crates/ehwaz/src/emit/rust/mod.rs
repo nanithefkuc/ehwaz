@@ -1,6 +1,7 @@
 mod ast;
 mod cst;
 mod lexer;
+mod lr_compress;
 mod names;
 mod parser_glr;
 mod parser_ll;

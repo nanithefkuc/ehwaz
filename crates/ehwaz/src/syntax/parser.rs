@@ -5,7 +5,8 @@ use crate::syntax::ast::{
     Arm, ArmDisambigAst, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, CountGuardAst,
     EofActionAst, EofDecl, ExtentDir, FallbackTargetAst, GrammarFile, Ident, IndentActionAst, Item,
     LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier, RepeatKind,
-    RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity, UseDecl, UseTarget,
+    RuleBody, RuleDecl, SurfaceExpr, TagGuardAst, TerminalDecl, TerminalValue, TierFixity, UseDecl,
+    UseTarget,
 };
 use crate::syntax::lexer::{LexOutput, Token, TokenKind};
 
@@ -238,7 +239,7 @@ impl<'a> Parser<'a> {
             Some("skip") | Some("trivia") => {
                 matches!(
                     self.peek_n(1).map(|t| &t.kind),
-                    Some(TokenKind::Regex { .. } | TokenKind::String(_))
+                    Some(TokenKind::Regex { .. } | TokenKind::String(_) | TokenKind::CiString(_))
                 ) || self.peek_ident_at(self.pos + 1).is_some_and(is_upper_ident)
             }
             Some("mode") => {
@@ -518,7 +519,21 @@ impl<'a> Parser<'a> {
                         let sp = tok.span;
                         let value = value.clone();
                         self.pos += 1;
-                        targets.push(ChannelTarget::Literal { value, span: sp });
+                        targets.push(ChannelTarget::Literal {
+                            value,
+                            case_insensitive: false,
+                            span: sp,
+                        });
+                    }
+                    TokenKind::CiString(value) => {
+                        let sp = tok.span;
+                        let value = value.clone();
+                        self.pos += 1;
+                        targets.push(ChannelTarget::Literal {
+                            value,
+                            case_insensitive: true,
+                            span: sp,
+                        });
                     }
                     TokenKind::Regex { pattern, flags } => {
                         let sp = tok.span;
@@ -697,6 +712,17 @@ impl<'a> Parser<'a> {
                     let sp = tok.span;
                     let val = TerminalValue::Literal {
                         value: s.clone(),
+                        case_insensitive: false,
+                        span: sp,
+                    };
+                    self.pos += 1;
+                    val
+                }
+                TokenKind::CiString(s) => {
+                    let sp = tok.span;
+                    let val = TerminalValue::Literal {
+                        value: s.clone(),
+                        case_insensitive: true,
                         span: sp,
                     };
                     self.pos += 1;
@@ -1008,10 +1034,15 @@ impl<'a> Parser<'a> {
                             "expected UPPERCASE mode name",
                         );
                     }
-                    let count = if self.eat(TokenKind::Comma) {
-                        self.parse_count_expr()
+                    let (count, save_tag) = if self.eat(TokenKind::Comma) {
+                        if self.peek_ident_at(self.pos) == Some("tag") {
+                            self.pos += 1;
+                            (None, true)
+                        } else {
+                            (self.parse_count_expr(), false)
+                        }
                     } else {
-                        None
+                        (None, false)
                     };
                     let rparen = self
                         .expect_punct(TokenKind::RParen, "`)`")
@@ -1022,12 +1053,14 @@ impl<'a> Parser<'a> {
                         ModeTransitionAst::Push {
                             mode,
                             count,
+                            save_tag,
                             span: tr_span,
                         }
                     } else {
                         ModeTransitionAst::Goto {
                             mode,
                             count,
+                            save_tag,
                             span: tr_span,
                         }
                     });
@@ -1151,6 +1184,54 @@ impl<'a> Parser<'a> {
                     });
                     parsed_any = true;
                 }
+                "match_tag" => {
+                    let kw_span = self.advance()?.span;
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        break;
+                    }
+                    if self.peek_ident_at(self.pos) != Some("else") {
+                        let sp = self.current_span();
+                        self.push_error(
+                            "SYN018",
+                            "expected `else: TERM` or `else: skip` in `match_tag(...)`",
+                            sp,
+                            "expected `else`",
+                        );
+                        break;
+                    }
+                    self.pos += 1;
+                    if self.expect_punct(TokenKind::Colon, "`:`").is_none() {
+                        break;
+                    }
+                    let fallback = if self.peek_ident_at(self.pos) == Some("skip") {
+                        let sp = self.advance()?.span;
+                        FallbackTargetAst::Skip(sp)
+                    } else {
+                        let Some(fb) = self.expect_ident("UPPERCASE fallback terminal or `skip`")
+                        else {
+                            break;
+                        };
+                        if !is_upper_ident(&fb.name) {
+                            self.push_error(
+                                "SYN018",
+                                format!(
+                                    "fallback target `{}` must be UPPERCASE or `skip`",
+                                    fb.name
+                                ),
+                                fb.span,
+                                "expected UPPERCASE terminal",
+                            );
+                        }
+                        FallbackTargetAst::Term(fb)
+                    };
+                    let rparen = self
+                        .expect_punct(TokenKind::RParen, "`)`")
+                        .unwrap_or(kw_span);
+                    let sp = kw_span.merge(rparen);
+                    end_span = end_span.merge(sp);
+                    action.tag_guard = Some(TagGuardAst { fallback, span: sp });
+                    parsed_any = true;
+                }
                 "indent" => {
                     let kw_span = self.advance()?.span;
                     if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
@@ -1240,7 +1321,7 @@ impl<'a> Parser<'a> {
         if !parsed_any {
             self.push_error(
                 "SYN018",
-                "expected lexer action after `->` (`push`, `goto`, `pop`, `as`, `drop`, `keep`, `bof`, `when_count`, `match_count`, or `indent`)",
+                "expected lexer action after `->` (`push`, `goto`, `pop`, `as`, `drop`, `keep`, `bof`, `when_count`, `match_count`, `match_tag`, or `indent`)",
                 start_span,
                 "missing lexer action",
             );
@@ -2083,7 +2164,20 @@ impl<'a> Parser<'a> {
             TokenKind::String(value) => {
                 let value = value.clone();
                 self.pos += 1;
-                SurfaceExpr::Literal { value, span: sp }
+                SurfaceExpr::Literal {
+                    value,
+                    case_insensitive: false,
+                    span: sp,
+                }
+            }
+            TokenKind::CiString(value) => {
+                let value = value.clone();
+                self.pos += 1;
+                SurfaceExpr::Literal {
+                    value,
+                    case_insensitive: true,
+                    span: sp,
+                }
             }
             TokenKind::Regex { pattern, flags } => {
                 let pattern = pattern.clone();

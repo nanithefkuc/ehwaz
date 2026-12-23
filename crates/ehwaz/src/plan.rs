@@ -36,10 +36,12 @@ pub enum LexTransition {
     Push {
         mode: u16,
         count: LexCountExpr,
+        save_tag: bool,
     },
     Goto {
         mode: u16,
         count: Option<LexCountExpr>,
+        save_tag: bool,
     },
     Pop,
 }
@@ -57,6 +59,12 @@ pub enum LexTrim {
 pub struct LexCountGuard {
     pub byte: u8,
     pub split_excess: bool,
+    pub fallback_term: Option<u16>,
+    pub fallback_channel: TokenChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexTagGuard {
     pub fallback_term: Option<u16>,
     pub fallback_channel: TokenChannel,
 }
@@ -83,6 +91,7 @@ pub struct LexRuleOutcome {
     pub transition: LexTransition,
     pub trim: LexTrim,
     pub count_guard: Option<LexCountGuard>,
+    pub tag_guard: Option<LexTagGuard>,
     pub indent: Option<LexIndentAction>,
 }
 
@@ -138,6 +147,19 @@ impl LexPlan {
         self.modes.iter().any(|m| {
             matches!(m.eof_action, LexEofAction::Dedent(_))
                 || m.outcomes.iter().any(|o| o.indent.is_some())
+        })
+    }
+
+    pub fn uses_tags(&self) -> bool {
+        self.modes.iter().any(|m| {
+            m.outcomes.iter().any(|o| {
+                o.tag_guard.is_some()
+                    || matches!(
+                        o.transition,
+                        LexTransition::Push { save_tag: true, .. }
+                            | LexTransition::Goto { save_tag: true, .. }
+                    )
+            })
         })
     }
 }

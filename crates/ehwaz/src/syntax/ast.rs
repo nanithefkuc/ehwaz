@@ -82,11 +82,13 @@ pub enum ModeTransitionAst {
     Push {
         mode: Ident,
         count: Option<CountExprAst>,
+        save_tag: bool,
         span: Span,
     },
     Goto {
         mode: Ident,
         count: Option<CountExprAst>,
+        save_tag: bool,
         span: Span,
     },
     Pop(Span),
@@ -114,6 +116,12 @@ pub struct CountGuardAst {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagGuardAst {
+    pub fallback: FallbackTargetAst,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndentActionAst {
     pub indent_term: Ident,
     pub dedent_term: Ident,
@@ -128,6 +136,7 @@ pub struct LexActionAst {
     pub trim: Option<MatchTrimAst>,
     pub bof_only: bool,
     pub count_guard: Option<CountGuardAst>,
+    pub tag_guard: Option<TagGuardAst>,
     pub indent: Option<IndentActionAst>,
     pub span: Span,
 }
@@ -169,6 +178,7 @@ pub enum ChannelTarget {
     Ident(Ident),
     Literal {
         value: String,
+        case_insensitive: bool,
         span: Span,
     },
     Regex {
@@ -196,6 +206,7 @@ pub enum TerminalValue {
     },
     Literal {
         value: String,
+        case_insensitive: bool,
         span: Span,
     },
 }
@@ -271,6 +282,7 @@ pub enum SurfaceExpr {
     Empty(Span),
     Literal {
         value: String,
+        case_insensitive: bool,
         span: Span,
     },
     Regex {

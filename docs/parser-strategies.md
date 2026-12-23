@@ -122,11 +122,12 @@ Every strategy **must** satisfy five invariants:
 
 Correctness is mathematically verified in unit tests (`engine::lr::mod::tests`) against an independent **canonical LR(1) -> core-merged LALR(1) oracle**, covering non-SLR grammars, epsilon chains, and LR(1)\LALR(1) conflict detection.
 
-### Stage 3: Table Encoding & Witness Counterexamples (`engine::lr::table`)
+### Stage 3: Table Encoding, CombTable Compression & Witness Counterexamples (`engine::lr::table`, `emit::rust::lr_compress`)
 
 - Encodes `ACTION` into flat row-major `Vec<u32>` (`ACTION_TAG_SHIFT = 30`, supporting up to `2^30 - 1` states and productions) and `GOTO` into `Vec<u32>` (`u32::MAX` sentinel).
 - Any shift/reduce or reduce/reduce collision emits `E_LR_CONFLICT`.
 - To make conflicts immediately actionable, `table.rs` computes shortest terminal yields for every BNF nonterminal and runs a Dijkstra search (`compute_witness_tree`) over the LR(0) automaton from state 0 to each conflicting state, reconstructing the **shortest witness terminal prefix** leading to the conflict.
+- **Exact row-deduplicated CombTable compression (`emit::rust::lr_compress::CombTable`)**: In generated Rust LR (`parser_lr.rs`) and RNGLR (`parser_glr.rs`) parsers, small tables (`num_states <= 256` and `<= 4,096` cells) emit direct 2D arrays, while larger tables automatically pack `ACTION` and `GOTO` via exact row-deduplicated comb (row-displacement) tables (`ROW`, `BASE`, `CHECK`, `DATA`) with monotonic density-bucket first-fit packing and bit-for-bit identical `O(1)` lookup — keeping large real-world grammars (such as PostgreSQL 18's 11,561-state IELR(1) table or C's 1,084-state RNGLR table) compact and fast to compile with `rustc`.
 
 ---
 

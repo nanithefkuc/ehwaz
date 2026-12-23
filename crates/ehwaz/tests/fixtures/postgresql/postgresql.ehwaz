@@ -1,0 +1,4453 @@
+// PostgreSQL 18 SQL Grammar for Ehwaz v2 (--engine lalr / --engine ielr)
+//
+// Exercises Ehwaz v2's LR(1) engines (LALR(1) & IELR(1)) with:
+// - Case-insensitive ASCII SQL keyword literals (`"SELECT"i`)
+// - Tag-matched modal delimiters (`push(DOLLAR_STR, tag)` / `match_tag(else: skip) pop`)
+//   for PostgreSQL dollar-quoted strings (`$$...$$`, `$tag$...$tag$`)
+// - Modal nested block comments (`/* ... /* ... */ ... */`)
+// - Exact comb (row-displacement) table compression for large LR tables
+// - Structural `>` precedence tiers matching PostgreSQL's `gram.y` operator hierarchy
+
+// === Whitespace & Comments ===
+
+skip /[ \t\r\n\f\x0b]+/
+skip /--[^\r\n]*/
+skip "/*" -> push(BLOCK_COMMENT)
+
+mode BLOCK_COMMENT {
+    eof error
+    skip "/*" -> push(BLOCK_COMMENT)
+    skip "*/" -> pop
+    skip /[^/*]+/
+    skip /[/*]/
+}
+
+// === Dollar-Quoted Strings ($tag$ ... $tag$) ===
+
+DOLLAR_OPEN = /\$(?:[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)?\$/ -> push(DOLLAR_STR, tag)
+
+mode DOLLAR_STR {
+    eof error
+    DOLLAR_CLOSE = /\$(?:[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)?\$/ -> pop match_tag(else: skip)
+    skip /[^$]+/
+    skip /\$/
+}
+
+// === Literals, Identifiers & Operators ===
+
+fragment STR_CONT = /(?:[ \t\f\x0b]*(?:--[^\r\n]*)?(?:\r\n|\r|\n)[ \t\r\n\f\x0b]*)+/
+fragment DIG      = /[0-9]/
+fragment HEX_DIG  = /[0-9a-fA-F]/
+fragment OCT_DIG  = /[0-7]/
+fragment BIN_DIG  = /[01]/
+fragment DEC_INT  = /{DIG}(?:_?{DIG})*/
+
+SCONST = /(?:(?i-u:e)'(?:[^'\\]|''|\\[\s\S])*'|(?i-u:u)&'(?:[^']|'')*'|(?i-u:n)'(?:[^']|'')*'|'(?:[^']|'')*')(?:{STR_CONT}'(?:[^']|'')*')*(?:[ \t\r\n]+(?i-u:uescape)[ \t\r\n]+'(?:[^']|'')*')?/
+BCONST = /(?i-u:[bx])'(?:[^']|'')*'(?:{STR_CONT}'(?:[^']|'')*')*/
+
+FCONST = /(?:{DEC_INT}\.(?:{DEC_INT})?|\.{DEC_INT})(?:[eE][+-]?{DEC_INT})?|{DEC_INT}[eE][+-]?{DEC_INT}/
+ICONST = /0[xX]{HEX_DIG}(?:_?{HEX_DIG})*|0[oO]{OCT_DIG}(?:_?{OCT_DIG})*|0[bB]{BIN_DIG}(?:_?{BIN_DIG})*|{DEC_INT}/
+
+QIDENT = /(?:"(?:[^"]|"")+"|(?i-u:u)&"(?:[^"]|"")+"(?:[ \t\r\n]+(?i-u:uescape)[ \t\r\n]+'(?:[^']|'')*')?)/
+PARAM  = /\$[0-9]+/
+IDENT  = /[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff$]*/
+
+// Multi-word lookahead tokens (mirrors PostgreSQL's `WITH_LA` / `WITHOUT_LA` lookahead filter)
+WITH_TIME_ZONE    = /(?i-u:with)[ \t\r\n]+(?i-u:time)[ \t\r\n]+(?i-u:zone)/
+WITHOUT_TIME_ZONE = /(?i-u:without)[ \t\r\n]+(?i-u:time)[ \t\r\n]+(?i-u:zone)/
+WITH_ORDINALITY   = /(?i-u:with)[ \t\r\n]+(?i-u:ordinality)/
+WITH_UNIQUE       = /(?i-u:with)[ \t\r\n]+(?i-u:unique)/
+WITHOUT_UNIQUE    = /(?i-u:without)[ \t\r\n]+(?i-u:unique)/
+SIMILAR_TO        = /(?i-u:similar)[ \t\r\n]+(?i-u:to)/
+
+// Fixed punctuation & SQL operators (priority 200)
+TYPECAST       = "::"
+DOT_DOT        = ".."
+COLON_EQUALS   = ":="
+EQUALS_GREATER = "=>"
+LESS_EQUALS    = "<="
+GREATER_EQUALS = ">="
+NOT_EQUALS     = "<>"
+BANG_EQUALS    = "!="
+LPAREN         = "("
+RPAREN         = ")"
+LBRACKET       = "["
+RBRACKET       = "]"
+COMMA          = ","
+SEMI           = ";"
+COLON          = ":"
+DOT            = "."
+PLUS           = "+"
+MINUS          = "-"
+STAR           = "*"
+SLASH          = "/"
+PERCENT        = "%"
+CARET          = "^"
+LT             = "<"
+GT             = ">"
+EQ             = "="
+
+// PostgreSQL generic/custom operators (priority 100): excludes `--`, `/*`, and
+// trailing `[+-]` unless a special operator character `[~!@#%^&|`?]` is present.
+fragment OP_NO_DS = /[~!@#%^&|`?<>=+]/
+fragment OP_NO_D  = /[~!@#%^&|`?<>=+*]/
+fragment OP_SPEC  = /[~!@#%^&|`?]/
+fragment OP_NONPM = /[~!@#%^&|`?<>=*]/
+fragment OP_UNIT  = /(?:{OP_NO_D}|\/+(?:{OP_NO_DS}|-{OP_NO_D})|-{OP_NO_D})/
+fragment OP_PLAIN = /{OP_UNIT}*(?:{OP_NONPM}|-(?:{OP_NONPM}))/
+fragment OP_HSPEC = /(?:{OP_SPEC}|-{OP_SPEC}|\/+(?:{OP_SPEC}|-{OP_SPEC}))/
+fragment OP_SPECS = /{OP_UNIT}*{OP_HSPEC}{OP_UNIT}*(?:-?\/+|-)?/
+
+OP = /{OP_PLAIN}|{OP_SPECS}/
+
+// === Top-Level Script ===
+
+start stmt_block = stmt_item (SEMI stmt_item)*
+
+stmt_item = stmt?
+
+stmt = select_stmt                -> Select
+     | insert_stmt                -> Insert
+     | update_stmt                -> Update
+     | delete_stmt                -> Delete
+     | merge_stmt                 -> Merge
+     | explain_stmt               -> Explain
+     | create_stmt                -> Create
+     | alter_stmt                 -> Alter
+     | drop_stmt                  -> Drop
+     | transaction_stmt           -> Transaction
+     | variable_set_stmt          -> VariableSet
+     | variable_reset_stmt        -> VariableReset
+     | variable_show_stmt         -> VariableShow
+     | vacuum_stmt                -> Vacuum
+     | analyze_stmt               -> Analyze
+     | reindex_stmt               -> Reindex
+     | cluster_stmt               -> Cluster
+     | copy_stmt                  -> Copy
+     | truncate_stmt              -> Truncate
+     | lock_stmt                  -> Lock
+     | grant_stmt                 -> Grant
+     | revoke_stmt                -> Revoke
+     | comment_stmt               -> Comment
+     | sec_label_stmt             -> SecLabel
+     | declare_cursor_stmt        -> DeclareCursor
+     | fetch_stmt                 -> Fetch
+     | close_portal_stmt          -> ClosePortal
+     | prepare_stmt               -> Prepare
+     | execute_stmt               -> Execute
+     | deallocate_stmt            -> Deallocate
+     | do_stmt                    -> Do
+     | call_stmt                  -> Call
+     | listen_stmt                -> Listen
+     | unlisten_stmt              -> Unlisten
+     | notify_stmt                -> Notify
+     | discard_stmt               -> Discard
+     | checkpoint_stmt            -> Checkpoint
+     | load_stmt                  -> Load
+     | refresh_matview_stmt       -> RefreshMatView
+     | reassign_owned_stmt        -> ReassignOwned
+     | import_foreign_schema_stmt -> ImportForeignSchema
+
+// === Explain ===
+
+explain_stmt = "EXPLAIN"i LPAREN generic_option_list RPAREN explainable_stmt
+             | "EXPLAIN"i explain_legacy_opt+ explainable_stmt
+             | "EXPLAIN"i explainable_stmt
+
+explain_legacy_opt = "ANALYZE"i
+                   | "ANALYSE"i
+                   | "VERBOSE"i
+
+explainable_stmt = select_stmt
+                 | insert_stmt
+                 | update_stmt
+                 | delete_stmt
+                 | merge_stmt
+                 | declare_cursor_stmt
+                 | execute_stmt
+                 | refresh_matview_stmt
+                 | create_stmt
+
+generic_option_list = generic_option_elem (COMMA generic_option_elem)*
+
+generic_option_elem = explain_opt_name generic_option_arg?
+
+explain_opt_name = non_reserved_word
+                 | "ANALYZE"i
+                 | "ANALYSE"i
+
+generic_option_arg = sconst
+                   | "TRUE"i
+                   | "FALSE"i
+                   | "ON"i
+                   | numeric_only
+                   | non_reserved_word
+
+// === SELECT / VALUES / TABLE / CTE ===
+
+select_stmt = select_no_parens
+            | select_with_parens
+
+select_with_parens = LPAREN select_no_parens RPAREN
+                   | LPAREN select_with_parens RPAREN
+
+select_no_parens = select_clause_no_bare_parens sort_clause? select_limit_or_lock?
+                 | select_with_parens sort_clause select_limit_or_lock?
+                 | select_with_parens select_limit_or_lock
+                 | with_clause select_clause sort_clause? select_limit_or_lock?
+
+select_limit_or_lock = select_limit for_locking_clause?
+                     | for_locking_clause select_limit?
+
+with_clause = "WITH"i "RECURSIVE"i cte_list
+            | "WITH"i cte_first_non_rec (COMMA common_table_expr)*
+            | WITH_ORDINALITY opt_column_list? "AS"i cte_materialized? LPAREN preparable_stmt RPAREN
+                  search_clause? cycle_clause? (COMMA common_table_expr)*
+
+cte_list = common_table_expr (COMMA common_table_expr)*
+
+cte_first_non_rec = col_id_not_recursive opt_column_list? "AS"i cte_materialized? LPAREN
+                        preparable_stmt RPAREN search_clause? cycle_clause?
+
+common_table_expr = col_id opt_column_list? "AS"i cte_materialized? LPAREN preparable_stmt RPAREN
+                        search_clause? cycle_clause?
+
+cte_materialized = "MATERIALIZED"i
+                 | "NOT"i "MATERIALIZED"i
+
+preparable_stmt = select_stmt
+                | insert_stmt
+                | update_stmt
+                | delete_stmt
+                | merge_stmt
+
+search_clause = "SEARCH"i ("BREADTH"i | "DEPTH"i) "FIRST"i "BY"i column_list "SET"i col_id
+
+cycle_clause = "CYCLE"i column_list "SET"i col_id ("TO"i a_expr_const "DEFAULT"i a_expr_const)?
+                   "USING"i col_id
+
+// Set operations: INTERSECT binds tighter than UNION / EXCEPT (exact PG `gram.y` precedence)
+select_clause = select_clause_no_bare_parens
+              | select_with_parens
+
+select_clause_no_bare_parens = set_term_no_bare_parens
+                             | select_clause ("UNION"i | "EXCEPT"i) all_or_distinct? set_term
+
+set_term = set_term_no_bare_parens
+         | select_with_parens
+
+set_term_no_bare_parens = simple_select
+                        | set_term "INTERSECT"i all_or_distinct? simple_or_parens_select
+
+simple_or_parens_select = simple_select
+                        | select_with_parens
+
+all_or_distinct = "ALL"i
+                | "DISTINCT"i
+
+simple_select = "SELECT"i target_list? into_clause? from_clause? where_clause? group_clause?
+                    having_clause? window_clause?
+              | "SELECT"i "ALL"i target_list? into_clause? from_clause? where_clause? group_clause?
+                    having_clause? window_clause?
+              | "SELECT"i "DISTINCT"i target_list into_clause? from_clause? where_clause?
+                    group_clause? having_clause? window_clause?
+              | "SELECT"i "DISTINCT"i "ON"i LPAREN expr_list RPAREN target_list into_clause?
+                    from_clause? where_clause? group_clause? having_clause? window_clause?
+              | values_clause
+              | "TABLE"i relation_expr
+
+target_list = target_el (COMMA target_el)*
+
+target_el = a_expr "AS"i col_label
+          | a_expr bare_col_label
+          | a_expr
+          | STAR
+
+into_clause = "INTO"i opt_temp_table_name
+
+opt_temp_table_name = ("TEMPORARY"i | "TEMP"i | "UNLOGGED"i) "TABLE"i? qualified_name
+                    | "TABLE"i qualified_name
+                    | qualified_name
+
+values_clause = "VALUES"i values_row (COMMA values_row)*
+
+values_row = LPAREN set_rhs_list? RPAREN
+
+// === FROM & JOIN ===
+
+from_clause = "FROM"i from_list
+
+from_list = table_ref (COMMA table_ref)*
+
+// Left-recursive JOIN chain (matches PostgreSQL `%left JOIN CROSS LEFT FULL RIGHT INNER NATURAL`)
+table_ref = table_ref_atom
+          | joined_table
+
+joined_table = table_ref "CROSS"i "JOIN"i table_ref_atom
+             | table_ref join_type? "JOIN"i table_ref join_qual
+             | table_ref "NATURAL"i join_type? "JOIN"i table_ref_atom
+
+table_ref_atom = relation_expr alias_clause? tablesample_clause?
+               | func_table func_alias_clause?
+               | xmltable alias_clause?
+               | json_table alias_clause?
+               | select_with_parens alias_clause?
+               | "LATERAL"i lateral_table_ref
+               | LPAREN joined_table RPAREN alias_clause?
+
+lateral_table_ref = func_table func_alias_clause?
+                  | xmltable alias_clause?
+                  | json_table alias_clause?
+                  | select_with_parens alias_clause?
+
+join_type = "FULL"i "OUTER"i?
+          | "LEFT"i "OUTER"i?
+          | "RIGHT"i "OUTER"i?
+          | "INNER"i
+
+join_qual = "USING"i LPAREN name_list RPAREN ("AS"i col_id)?
+          | "ON"i a_expr
+
+relation_expr = qualified_name STAR?
+              | "ONLY"i qualified_name
+              | "ONLY"i LPAREN qualified_name RPAREN
+
+tablesample_clause = "TABLESAMPLE"i func_name LPAREN expr_list? RPAREN
+                         ("REPEATABLE"i LPAREN a_expr RPAREN)?
+
+func_table = func_expr_windowless WITH_ORDINALITY?
+           | "ROWS"i "FROM"i LPAREN rowsfrom_list RPAREN WITH_ORDINALITY?
+
+rowsfrom_list = rowsfrom_item (COMMA rowsfrom_item)*
+
+rowsfrom_item = func_expr_windowless ("AS"i LPAREN table_func_element_list RPAREN)?
+
+alias_clause = "AS"i col_id opt_column_list?
+             | col_id opt_column_list?
+
+func_alias_clause = "AS"i col_id (LPAREN table_func_or_col_list RPAREN)?
+                  | "AS"i LPAREN table_func_element_list RPAREN
+                  | col_id (LPAREN table_func_or_col_list RPAREN)?
+
+table_func_or_col_list = table_func_or_col (COMMA table_func_or_col)*
+
+table_func_or_col = col_id (typename opt_collate_clause?)?
+
+table_func_element_list = table_func_element (COMMA table_func_element)*
+
+table_func_element = col_id typename opt_collate_clause?
+
+opt_column_list = LPAREN column_list RPAREN
+
+column_list = col_id (COMMA col_id)*
+
+name_list = col_id (COMMA col_id)*
+
+// === WHERE / GROUP BY / HAVING / WINDOW / ORDER BY / LIMIT / LOCKING ===
+
+where_clause = "WHERE"i a_expr
+
+group_clause = "GROUP"i "BY"i all_or_distinct? group_by_list
+
+group_by_list = group_by_item (COMMA group_by_item)*
+
+group_by_item = "ROLLUP"i LPAREN expr_list? RPAREN
+              | "CUBE"i LPAREN expr_list? RPAREN
+              | "GROUPING"i "SETS"i LPAREN group_by_list RPAREN
+              | LPAREN RPAREN
+              | a_expr
+
+having_clause = "HAVING"i a_expr
+
+window_clause = "WINDOW"i window_definition_list
+
+window_definition_list = window_definition (COMMA window_definition)*
+
+window_definition = col_id "AS"i window_specification
+
+window_specification = LPAREN opt_existing_window_name? opt_partition_clause? sort_clause?
+                           opt_frame_clause? RPAREN
+
+opt_existing_window_name = col_id_window
+
+opt_partition_clause = "PARTITION"i "BY"i expr_list
+
+opt_frame_clause = ("RANGE"i | "ROWS"i | "GROUPS"i) frame_extent opt_window_exclusion?
+
+frame_extent = "BETWEEN"i frame_bound "AND"i frame_bound
+             | frame_bound_single
+
+frame_bound = "CURRENT"i "ROW"i
+            | b_expr ("PRECEDING"i | "FOLLOWING"i)
+
+frame_bound_single = "CURRENT"i "ROW"i
+                   | frame_single_expr ("PRECEDING"i | "FOLLOWING"i)
+
+frame_single_expr = frame_single_atom (TYPECAST typename)?
+                        ((PLUS | MINUS | STAR | SLASH | PERCENT | CARET | qual_op) b_unary_expr)*
+
+frame_single_atom = ICONST
+                  | FCONST
+                  | PARAM
+                  | sconst
+                  | "UNBOUNDED"i
+                  | const_interval sconst opt_interval?
+                  | LPAREN (select_no_leading_parens | a_expr) RPAREN
+                  | IDENT
+                  | QIDENT
+
+opt_window_exclusion = "EXCLUDE"i ("CURRENT"i "ROW"i | "GROUP"i | "TIES"i | "NO"i "OTHERS"i)
+
+sort_clause = "ORDER"i "BY"i sortby_list
+
+sortby_list = sortby (COMMA sortby)*
+
+sortby = a_expr ("ASC"i | "DESC"i | "USING"i qual_all_op)? nulls_order?
+
+nulls_order = "NULLS"i ("FIRST"i | "LAST"i)
+
+select_limit = limit_clause offset_clause?
+             | offset_clause limit_clause?
+
+limit_clause = "LIMIT"i ("ALL"i | a_expr) (COMMA a_expr)?
+             | "FETCH"i ("FIRST"i | "NEXT"i) fetch_count? ("ROW"i | "ROWS"i)
+                   ("ONLY"i | "WITH"i "TIES"i)
+
+fetch_count = signed_iconst
+            | "NULL"i
+            | LPAREN a_expr RPAREN
+
+offset_clause = "OFFSET"i a_expr ("ROW"i | "ROWS"i)?
+
+for_locking_clause = for_locking_item+
+                   | "FOR"i "READ"i "ONLY"i
+
+for_locking_item = "FOR"i lock_strength ("OF"i qualified_name_list)?
+                       ("NOWAIT"i | "SKIP"i "LOCKED"i)?
+
+lock_strength = "UPDATE"i
+              | "NO"i "KEY"i "UPDATE"i
+              | "SHARE"i
+              | "KEY"i "SHARE"i
+
+qualified_name_list = qualified_name (COMMA qualified_name)*
+
+// === INSERT / UPDATE / DELETE / MERGE ===
+
+insert_stmt = with_clause? "INSERT"i "INTO"i insert_target insert_rest on_conflict_clause?
+                  returning_clause?
+
+insert_target = qualified_name ("AS"i col_id)?
+
+insert_rest = select_stmt
+            | overriding_clause select_stmt
+            | LPAREN insert_column_list RPAREN select_stmt
+            | LPAREN insert_column_list RPAREN overriding_clause select_stmt
+            | "DEFAULT"i "VALUES"i
+
+insert_column_list = set_target (COMMA set_target)*
+
+overriding_clause = "OVERRIDING"i ("USER"i | "SYSTEM"i) "VALUE"i
+
+on_conflict_clause = "ON"i "CONFLICT"i conflict_target? "DO"i conflict_action
+
+conflict_target = LPAREN index_params RPAREN where_clause?
+                | "ON"i "CONSTRAINT"i col_id
+
+conflict_action = "NOTHING"i
+                | "UPDATE"i "SET"i set_clause_list where_clause?
+
+index_params = index_elem (COMMA index_elem)*
+
+index_elem = index_elem_target opt_collate_clause? opt_opclass? ("ASC"i | "DESC"i)? nulls_order?
+
+index_elem_target = col_id
+                  | func_expr_windowless
+                  | LPAREN a_expr RPAREN
+
+opt_opclass = col_id_not_nulls attrs? (LPAREN reloptions RPAREN)?
+
+returning_clause = "RETURNING"i returning_with_clause? target_list
+
+returning_with_clause = "WITH"i LPAREN returning_option_list RPAREN
+
+returning_option_list = returning_option (COMMA returning_option)*
+
+returning_option = col_id "AS"i col_id
+
+update_stmt = with_clause? "UPDATE"i relation_expr_opt_alias "SET"i set_clause_list from_clause?
+                  where_or_current_clause? returning_clause?
+
+relation_expr_opt_alias = relation_expr
+                        | relation_expr col_id_not_set
+                        | relation_expr "AS"i col_id
+
+set_clause_list = set_clause (COMMA set_clause)*
+
+set_clause = set_target EQ set_rhs
+           | LPAREN set_target_list RPAREN EQ multi_set_rhs
+
+multi_set_rhs = LPAREN (select_no_leading_parens | set_rhs_list) RPAREN
+              | "ROW"i LPAREN set_rhs_list? RPAREN
+
+set_target_list = set_target (COMMA set_target)*
+
+set_target = col_id indirection_el*
+
+indirection_el = DOT attr_name
+               | DOT STAR
+               | LBRACKET subscript_el RBRACKET
+
+set_rhs = a_expr
+        | "DEFAULT"i
+
+where_or_current_clause = "WHERE"i "CURRENT"i "OF"i col_id
+                        | where_clause
+
+delete_stmt = with_clause? "DELETE"i "FROM"i relation_expr_opt_alias using_clause?
+                  where_or_current_clause? returning_clause?
+
+using_clause = "USING"i from_list
+
+merge_stmt = with_clause? "MERGE"i "INTO"i relation_expr_opt_alias "USING"i table_ref "ON"i a_expr
+                 merge_when_clause+ returning_clause?
+
+merge_when_clause = "WHEN"i "MATCHED"i ("AND"i a_expr)? "THEN"i merge_matched_action
+                  | "WHEN"i "NOT"i "MATCHED"i "BY"i "SOURCE"i ("AND"i a_expr)? "THEN"i
+                        merge_matched_action
+                  | "WHEN"i "NOT"i "MATCHED"i ("BY"i "TARGET"i)? ("AND"i a_expr)? "THEN"i
+                        merge_not_matched_action
+
+merge_matched_action = "UPDATE"i "SET"i set_clause_list
+                     | "DELETE"i
+                     | "DO"i "NOTHING"i
+
+merge_not_matched_action = "INSERT"i opt_column_list? overriding_clause?
+                               ("VALUES"i LPAREN set_rhs_list RPAREN | "DEFAULT"i "VALUES"i)
+                         | "DO"i "NOTHING"i
+
+set_rhs_list = set_rhs (COMMA set_rhs)*
+
+// === DDL: CREATE Statements ===
+
+create_stmt = "CREATE"i create_body
+
+create_body = create_temp_prefix create_after_temp
+            | "OR"i "REPLACE"i create_or_replace_body
+            | "TABLE"i create_table_rest
+            | "UNIQUE"i "INDEX"i create_index_rest
+            | "INDEX"i create_index_rest
+            | "RECURSIVE"i? "VIEW"i create_view_rest
+            | "MATERIALIZED"i "VIEW"i create_matview_rest
+            | "SEQUENCE"i create_seq_rest
+            | "FUNCTION"i create_func_rest
+            | "PROCEDURE"i create_proc_rest
+            | "CONSTRAINT"i "TRIGGER"i create_trig_rest
+            | "TRIGGER"i create_trig_rest
+            | "EVENT"i "TRIGGER"i create_event_trig_rest
+            | "RULE"i create_rule_rest
+            | "SCHEMA"i create_schema_rest
+            | "TYPE"i create_type_rest
+            | "DOMAIN"i create_domain_rest
+            | ("ROLE"i | "GROUP"i) col_id "WITH"i? role_opt*
+            | "USER"i "MAPPING"i ("IF"i "NOT"i "EXISTS"i)? "FOR"i role_spec "SERVER"i col_id
+                  ("OPTIONS"i LPAREN create_generic_options RPAREN)?
+            | "USER"i col_id_not_mapping "WITH"i? role_opt*
+            | "DATABASE"i col_id create_db_opts?
+            | "EXTENSION"i if_not_exists_ident "WITH"i? create_ext_opt*
+            | "PUBLICATION"i col_id pub_for_clause? ("WITH"i LPAREN reloptions RPAREN)?
+            | "SUBSCRIPTION"i col_id "CONNECTION"i sconst "PUBLICATION"i name_list
+                  ("WITH"i LPAREN reloptions RPAREN)?
+            | "STATISTICS"i create_stats_name (LPAREN name_list RPAREN)? "ON"i stats_expr_list
+                  "FROM"i from_list
+            | "POLICY"i col_id "ON"i qualified_name policy_clause*
+            | "AGGREGATE"i create_aggr_rest
+            | "OPERATOR"i create_operator_rest
+            | "COLLATION"i if_not_exists_qname (LPAREN definition RPAREN | "FROM"i qualified_name)
+            | "DEFAULT"i? "CONVERSION"i qualified_name "FOR"i sconst "TO"i sconst "FROM"i func_name
+            | "CAST"i LPAREN typename "AS"i typename RPAREN cast_impl
+                  ("AS"i ("ASSIGNMENT"i | "IMPLICIT"i))?
+            | "TRANSFORM"i "FOR"i typename "LANGUAGE"i col_id LPAREN transform_elem_list RPAREN
+            | "FOREIGN"i "DATA"i "WRAPPER"i col_id fdw_opt*
+                  ("OPTIONS"i LPAREN create_generic_options RPAREN)?
+            | "FOREIGN"i "TABLE"i if_not_exists_qname create_foreign_table_body
+            | "SERVER"i if_not_exists_ident ("TYPE"i sconst)? ("VERSION"i sconst)? "FOREIGN"i
+                  "DATA"i "WRAPPER"i col_id ("OPTIONS"i LPAREN create_generic_options RPAREN)?
+            | "ACCESS"i "METHOD"i col_id "TYPE"i ("TABLE"i | "INDEX"i) "HANDLER"i func_name
+            | "TABLESPACE"i col_id ("OWNER"i role_spec)? "LOCATION"i sconst
+                  ("WITH"i LPAREN reloptions RPAREN)?
+            | "TEXT"i "SEARCH"i ("CONFIGURATION"i | "DICTIONARY"i | "PARSER"i | "TEMPLATE"i)
+                  qualified_name LPAREN definition RPAREN
+            | "TRUSTED"i? "PROCEDURAL"i? "LANGUAGE"i col_id create_lang_opts?
+
+create_stats_name = "IF"i "NOT"i "EXISTS"i qualified_name?
+                  | qualified_name_not_if?
+
+create_operator_rest = "CLASS"i
+                           (
+                               DOT any_operator LPAREN definition RPAREN
+                               | qualified_name "DEFAULT"i? "FOR"i "TYPE"i typename "USING"i col_id
+                                   ("FAMILY"i qualified_name)? "AS"i opclass_item_list
+                           )
+                     | "FAMILY"i
+                           (
+                               DOT any_operator LPAREN definition RPAREN
+                               | qualified_name "USING"i col_id
+                           )
+                     | any_operator_not_cf LPAREN definition RPAREN
+
+create_temp_prefix = ("GLOBAL"i | "LOCAL"i)? ("TEMPORARY"i | "TEMP"i)
+                   | "UNLOGGED"i
+
+create_after_temp = "TABLE"i create_table_rest
+                  | "RECURSIVE"i? "VIEW"i create_view_rest
+                  | "MATERIALIZED"i "VIEW"i create_matview_rest
+                  | "SEQUENCE"i create_seq_rest
+
+create_or_replace_body = create_temp_prefix "RECURSIVE"i? "VIEW"i create_view_rest
+                       | "RECURSIVE"i? "VIEW"i create_view_rest
+                       | "FUNCTION"i create_func_rest
+                       | "PROCEDURE"i create_proc_rest
+                       | "CONSTRAINT"i "TRIGGER"i create_trig_rest
+                       | "TRIGGER"i create_trig_rest
+                       | "RULE"i create_rule_rest
+                       | "AGGREGATE"i create_aggr_rest
+                       | "TRANSFORM"i "FOR"i typename "LANGUAGE"i col_id LPAREN transform_elem_list
+                             RPAREN
+                       | "TRUSTED"i? "PROCEDURAL"i? "LANGUAGE"i col_id create_lang_opts?
+
+// --- CREATE TABLE & CREATE TABLE AS ---
+
+create_table_rest = if_not_exists_qname create_table_spec
+
+create_table_spec = LPAREN table_paren_list? RPAREN table_after_parens
+                  | "OF"i qualified_name (LPAREN typed_table_elem_list RPAREN)? table_opt_clauses
+                  | "PARTITION"i "OF"i qualified_name (LPAREN typed_table_elem_list RPAREN)?
+                        partition_bound_spec table_opt_clauses
+                  | table_as_opts "AS"i (select_stmt | execute_stmt) ("WITH"i "NO"i? "DATA"i)?
+
+table_as_opts = ("USING"i col_id)? ("WITH"i LPAREN reloptions RPAREN | "WITHOUT"i "OIDS"i)?
+                    ("ON"i "COMMIT"i on_commit_action)? ("TABLESPACE"i col_id)?
+
+table_opt_clauses = ("INHERITS"i LPAREN qualified_name_list RPAREN)?
+                        ("PARTITION"i "BY"i col_id LPAREN partition_params RPAREN)? table_as_opts
+
+table_after_parens = ("INHERITS"i LPAREN qualified_name_list RPAREN)?
+                         ("PARTITION"i "BY"i col_id LPAREN partition_params RPAREN)? table_as_opts
+                         ("AS"i (select_stmt | execute_stmt) ("WITH"i "NO"i? "DATA"i)?)?
+
+on_commit_action = "PRESERVE"i "ROWS"i
+                 | "DELETE"i "ROWS"i
+                 | "DROP"i
+
+table_paren_list = table_paren_elem (COMMA table_paren_elem)*
+
+table_paren_elem = table_constraint
+                 | "LIKE"i qualified_name like_option*
+                 | col_id_not_exclude
+                       (typename col_storage_or_comp* opt_collate_clause? col_constraint*)?
+
+column_def = col_id typename col_storage_or_comp* opt_collate_clause? col_constraint*
+
+column_def_not_if_exclude = col_id_not_if_exclude typename col_storage_or_comp* opt_collate_clause?
+                                col_constraint*
+
+col_storage_or_comp = "STORAGE"i col_id
+                    | "COMPRESSION"i (col_id | "DEFAULT"i)
+                    | "OPTIONS"i LPAREN create_generic_options RPAREN
+
+col_constraint = ("CONSTRAINT"i col_id)? col_constraint_elem
+
+col_constraint_elem = "NOT"i ("NULL"i ("NO"i "INHERIT"i)? | "DEFERRABLE"i | "ENFORCED"i | "VALID"i)
+                    | "NULL"i
+                    | "UNIQUE"i ("NULLS"i "NOT"i? "DISTINCT"i)? constraint_index_params
+                    | "PRIMARY"i "KEY"i constraint_index_params
+                    | "CHECK"i LPAREN a_expr RPAREN ("NO"i "INHERIT"i)?
+                    | "DEFAULT"i b_expr
+                    | "GENERATED"i "ALWAYS"i "AS"i
+                          (
+                              LPAREN a_expr RPAREN ("STORED"i | "VIRTUAL"i)?
+                              | "IDENTITY"i (LPAREN seq_opt_list RPAREN)?
+                          )
+                    | "GENERATED"i "BY"i "DEFAULT"i "AS"i "IDENTITY"i (LPAREN seq_opt_list RPAREN)?
+                    | "REFERENCES"i qualified_name opt_column_list? fk_match? fk_action*
+                    | "DEFERRABLE"i
+                    | "ENFORCED"i
+                    | "INITIALLY"i ("DEFERRED"i | "IMMEDIATE"i)
+
+table_constraint = ("CONSTRAINT"i col_id)? table_constraint_elem
+
+table_constraint_elem = "CHECK"i LPAREN a_expr RPAREN table_constraint_attr*
+                      | "NOT"i "NULL"i col_id table_constraint_attr*
+                      | "UNIQUE"i ("NULLS"i "NOT"i? "DISTINCT"i)? LPAREN constraint_col_list RPAREN
+                            constraint_index_params table_constraint_attr*
+                      | "UNIQUE"i "USING"i "INDEX"i col_id table_constraint_attr*
+                      | "PRIMARY"i "KEY"i LPAREN constraint_col_list RPAREN constraint_index_params
+                            table_constraint_attr*
+                      | "PRIMARY"i "KEY"i "USING"i "INDEX"i col_id table_constraint_attr*
+                      | "EXCLUDE"i ("USING"i col_id)? LPAREN exclusion_elem_list RPAREN
+                            constraint_index_params ("WHERE"i LPAREN a_expr RPAREN)?
+                            table_constraint_attr*
+                      | "FOREIGN"i "KEY"i LPAREN fk_col_list RPAREN "REFERENCES"i qualified_name
+                            (LPAREN fk_col_list RPAREN)? fk_match? fk_action* table_constraint_attr*
+
+table_constraint_attr = "NOT"i ("DEFERRABLE"i | "ENFORCED"i | "VALID"i)
+                      | "NO"i "INHERIT"i
+                      | "DEFERRABLE"i
+                      | "ENFORCED"i
+                      | "INITIALLY"i ("DEFERRED"i | "IMMEDIATE"i)
+
+constraint_col_list = constraint_col_elem (COMMA constraint_col_elem)*
+
+constraint_col_elem = col_id ("WITHOUT"i "OVERLAPS"i)?
+
+fk_col_list = fk_col_elem (COMMA fk_col_elem)*
+
+fk_col_elem = "PERIOD"i col_id
+            | col_id
+
+constraint_defer = "NOT"i? "DEFERRABLE"i
+                 | "INITIALLY"i ("DEFERRED"i | "IMMEDIATE"i)
+
+constraint_index_params = ("INCLUDE"i opt_column_list)? ("WITH"i LPAREN reloptions RPAREN)?
+                              ("USING"i "INDEX"i "TABLESPACE"i col_id)?
+
+fk_match = "MATCH"i ("FULL"i | "PARTIAL"i | "SIMPLE"i)
+
+fk_action = "ON"i ("DELETE"i | "UPDATE"i) fk_action_kind
+
+fk_action_kind = "NO"i "ACTION"i
+               | "RESTRICT"i
+               | "CASCADE"i
+               | "SET"i "NULL"i opt_column_list?
+               | "SET"i "DEFAULT"i opt_column_list?
+
+exclusion_elem_list = exclusion_elem (COMMA exclusion_elem)*
+
+exclusion_elem = index_elem "WITH"i qual_all_op
+
+like_option = ("INCLUDING"i | "EXCLUDING"i)
+                  (
+                      "COMMENTS"i
+                      | "COMPRESSION"i
+                      | "CONSTRAINTS"i
+                      | "DEFAULTS"i
+                      | "GENERATED"i
+                      | "IDENTITY"i
+                      | "INDEXES"i
+                      | "STATISTICS"i
+                      | "STORAGE"i
+                      | "ALL"i
+                  )
+
+typed_table_elem_list = typed_table_elem (COMMA typed_table_elem)*
+
+typed_table_elem = table_constraint
+                 | col_id_not_exclude ("WITH"i "OPTIONS"i)? opt_collate_clause? col_constraint*
+
+partition_params = partition_elem (COMMA partition_elem)*
+
+partition_elem = index_elem_target opt_collate_clause? opt_opclass?
+
+partition_bound_spec = "FOR"i "VALUES"i "IN"i LPAREN expr_list RPAREN
+                     | "FOR"i "VALUES"i "FROM"i LPAREN partbound_datum_list RPAREN "TO"i LPAREN
+                           partbound_datum_list RPAREN
+                     | "FOR"i "VALUES"i "WITH"i LPAREN hash_partbound RPAREN
+                     | "DEFAULT"i
+
+partbound_datum_list = partbound_datum (COMMA partbound_datum)*
+
+partbound_datum = a_expr
+
+hash_partbound = hash_partbound_elem (COMMA hash_partbound_elem)*
+
+hash_partbound_elem = non_reserved_word ICONST
+
+reloptions = reloption_elem (COMMA reloption_elem)*
+
+reloption_elem = col_label (DOT col_label)? (EQ def_arg)?
+
+def_arg = sconst
+        | numeric_only
+        | qualified_name
+        | reserved_keyword
+
+definition = def_elem (COMMA def_elem)*
+
+def_elem = col_label (EQ def_elem_arg)?
+
+def_elem_arg = sconst
+             | ICONST
+             | FCONST
+             | PLUS (ICONST | FCONST)?
+             | MINUS (ICONST | FCONST)?
+             | "TRUE"i
+             | "FALSE"i
+             | "ON"i
+             | "NONE"i
+             | typename
+             | qual_all_op_no_pm
+             | LPAREN definition RPAREN
+
+qual_all_op_no_pm = OP
+                  | STAR
+                  | SLASH
+                  | PERCENT
+                  | CARET
+                  | LT
+                  | GT
+                  | EQ
+                  | LESS_EQUALS
+                  | GREATER_EQUALS
+                  | NOT_EQUALS
+                  | BANG_EQUALS
+                  | "OPERATOR"i LPAREN any_operator RPAREN
+
+// --- CREATE INDEX / VIEW / MATVIEW / SEQUENCE / SCHEMA ---
+
+create_index_rest = "CONCURRENTLY"i? create_index_name "ON"i "ONLY"i? qualified_name
+                        ("USING"i col_id)? LPAREN index_params RPAREN ("INCLUDE"i opt_column_list)?
+                        ("NULLS"i "NOT"i? "DISTINCT"i)? ("WITH"i LPAREN reloptions RPAREN)?
+                        ("TABLESPACE"i col_id)? where_clause?
+
+create_index_name = "IF"i "NOT"i "EXISTS"i col_id
+                  | col_id_not_if?
+
+create_view_rest = qualified_name opt_column_list? ("WITH"i LPAREN reloptions RPAREN)? "AS"i
+                       select_stmt ("WITH"i ("CASCADED"i | "LOCAL"i)? "CHECK"i "OPTION"i)?
+
+create_matview_rest = if_not_exists_qname opt_column_list? ("USING"i col_id)?
+                          ("WITH"i LPAREN reloptions RPAREN)? ("TABLESPACE"i col_id)? "AS"i
+                          select_stmt ("WITH"i "NO"i? "DATA"i)?
+
+create_seq_rest = if_not_exists_qname seq_opt_list?
+
+seq_opt_list = seq_opt_elem+
+
+seq_opt_elem = "AS"i simple_typename
+             | "INCREMENT"i "BY"i? signed_iconst
+             | "MINVALUE"i signed_iconst
+             | "NO"i "MINVALUE"i
+             | "MAXVALUE"i signed_iconst
+             | "NO"i "MAXVALUE"i
+             | "START"i "WITH"i? signed_iconst
+             | "RESTART"i ("WITH"i? signed_iconst)?
+             | "CACHE"i signed_iconst
+             | "NO"i? "CYCLE"i
+             | "OWNED"i "BY"i qualified_name
+             | "SEQUENCE"i "NAME"i qualified_name
+             | "LOGGED"i
+             | "UNLOGGED"i
+
+create_schema_rest = "IF"i "NOT"i "EXISTS"i
+                         (col_id ("AUTHORIZATION"i role_spec)? | "AUTHORIZATION"i role_spec)
+                         schema_stmt*
+                   | col_id_not_if ("AUTHORIZATION"i role_spec)? schema_stmt*
+                   | "AUTHORIZATION"i role_spec schema_stmt*
+
+schema_stmt = "CREATE"i schema_create_body
+            | grant_stmt
+
+schema_create_body = create_temp_prefix
+                         (
+                             "TABLE"i create_table_rest
+                             | "RECURSIVE"i? "VIEW"i create_view_rest
+                             | "SEQUENCE"i create_seq_rest
+                         )
+                   | "OR"i "REPLACE"i
+                         (
+                             create_temp_prefix? "RECURSIVE"i? "VIEW"i create_view_rest
+                             | "CONSTRAINT"i? "TRIGGER"i create_trig_rest
+                         )
+                   | "TABLE"i create_table_rest
+                   | "UNIQUE"i? "INDEX"i create_index_rest
+                   | "RECURSIVE"i? "VIEW"i create_view_rest
+                   | "SEQUENCE"i create_seq_rest
+                   | "CONSTRAINT"i? "TRIGGER"i create_trig_rest
+
+// --- CREATE FUNCTION / PROCEDURE / TRIGGER / RULE / POLICY ---
+
+create_func_rest = func_name LPAREN create_func_arg_list? RPAREN create_func_tail
+
+create_func_tail = "RETURNS"i
+                       (
+                           func_return_type create_func_opt* create_func_sql_body?
+                           | "NULL"i "ON"i "NULL"i "INPUT"i create_func_opt* create_func_sql_body?
+                       )
+                 | create_func_opt_not_returns create_func_opt* create_func_sql_body?
+                 | create_func_sql_body?
+
+create_proc_rest = func_name LPAREN create_func_arg_list? RPAREN create_func_opt*
+                       create_func_sql_body?
+
+create_func_sql_body = "RETURN"i a_expr
+                     | "BEGIN"i "ATOMIC"i (atomic_stmt? SEMI)* "END"i
+
+atomic_stmt = select_stmt
+            | insert_stmt
+            | update_stmt
+            | delete_stmt
+            | merge_stmt
+            | explain_stmt
+            | create_stmt
+            | alter_stmt
+            | drop_stmt
+            | variable_set_stmt
+            | variable_reset_stmt
+            | variable_show_stmt
+            | vacuum_stmt
+            | analyze_stmt
+            | reindex_stmt
+            | cluster_stmt
+            | copy_stmt
+            | truncate_stmt
+            | lock_stmt
+            | grant_stmt
+            | revoke_stmt
+            | comment_stmt
+            | sec_label_stmt
+            | declare_cursor_stmt
+            | fetch_stmt
+            | close_portal_stmt
+            | prepare_stmt
+            | execute_stmt
+            | deallocate_stmt
+            | do_stmt
+            | call_stmt
+            | listen_stmt
+            | unlisten_stmt
+            | notify_stmt
+            | discard_stmt
+            | checkpoint_stmt
+            | load_stmt
+            | refresh_matview_stmt
+            | reassign_owned_stmt
+            | import_foreign_schema_stmt
+
+create_func_arg_list = create_func_arg (COMMA create_func_arg)*
+
+create_func_arg = func_arg_type (("DEFAULT"i | EQ) a_expr)?
+
+func_return_type = "TABLE"i LPAREN table_func_element_list RPAREN
+                 | func_type
+
+func_type = "SETOF"i? func_simple_typename opt_array_bounds?
+
+func_simple_typename = type_func_name attrs? PERCENT "TYPE"i
+                     | simple_typename
+
+create_func_opt = create_func_opt_not_set
+                | "SET"i var_name (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+
+create_func_opt_not_set = create_func_opt_base
+                        | "RETURNS"i "NULL"i "ON"i "NULL"i "INPUT"i
+
+create_func_opt_not_returns = create_func_opt_base
+                            | "SET"i var_name
+                                  (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+
+create_func_opt_base = "AS"i sconst (COMMA sconst)?
+                     | "LANGUAGE"i (sconst | non_reserved_word)
+                     | "TRANSFORM"i func_transform_type (COMMA func_transform_type)*
+                     | "WINDOW"i
+                     | "IMMUTABLE"i
+                     | "STABLE"i
+                     | "VOLATILE"i
+                     | "NOT"i? "LEAKPROOF"i
+                     | "CALLED"i "ON"i "NULL"i "INPUT"i
+                     | "STRICT"i
+                     | "EXTERNAL"i? "SECURITY"i ("INVOKER"i | "DEFINER"i)
+                     | "PARALLEL"i non_reserved_word
+                     | "COST"i numeric_only
+                     | "ROWS"i numeric_only
+                     | "SUPPORT"i func_name
+
+func_transform_type = "FOR"i "TYPE"i typename
+
+create_trig_rest = col_id ("BEFORE"i | "AFTER"i | "INSTEAD"i "OF"i) trigger_events "ON"i
+                       qualified_name ("FROM"i qualified_name)? constraint_defer*
+                       ("REFERENCING"i trigger_transition+)?
+                       ("FOR"i "EACH"i? ("ROW"i | "STATEMENT"i))? ("WHEN"i LPAREN a_expr RPAREN)?
+                       "EXECUTE"i ("FUNCTION"i | "PROCEDURE"i) func_name LPAREN trigger_args? RPAREN
+
+trigger_events = trigger_one_event ("OR"i trigger_one_event)*
+
+trigger_one_event = "INSERT"i
+                  | "DELETE"i
+                  | "TRUNCATE"i
+                  | "UPDATE"i ("OF"i column_list)?
+
+trigger_transition = ("OLD"i | "NEW"i) ("ROW"i | "TABLE"i) "AS"i? col_id
+
+trigger_args = trigger_arg (COMMA trigger_arg)*
+
+trigger_arg = sconst
+            | numeric_only
+            | "TRUE"i
+            | "FALSE"i
+            | non_reserved_word
+
+create_event_trig_rest = col_id "ON"i col_id ("WHEN"i event_trig_when_list)? "EXECUTE"i
+                             ("FUNCTION"i | "PROCEDURE"i) func_name LPAREN RPAREN
+
+event_trig_when_list = event_trig_when_item ("AND"i event_trig_when_item)*
+
+event_trig_when_item = col_id "IN"i LPAREN sconst_list RPAREN
+
+sconst_list = sconst (COMMA sconst)*
+
+create_rule_rest = col_id "AS"i "ON"i ("SELECT"i | "UPDATE"i | "INSERT"i | "DELETE"i) "TO"i
+                       qualified_name where_clause? "DO"i ("ALSO"i | "INSTEAD"i)? rule_action
+
+rule_action = "NOTHING"i
+            | rule_action_unparens
+            | LPAREN rule_action_list RPAREN
+
+rule_action_unparens = select_no_leading_parens
+                     | insert_stmt
+                     | update_stmt
+                     | delete_stmt
+                     | notify_stmt
+
+select_no_leading_parens = select_clause_no_leading_parens sort_clause? select_limit_or_lock?
+                         | with_clause select_clause sort_clause? select_limit_or_lock?
+
+select_clause_no_leading_parens = set_term_no_leading_parens
+                                | select_clause_no_leading_parens ("UNION"i | "EXCEPT"i)
+                                      all_or_distinct? set_term
+
+set_term_no_leading_parens = simple_select
+                           | set_term_no_leading_parens "INTERSECT"i all_or_distinct?
+                                 simple_or_parens_select
+
+rule_action_list = rule_action_item (SEMI rule_action_item)*
+
+rule_action_item = rule_action_stmt?
+
+rule_action_stmt = select_stmt
+                 | insert_stmt
+                 | update_stmt
+                 | delete_stmt
+                 | notify_stmt
+
+policy_clause = "AS"i IDENT
+              | "FOR"i ("ALL"i | "SELECT"i | "INSERT"i | "UPDATE"i | "DELETE"i)
+              | "TO"i role_spec_list
+              | "USING"i LPAREN a_expr RPAREN
+              | "WITH"i "CHECK"i LPAREN a_expr RPAREN
+
+// --- CREATE TYPE / DOMAIN / ROLE / DB / EXT / PUB / STATS / MISC ---
+
+create_type_rest = qualified_name create_type_body?
+
+create_type_body = "AS"i LPAREN table_func_element_list? RPAREN
+                 | "AS"i "ENUM"i LPAREN sconst_list? RPAREN
+                 | "AS"i "RANGE"i LPAREN definition RPAREN
+                 | LPAREN definition RPAREN
+
+create_domain_rest = qualified_name "AS"i? typename opt_collate_clause? col_constraint*
+
+role_opt = IDENT
+         | "INHERIT"i
+         | "CONNECTION"i "LIMIT"i signed_iconst
+         | ("ENCRYPTED"i | "UNENCRYPTED"i)? "PASSWORD"i (sconst | "NULL"i)
+         | "VALID"i "UNTIL"i sconst
+         | ("IN"i "ROLE"i | "IN"i "GROUP"i | "ROLE"i | "ADMIN"i | "USER"i) role_list
+         | "SYSID"i ICONST
+
+create_db_opts = "WITH"i createdb_opt*
+               | createdb_opt_no_with createdb_opt*
+
+createdb_opt = "CONNECTION"i "LIMIT"i EQ? signed_iconst
+             | col_label_not_conn EQ?
+                   (sconst | numeric_only | "TRUE"i | "FALSE"i | "DEFAULT"i | non_reserved_word)
+
+createdb_opt_no_with = "CONNECTION"i "LIMIT"i EQ? signed_iconst
+                     | col_label_not_with_conn EQ?
+                           (
+                               sconst
+                               | numeric_only
+                               | "TRUE"i
+                               | "FALSE"i
+                               | "DEFAULT"i
+                               | non_reserved_word
+                           )
+
+createdb_opt_first = "CONNECTION"i "LIMIT"i EQ? signed_iconst
+                   | col_label_not_db_act EQ?
+                         (
+                             sconst
+                             | numeric_only
+                             | "TRUE"i
+                             | "FALSE"i
+                             | "DEFAULT"i
+                             | non_reserved_word
+                         )
+
+create_ext_opt = "SCHEMA"i col_id
+               | "VERSION"i (sconst | non_reserved_word)
+               | "FROM"i (sconst | non_reserved_word)
+               | "CASCADE"i
+
+pub_for_clause = "FOR"i "ALL"i pub_all_obj_list
+               | "FOR"i pub_obj_list
+
+pub_all_obj_list = pub_all_obj (COMMA pub_all_obj)*
+
+pub_all_obj = "TABLES"i
+            | "SEQUENCES"i
+
+pub_obj_list = pub_obj_first (COMMA pub_obj_next)*
+
+pub_obj_first = "TABLE"i pub_table_spec
+              | "TABLES"i "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
+
+pub_obj_next = "TABLE"i pub_table_spec
+             | "TABLES"i
+                   (
+                       "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
+                       | attrs? STAR? opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
+                   )
+             | "ONLY"i (qualified_name | LPAREN qualified_name RPAREN) opt_column_list?
+                   ("WHERE"i LPAREN a_expr RPAREN)?
+             | "CURRENT_SCHEMA"i
+             | col_id_not_tables attrs? STAR? opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
+
+pub_table_spec = relation_expr opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
+
+stats_expr_list = stats_expr (COMMA stats_expr)*
+
+stats_expr = col_id
+           | func_expr_windowless
+           | LPAREN a_expr RPAREN
+
+create_aggr_rest = func_name aggr_args LPAREN definition RPAREN
+                 | func_name LPAREN old_aggr_def RPAREN
+
+old_aggr_def = col_label EQ def_elem_arg (COMMA def_elem)*
+
+aggr_args = LPAREN
+                (
+                    STAR
+                    | "ORDER"i "BY"i func_arg_types
+                    | func_arg_types ("ORDER"i "BY"i func_arg_types)?
+                )? RPAREN
+
+opclass_item_list = opclass_item (COMMA opclass_item)*
+
+opclass_item = "OPERATOR"i ICONST any_operator (LPAREN typename (COMMA typename)? RPAREN)?
+                   ("FOR"i ("SEARCH"i | "ORDER"i "BY"i qualified_name))?
+             | "FUNCTION"i ICONST (LPAREN typename (COMMA typename)? RPAREN)? func_name
+                   (LPAREN func_arg_types? RPAREN)?
+             | "STORAGE"i typename
+
+cast_impl = "WITH"i "FUNCTION"i function_with_argtypes
+          | "WITHOUT"i "FUNCTION"i
+          | "WITH"i "INOUT"i
+
+transform_elem_list = transform_elem (COMMA transform_elem)?
+
+transform_elem = ("FROM"i "SQL"i | "TO"i "SQL"i) "WITH"i "FUNCTION"i function_with_argtypes
+
+fdw_opt = "HANDLER"i func_name
+        | "NO"i "HANDLER"i
+        | "VALIDATOR"i func_name
+        | "NO"i "VALIDATOR"i
+
+create_generic_options = create_generic_opt_elem (COMMA create_generic_opt_elem)*
+
+create_generic_opt_elem = col_label sconst
+
+create_foreign_table_body = LPAREN foreign_table_elem_list? RPAREN
+                                ("INHERITS"i LPAREN qualified_name_list RPAREN)? "SERVER"i col_id
+                                ("OPTIONS"i LPAREN create_generic_options RPAREN)?
+                          | "PARTITION"i "OF"i qualified_name (LPAREN typed_table_elem_list RPAREN)?
+                                partition_bound_spec "SERVER"i col_id
+                                ("OPTIONS"i LPAREN create_generic_options RPAREN)?
+
+foreign_table_elem_list = foreign_table_elem (COMMA foreign_table_elem)*
+
+foreign_table_elem = table_constraint
+                   | "LIKE"i qualified_name like_option*
+                   | col_id_not_exclude typename ("OPTIONS"i LPAREN create_generic_options RPAREN)?
+                         opt_collate_clause? col_constraint*
+
+create_lang_opts = "HANDLER"i func_name ("INLINE"i func_name)? ("VALIDATOR"i func_name)?
+
+// === DDL: DROP Statements ===
+
+drop_stmt = "DROP"i drop_body
+
+drop_body = drop_simple_obj if_exists_qname_list ("CASCADE"i | "RESTRICT"i)?
+          | "INDEX"i "CONCURRENTLY"i? if_exists_qname_list ("CASCADE"i | "RESTRICT"i)?
+          | ("FUNCTION"i | "PROCEDURE"i | "ROUTINE"i) if_exists_func_list
+                ("CASCADE"i | "RESTRICT"i)?
+          | "AGGREGATE"i if_exists_aggr_list ("CASCADE"i | "RESTRICT"i)?
+          | "OPERATOR"i drop_operator_rest ("CASCADE"i | "RESTRICT"i)?
+          | ("TRIGGER"i | "RULE"i | "POLICY"i) if_exists_ident "ON"i qualified_name
+                ("CASCADE"i | "RESTRICT"i)?
+          | "CAST"i ("IF"i "EXISTS"i)? LPAREN typename "AS"i typename RPAREN
+                ("CASCADE"i | "RESTRICT"i)?
+          | "TRANSFORM"i ("IF"i "EXISTS"i)? "FOR"i typename "LANGUAGE"i col_id
+                ("CASCADE"i | "RESTRICT"i)?
+          | ("ROLE"i | "GROUP"i) if_exists_role_list
+          | "USER"i "MAPPING"i ("IF"i "EXISTS"i)? "FOR"i role_spec "SERVER"i col_id
+          | "USER"i if_exists_role_list_not_mapping
+          | "DATABASE"i if_exists_ident ("WITH"i? LPAREN generic_option_list RPAREN)?
+          | "TABLESPACE"i if_exists_ident
+          | "SUBSCRIPTION"i if_exists_ident ("CASCADE"i | "RESTRICT"i)?
+          | "OWNED"i "BY"i role_spec_list ("CASCADE"i | "RESTRICT"i)?
+          | "FOREIGN"i ("TABLE"i | "DATA"i "WRAPPER"i) if_exists_qname_list
+                ("CASCADE"i | "RESTRICT"i)?
+
+drop_operator_rest = "IF"i "EXISTS"i operator_with_argtypes_list
+                   | "CLASS"i
+                         (
+                             DOT any_operator LPAREN (typename | "NONE"i) COMMA (typename | "NONE"i)
+                                 RPAREN (COMMA operator_with_argtypes)*
+                             | if_exists_qname "USING"i col_id
+                         )
+                   | "FAMILY"i
+                         (
+                             DOT any_operator LPAREN (typename | "NONE"i) COMMA (typename | "NONE"i)
+                                 RPAREN (COMMA operator_with_argtypes)*
+                             | if_exists_qname "USING"i col_id
+                         )
+                   | any_operator_not_if_cf LPAREN (typename | "NONE"i) COMMA (typename | "NONE"i)
+                         RPAREN (COMMA operator_with_argtypes)*
+
+drop_simple_obj = "TABLE"i
+                | "VIEW"i
+                | "MATERIALIZED"i "VIEW"i
+                | "SEQUENCE"i
+                | "TYPE"i
+                | "DOMAIN"i
+                | "COLLATION"i
+                | "CONVERSION"i
+                | "EXTENSION"i
+                | "SCHEMA"i
+                | "STATISTICS"i
+                | "PUBLICATION"i
+                | "SERVER"i
+                | "ACCESS"i "METHOD"i
+                | "EVENT"i "TRIGGER"i
+                | "PROCEDURAL"i? "LANGUAGE"i
+                | "TEXT"i "SEARCH"i ("CONFIGURATION"i | "DICTIONARY"i | "PARSER"i | "TEMPLATE"i)
+
+aggr_with_argtypes_list = aggr_with_argtypes (COMMA aggr_with_argtypes)*
+
+aggr_with_argtypes = func_name aggr_args
+
+operator_with_argtypes_list = operator_with_argtypes (COMMA operator_with_argtypes)*
+
+operator_with_argtypes = any_operator LPAREN (typename | "NONE"i) COMMA (typename | "NONE"i) RPAREN
+
+// === DDL: ALTER Statements ===
+
+alter_stmt = "ALTER"i alter_body
+
+alter_body = "TABLE"i alter_table_rest
+           | "FOREIGN"i "TABLE"i alter_table_rest
+           | "INDEX"i alter_index_rest
+           | "VIEW"i if_exists_qname alter_table_action
+           | "MATERIALIZED"i "VIEW"i alter_matview_rest
+           | "SEQUENCE"i if_exists_qname alter_seq_action
+           | "SCHEMA"i col_id ("RENAME"i "TO"i col_id | "OWNER"i "TO"i role_spec)
+           | "TYPE"i typename alter_type_action
+           | "DOMAIN"i typename alter_domain_action
+           | ("FUNCTION"i | "PROCEDURE"i | "ROUTINE"i) function_with_argtypes alter_func_action
+           | "AGGREGATE"i aggr_with_argtypes alter_obj_common
+           | "TRIGGER"i col_id "ON"i qualified_name
+                 ("RENAME"i "TO"i col_id | "NO"i? "DEPENDS"i "ON"i "EXTENSION"i col_id)
+           | "EVENT"i "TRIGGER"i col_id
+                 (
+                     "DISABLE"i
+                     | "ENABLE"i ("REPLICA"i | "ALWAYS"i)?
+                     | "OWNER"i "TO"i role_spec
+                     | "RENAME"i "TO"i col_id
+                 )
+           | "RULE"i col_id "ON"i qualified_name "RENAME"i "TO"i col_id
+           | "POLICY"i col_id "ON"i qualified_name ("RENAME"i "TO"i col_id | policy_clause+)
+           | ("ROLE"i | "GROUP"i) role_spec alter_role_action
+           | "USER"i "MAPPING"i "FOR"i role_spec "SERVER"i col_id "OPTIONS"i LPAREN
+                 alter_generic_options RPAREN
+           | "USER"i role_spec_not_mapping alter_role_action
+           | "DATABASE"i col_id alter_db_action
+           | "SYSTEM"i
+                 (
+                     "SET"i var_name ("TO"i | EQ) (var_list | "DEFAULT"i)
+                     | "RESET"i (var_name | "ALL"i)
+                 )
+           | "PUBLICATION"i col_id alter_pub_action
+           | "SUBSCRIPTION"i col_id alter_sub_action
+           | "EXTENSION"i col_id alter_ext_action
+           | "STATISTICS"i if_exists_qname alter_stats_action
+           | "OPERATOR"i alter_operator_rest
+           | "COLLATION"i qualified_name ("REFRESH"i "VERSION"i | alter_obj_common)
+           | "CONVERSION"i qualified_name alter_obj_common
+           | "FOREIGN"i "DATA"i "WRAPPER"i col_id alter_fdw_action
+           | "SERVER"i col_id alter_server_action
+           | "TABLESPACE"i col_id
+                 (
+                     "RENAME"i "TO"i col_id
+                     | "OWNER"i "TO"i role_spec
+                     | "SET"i LPAREN reloptions RPAREN
+                     | "RESET"i LPAREN reloptions RPAREN
+                 )
+           | "TEXT"i "SEARCH"i ("CONFIGURATION"i | "DICTIONARY"i | "PARSER"i | "TEMPLATE"i)
+                 qualified_name alter_ts_action
+           | "DEFAULT"i "PRIVILEGES"i defacl_opt* (grant_stmt | revoke_stmt)
+           | "PROCEDURAL"i? "LANGUAGE"i col_id ("RENAME"i "TO"i col_id | "OWNER"i "TO"i role_spec)
+           | "LARGE"i "OBJECT"i numeric_only "OWNER"i "TO"i role_spec
+
+role_spec_not_mapping = "CURRENT_ROLE"i
+                      | "CURRENT_USER"i
+                      | "SESSION_USER"i
+                      | col_id_not_mapping
+
+alter_operator_rest = "CLASS"i
+                          (
+                              DOT any_operator LPAREN (typename | "NONE"i) COMMA
+                                  (typename | "NONE"i) RPAREN alter_op_action
+                              | qualified_name "USING"i col_id alter_obj_common
+                          )
+                    | "FAMILY"i
+                          (
+                              DOT any_operator LPAREN (typename | "NONE"i) COMMA
+                                  (typename | "NONE"i) RPAREN alter_op_action
+                              | qualified_name "USING"i col_id alter_opfamily_action
+                          )
+                    | any_operator_not_cf LPAREN (typename | "NONE"i) COMMA (typename | "NONE"i)
+                          RPAREN alter_op_action
+
+alter_obj_common = "RENAME"i "TO"i col_id
+                 | "OWNER"i "TO"i role_spec
+                 | "SET"i "SCHEMA"i col_id
+
+alter_table_rest = "ALL"i "IN"i "TABLESPACE"i col_id ("OWNED"i "BY"i role_spec_list)? "SET"i
+                       "TABLESPACE"i col_id "NOWAIT"i?
+                 | if_exists_rel_expr alter_table_action
+
+alter_matview_rest = "ALL"i "IN"i "TABLESPACE"i col_id ("OWNED"i "BY"i role_spec_list)? "SET"i
+                         "TABLESPACE"i col_id "NOWAIT"i?
+                   | if_exists_qname alter_table_action
+
+alter_index_rest = "ALL"i "IN"i "TABLESPACE"i col_id ("OWNED"i "BY"i role_spec_list)? "SET"i
+                       "TABLESPACE"i col_id "NOWAIT"i?
+                 | if_exists_qname alter_index_action
+
+alter_index_action = "RENAME"i "TO"i col_id
+                   | "SET"i "TABLESPACE"i col_id
+                   | "ATTACH"i "PARTITION"i qualified_name
+                   | "NO"i? "DEPENDS"i "ON"i "EXTENSION"i col_id
+                   | "ALTER"i "COLUMN"i? (ICONST | col_id) alter_col_action
+                   | "SET"i LPAREN reloptions RPAREN
+                   | "RESET"i LPAREN reloptions RPAREN
+
+alter_table_action = "RENAME"i "TO"i col_id
+                   | "RENAME"i "COLUMN"i? col_id "TO"i col_id
+                   | "RENAME"i "CONSTRAINT"i col_id "TO"i col_id
+                   | "SET"i "SCHEMA"i col_id
+                   | "ATTACH"i "PARTITION"i qualified_name partition_bound_spec
+                   | "DETACH"i "PARTITION"i qualified_name ("CONCURRENTLY"i | "FINALIZE"i)?
+                   | alter_table_cmd (COMMA alter_table_cmd)*
+
+alter_table_cmd = "ADD"i "COLUMN"i if_not_exists_col_def
+                | "ADD"i table_constraint
+                | "ADD"i "IF"i "NOT"i "EXISTS"i column_def
+                | "ADD"i column_def_not_if_exclude
+                | "DROP"i "COLUMN"i? if_exists_ident ("CASCADE"i | "RESTRICT"i)?
+                | "DROP"i "CONSTRAINT"i if_exists_ident ("CASCADE"i | "RESTRICT"i)?
+                | "ALTER"i "COLUMN"i? col_id alter_col_action
+                | "ALTER"i "CONSTRAINT"i col_id alter_constraint_opt+
+                | "VALIDATE"i "CONSTRAINT"i col_id
+                | "DISABLE"i "TRIGGER"i (col_id | "ALL"i | "USER"i)
+                | "ENABLE"i ("REPLICA"i | "ALWAYS"i)? "TRIGGER"i (col_id | "ALL"i | "USER"i)
+                | "DISABLE"i "RULE"i col_id
+                | "ENABLE"i ("REPLICA"i | "ALWAYS"i)? "RULE"i col_id
+                | ("DISABLE"i | "ENABLE"i | "FORCE"i | "NO"i "FORCE"i) "ROW"i "LEVEL"i "SECURITY"i
+                | "CLUSTER"i "ON"i col_id
+                | "SET"i "WITHOUT"i ("CLUSTER"i | "OIDS"i)
+                | "SET"i "WITH"i "OIDS"i
+                | "SET"i ("LOGGED"i | "UNLOGGED"i)
+                | "SET"i "ACCESS"i "METHOD"i (col_id | "DEFAULT"i)
+                | "SET"i "TABLESPACE"i col_id
+                | "SET"i LPAREN reloptions RPAREN
+                | "RESET"i LPAREN reloptions RPAREN
+                | "INHERIT"i qualified_name
+                | "NO"i "INHERIT"i qualified_name
+                | "OF"i qualified_name
+                | "NOT"i "OF"i
+                | "OWNER"i "TO"i role_spec
+                | "REPLICA"i "IDENTITY"i
+                      ("DEFAULT"i | "FULL"i | "NOTHING"i | "USING"i "INDEX"i col_id)
+                | "OPTIONS"i LPAREN alter_generic_options RPAREN
+
+if_not_exists_col_def = "IF"i "NOT"i "EXISTS"i column_def
+                      | col_id_not_if typename col_storage_or_comp* opt_collate_clause?
+                            col_constraint*
+
+alter_col_action = ("SET"i "DATA"i)? "TYPE"i typename opt_collate_clause? ("USING"i a_expr)?
+                 | "SET"i "DEFAULT"i a_expr
+                 | "DROP"i "DEFAULT"i
+                 | "SET"i "NOT"i "NULL"i
+                 | "DROP"i "NOT"i "NULL"i
+                 | "DROP"i "EXPRESSION"i ("IF"i "EXISTS"i)?
+                 | "SET"i "EXPRESSION"i "AS"i LPAREN a_expr RPAREN
+                 | "ADD"i "GENERATED"i ("ALWAYS"i | "BY"i "DEFAULT"i) "AS"i "IDENTITY"i
+                       (LPAREN seq_opt_list RPAREN)?
+                 | "DROP"i "IDENTITY"i ("IF"i "EXISTS"i)?
+                 | alter_identity_col_opt+
+                 | "SET"i "STATISTICS"i (signed_iconst | "DEFAULT"i)
+                 | "SET"i LPAREN reloptions RPAREN
+                 | "RESET"i LPAREN reloptions RPAREN
+                 | "SET"i "STORAGE"i (col_id | "DEFAULT"i)
+                 | "SET"i "COMPRESSION"i (col_id | "DEFAULT"i)
+                 | "OPTIONS"i LPAREN alter_generic_options RPAREN
+
+alter_identity_col_opt = "SET"i "GENERATED"i ("ALWAYS"i | "BY"i "DEFAULT"i)
+                       | "SET"i seq_opt_elem
+                       | "RESTART"i ("WITH"i? signed_iconst)?
+
+alter_constraint_opt = "NOT"i ("DEFERRABLE"i | "ENFORCED"i)
+                     | "DEFERRABLE"i
+                     | "ENFORCED"i
+                     | "INITIALLY"i ("DEFERRED"i | "IMMEDIATE"i)
+                     | "NO"i? "INHERIT"i
+
+alter_seq_action = "RENAME"i "TO"i col_id
+                 | "OWNER"i "TO"i role_spec
+                 | "SET"i "SCHEMA"i col_id
+                 | "SET"i ("LOGGED"i | "UNLOGGED"i)
+                 | seq_opt_list
+
+alter_type_action = alter_obj_common
+                  | "RENAME"i "ATTRIBUTE"i col_id "TO"i col_id ("CASCADE"i | "RESTRICT"i)?
+                  | "RENAME"i "VALUE"i sconst "TO"i sconst
+                  | "ADD"i "VALUE"i ("IF"i "NOT"i "EXISTS"i)? sconst
+                        (("BEFORE"i | "AFTER"i) sconst)?
+                  | "SET"i LPAREN definition RPAREN
+                  | alter_type_cmd (COMMA alter_type_cmd)*
+
+alter_type_cmd = "ADD"i "ATTRIBUTE"i col_id typename opt_collate_clause? ("CASCADE"i | "RESTRICT"i)?
+               | "DROP"i "ATTRIBUTE"i if_exists_ident ("CASCADE"i | "RESTRICT"i)?
+               | "ALTER"i "ATTRIBUTE"i col_id ("SET"i "DATA"i)? "TYPE"i typename opt_collate_clause?
+                     ("CASCADE"i | "RESTRICT"i)?
+
+alter_domain_action = alter_obj_common
+                    | "SET"i "DEFAULT"i a_expr
+                    | "DROP"i "DEFAULT"i
+                    | "SET"i "NOT"i "NULL"i
+                    | "DROP"i "NOT"i "NULL"i
+                    | "ADD"i domain_constraint
+                    | "DROP"i "CONSTRAINT"i if_exists_ident ("CASCADE"i | "RESTRICT"i)?
+                    | "RENAME"i "CONSTRAINT"i col_id "TO"i col_id
+                    | "VALIDATE"i "CONSTRAINT"i col_id
+
+domain_constraint = ("CONSTRAINT"i col_id)?
+                        (
+                            "CHECK"i LPAREN a_expr RPAREN table_constraint_attr*
+                            | "NOT"i "NULL"i table_constraint_attr*
+                        )
+
+alter_func_action = "RENAME"i "TO"i col_id
+                  | "OWNER"i "TO"i role_spec
+                  | "NO"i? "DEPENDS"i "ON"i "EXTENSION"i col_id
+                  | "SET"i "SCHEMA"i alter_func_set_schema_tail
+                  | "SET"i var_name_not_schema
+                        (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i) alter_func_opt*
+                        "RESTRICT"i?
+                  | alter_func_opt_not_set alter_func_opt* "RESTRICT"i?
+
+alter_func_set_schema_tail = col_id
+                           | attrs? (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+                                 alter_func_opt* "RESTRICT"i?
+
+alter_func_opt = create_func_opt
+               | "RESET"i (var_name | "ALL"i)
+
+alter_func_opt_not_set = create_func_opt_not_set
+                       | "RESET"i (var_name | "ALL"i)
+
+alter_role_action = "RENAME"i "TO"i col_id
+                  | "IN"i "DATABASE"i col_id
+                        (
+                            "SET"i var_name
+                                (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+                            | "RESET"i (var_name | "ALL"i)
+                        )
+                  | "SET"i var_name (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+                  | "RESET"i (var_name | "ALL"i)
+                  | ("ADD"i | "DROP"i) "USER"i role_list
+                  | "WITH"i role_opt+
+                  | role_opt+
+
+alter_db_action = "RENAME"i "TO"i col_id
+                | "OWNER"i "TO"i role_spec
+                | "REFRESH"i "COLLATION"i "VERSION"i
+                | "SET"i "TABLESPACE"i alter_db_set_tablespace_tail
+                | "SET"i var_name_not_tablespace
+                      (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+                | "RESET"i (var_name | "ALL"i)
+                | "WITH"i createdb_opt+
+                | createdb_opt_first createdb_opt*
+
+alter_db_set_tablespace_tail = col_id
+                             | attrs? (("TO"i | EQ) (var_list | "DEFAULT"i) | "FROM"i "CURRENT"i)
+
+alter_pub_action = alter_obj_common
+                 | "SET"i LPAREN reloptions RPAREN
+                 | ("ADD"i | "SET"i | "DROP"i) pub_obj_list
+
+alter_sub_action = alter_obj_common
+                 | "CONNECTION"i sconst
+                 | "SET"i "PUBLICATION"i name_list ("WITH"i LPAREN reloptions RPAREN)?
+                 | ("ADD"i | "DROP"i) "PUBLICATION"i name_list ("WITH"i LPAREN reloptions RPAREN)?
+                 | "REFRESH"i "PUBLICATION"i ("WITH"i LPAREN reloptions RPAREN)?
+                 | "ENABLE"i
+                 | "DISABLE"i
+                 | "SET"i LPAREN reloptions RPAREN
+                 | "SKIP"i LPAREN reloptions RPAREN
+
+alter_ext_action = "UPDATE"i ("TO"i (sconst | non_reserved_word))?
+                 | "SET"i "SCHEMA"i col_id
+                 | ("ADD"i | "DROP"i) comment_target
+
+alter_stats_action = alter_obj_common
+                   | "SET"i "STATISTICS"i (signed_iconst | "DEFAULT"i)
+
+alter_op_action = "OWNER"i "TO"i role_spec
+                | "SET"i "SCHEMA"i col_id
+                | "SET"i LPAREN definition RPAREN
+
+alter_opfamily_action = alter_obj_common
+                      | "ADD"i opclass_item_list
+                      | "DROP"i opfamily_drop_list
+
+opfamily_drop_list = opfamily_drop_item (COMMA opfamily_drop_item)*
+
+opfamily_drop_item = ("OPERATOR"i | "FUNCTION"i) ICONST LPAREN type_list RPAREN
+
+alter_fdw_action = "RENAME"i "TO"i col_id
+                 | "OWNER"i "TO"i role_spec
+                 | fdw_opt+ ("OPTIONS"i LPAREN alter_generic_options RPAREN)?
+                 | "OPTIONS"i LPAREN alter_generic_options RPAREN
+
+alter_server_action = "RENAME"i "TO"i col_id
+                    | "OWNER"i "TO"i role_spec
+                    | "VERSION"i sconst ("OPTIONS"i LPAREN alter_generic_options RPAREN)?
+                    | "OPTIONS"i LPAREN alter_generic_options RPAREN
+
+alter_generic_options = alter_generic_opt_elem (COMMA alter_generic_opt_elem)*
+
+alter_generic_opt_elem = ("ADD"i | "SET"i | "DROP"i) col_label sconst?
+                       | col_label_not_asd sconst?
+
+alter_ts_action = alter_obj_common
+                | "ADD"i "MAPPING"i "FOR"i name_list "WITH"i qualified_name_list
+                | "ALTER"i "MAPPING"i
+                      (
+                          "FOR"i name_list
+                              (
+                                  "WITH"i qualified_name_list
+                                  | "REPLACE"i qualified_name "WITH"i qualified_name
+                              )
+                          | "REPLACE"i qualified_name "WITH"i qualified_name
+                      )
+                | "DROP"i "MAPPING"i ("IF"i "EXISTS"i)? "FOR"i name_list
+                | LPAREN definition RPAREN
+
+defacl_opt = "FOR"i ("ROLE"i | "USER"i) role_list
+           | "IN"i "SCHEMA"i name_list
+
+// --- LR(1) IF [NOT] EXISTS Helpers ---
+
+qualified_name_not_if = col_id_not_if attrs?
+
+func_name_not_if = type_func_name_not_if
+                 | col_id_not_if attrs
+
+if_not_exists_qname = "IF"i "NOT"i "EXISTS"i qualified_name
+                    | qualified_name_not_if
+
+if_exists_qname = "IF"i "EXISTS"i qualified_name
+                | qualified_name_not_if
+
+if_exists_qname_list = "IF"i "EXISTS"i qualified_name_list
+                     | qualified_name_not_if (COMMA qualified_name)*
+
+if_not_exists_ident = "IF"i "NOT"i "EXISTS"i col_id
+                    | col_id_not_if
+
+if_exists_ident = "IF"i "EXISTS"i col_id
+                | col_id_not_if
+
+if_exists_rel_expr = "IF"i "EXISTS"i relation_expr
+                   | "ONLY"i qualified_name
+                   | "ONLY"i LPAREN qualified_name RPAREN
+                   | qualified_name_not_if STAR?
+
+if_exists_role_list = "IF"i "EXISTS"i role_list
+                    | col_id_not_if (COMMA role_id)*
+
+if_exists_role_list_not_mapping = "IF"i "EXISTS"i role_list
+                                | col_id_not_if_mapping (COMMA role_id)*
+
+if_exists_func_list = "IF"i "EXISTS"i function_with_argtypes_list
+                    | func_name_not_if (LPAREN func_arg_types? RPAREN)?
+                          (COMMA function_with_argtypes)*
+
+if_exists_aggr_list = "IF"i "EXISTS"i aggr_with_argtypes_list
+                    | func_name_not_if aggr_args (COMMA aggr_with_argtypes)*
+
+var_name_not_schema = col_id_not_schema (DOT col_id)*
+
+var_name_not_tablespace = col_id_not_tablespace (DOT col_id)*
+
+any_operator_not_cf = all_op
+                    | col_id_not_cf DOT any_operator
+
+any_operator_not_if_cf = all_op
+                       | col_id_not_if_cf DOT any_operator
+
+// === Transactions ===
+
+transaction_stmt = ("BEGIN"i | "START"i "TRANSACTION"i) ("WORK"i | "TRANSACTION"i)?
+                       transaction_mode_list?
+                 | ("COMMIT"i | "END"i) ("WORK"i | "TRANSACTION"i)? ("AND"i "NO"i? "CHAIN"i)?
+                 | ("ROLLBACK"i | "ABORT"i) ("WORK"i | "TRANSACTION"i)? rollback_tail?
+                 | "SAVEPOINT"i col_id
+                 | "RELEASE"i "SAVEPOINT"i col_id
+                 | "RELEASE"i col_id_not_savepoint
+                 | "PREPARE"i "TRANSACTION"i sconst
+                 | ("COMMIT"i | "ROLLBACK"i) "PREPARED"i sconst
+
+rollback_tail = "AND"i "NO"i? "CHAIN"i
+              | "TO"i "SAVEPOINT"i col_id
+              | "TO"i col_id_not_savepoint
+
+transaction_mode_list = transaction_mode_item (COMMA? transaction_mode_item)*
+
+transaction_mode_item = "ISOLATION"i "LEVEL"i iso_level
+                      | "READ"i ("ONLY"i | "WRITE"i)
+                      | "NOT"i? "DEFERRABLE"i
+
+iso_level = "READ"i ("UNCOMMITTED"i | "COMMITTED"i)
+          | "REPEATABLE"i "READ"i
+          | "SERIALIZABLE"i
+
+// === Session / GUC / Constraints ===
+
+variable_set_stmt = "SET"i "LOCAL"i "SESSION"i "AUTHORIZATION"i (role_id | sconst | "DEFAULT"i)
+                  | "SET"i "LOCAL"i set_rest_scoped
+                  | "SET"i "SESSION"i set_rest_session
+                  | "SET"i set_rest_unscoped
+
+set_rest_scoped = "TRANSACTION"i transaction_mode_list
+                | "ROLE"i (role_id | sconst)
+                | "TIME"i "ZONE"i zone_value
+                | "CATALOG"i sconst
+                | "SCHEMA"i sconst
+                | "NAMES"i sconst?
+                | "XML"i "OPTION"i ("DOCUMENT"i | "CONTENT"i)
+                | var_name ("TO"i | EQ) (var_list | "DEFAULT"i)
+                | var_name "FROM"i "CURRENT"i
+
+set_rest_session = "CHARACTERISTICS"i "AS"i "TRANSACTION"i transaction_mode_list
+                 | "AUTHORIZATION"i (role_id | sconst | "DEFAULT"i)
+                 | set_rest_scoped
+
+set_rest_unscoped = "TRANSACTION"i "SNAPSHOT"i sconst
+                  | "CONSTRAINTS"i ("ALL"i | qualified_name_list) ("DEFERRED"i | "IMMEDIATE"i)
+                  | set_rest_scoped
+
+var_name = col_id (DOT col_id)*
+
+var_list = var_value (COMMA var_value)*
+
+var_value = "TRUE"i
+          | "FALSE"i
+          | "ON"i
+          | sconst
+          | numeric_only
+          | non_reserved_word
+
+zone_value = sconst
+           | non_reserved_word
+           | const_interval sconst opt_interval?
+           | const_interval LPAREN ICONST RPAREN sconst
+           | numeric_only
+           | "DEFAULT"i
+
+variable_reset_stmt = "RESET"i "ALL"i
+                    | "RESET"i "TIME"i "ZONE"i
+                    | "RESET"i "TRANSACTION"i "ISOLATION"i "LEVEL"i
+                    | "RESET"i "SESSION"i "AUTHORIZATION"i
+                    | "RESET"i var_name
+
+variable_show_stmt = "SHOW"i "ALL"i
+                   | "SHOW"i "TIME"i "ZONE"i
+                   | "SHOW"i "TRANSACTION"i "ISOLATION"i "LEVEL"i
+                   | "SHOW"i "SESSION"i "AUTHORIZATION"i
+                   | "SHOW"i var_name
+
+// === Maintenance: VACUUM / ANALYZE / REINDEX / CLUSTER / REFRESH ===
+
+vacuum_stmt = "VACUUM"i LPAREN utility_option_list RPAREN vacuum_relation_list?
+            | "VACUUM"i vacuum_legacy_opt* vacuum_relation_list?
+
+vacuum_legacy_opt = "FULL"i
+                  | "FREEZE"i
+                  | "VERBOSE"i
+                  | "ANALYZE"i
+                  | "ANALYSE"i
+
+analyze_stmt = ("ANALYZE"i | "ANALYSE"i) LPAREN utility_option_list RPAREN vacuum_relation_list?
+             | ("ANALYZE"i | "ANALYSE"i) "VERBOSE"i? vacuum_relation_list?
+
+vacuum_relation_list = vacuum_relation (COMMA vacuum_relation)*
+
+vacuum_relation = "ONLY"i? qualified_name opt_column_list?
+
+utility_option_list = utility_option_elem (COMMA utility_option_elem)*
+
+utility_option_elem = utility_option_name utility_option_arg?
+
+utility_option_name = non_reserved_word
+                    | "ANALYZE"i
+                    | "ANALYSE"i
+
+utility_option_arg = sconst
+                   | "TRUE"i
+                   | "FALSE"i
+                   | "ON"i
+                   | numeric_only
+                   | non_reserved_word
+
+reindex_stmt = "REINDEX"i (LPAREN utility_option_list RPAREN)? reindex_target "CONCURRENTLY"i?
+                   qualified_name?
+
+reindex_target = "INDEX"i
+               | "TABLE"i
+               | "SCHEMA"i
+               | "DATABASE"i
+               | "SYSTEM"i
+
+cluster_stmt = "CLUSTER"i
+             | "CLUSTER"i LPAREN utility_option_list RPAREN (qualified_name ("USING"i col_id)?)?
+             | "CLUSTER"i "VERBOSE"i (qualified_name ("USING"i col_id)?)?
+             | "CLUSTER"i qualified_name ("USING"i col_id | "ON"i qualified_name)?
+
+refresh_matview_stmt = "REFRESH"i "MATERIALIZED"i "VIEW"i "CONCURRENTLY"i? qualified_name
+                           ("WITH"i "NO"i? "DATA"i)?
+
+// === COPY / TRUNCATE / LOCK ===
+
+copy_stmt = "COPY"i "BINARY"i? qualified_name opt_column_list? ("FROM"i | "TO"i) "PROGRAM"i?
+                (sconst | "STDIN"i | "STDOUT"i) copy_opt_list? where_clause?
+          | "COPY"i LPAREN preparable_stmt RPAREN "TO"i "PROGRAM"i? (sconst | "STDOUT"i)
+                copy_opt_list?
+
+copy_opt_list = "WITH"i? LPAREN copy_generic_opt_list RPAREN
+              | "WITH"i copy_legacy_opt*
+              | copy_legacy_opt+
+
+copy_generic_opt_list = copy_generic_opt_elem (COMMA copy_generic_opt_elem)*
+
+copy_generic_opt_elem = col_label copy_generic_opt_arg?
+
+copy_generic_opt_arg = sconst
+                     | "TRUE"i
+                     | "FALSE"i
+                     | "ON"i
+                     | "DEFAULT"i
+                     | STAR
+                     | LPAREN copy_generic_opt_arg_list RPAREN
+                     | numeric_only
+                     | non_reserved_word
+
+copy_generic_opt_arg_list = copy_generic_opt_arg_item (COMMA copy_generic_opt_arg_item)*
+
+copy_generic_opt_arg_item = col_label
+                          | sconst
+                          | numeric_only
+
+copy_legacy_opt = "BINARY"i
+                | "FREEZE"i
+                | "DELIMITER"i "AS"i? sconst
+                | "NULL"i "AS"i? sconst
+                | "CSV"i
+                | "HEADER"i ("TRUE"i | "FALSE"i | "ON"i | "MATCH"i)?
+                | "QUOTE"i "AS"i? sconst
+                | "ESCAPE"i "AS"i? sconst
+                | "FORCE"i "QUOTE"i (opt_column_list | column_list | STAR)
+                | "FORCE"i "NOT"i "NULL"i (opt_column_list | column_list | STAR)
+                | "FORCE"i "NULL"i (opt_column_list | column_list | STAR)
+                | "ENCODING"i sconst
+
+truncate_stmt = "TRUNCATE"i "TABLE"i? relation_expr_list (("RESTART"i | "CONTINUE"i) "IDENTITY"i)?
+                    ("CASCADE"i | "RESTRICT"i)?
+
+relation_expr_list = relation_expr (COMMA relation_expr)*
+
+lock_stmt = "LOCK"i "TABLE"i? relation_expr_list ("IN"i lock_mode "MODE"i)? "NOWAIT"i?
+
+lock_mode = "ACCESS"i ("SHARE"i | "EXCLUSIVE"i)
+          | "ROW"i ("SHARE"i | "EXCLUSIVE"i)
+          | "SHARE"i ("UPDATE"i "EXCLUSIVE"i | "ROW"i "EXCLUSIVE"i)?
+          | "EXCLUSIVE"i
+
+// === GRANT / REVOKE / COMMENT / SECURITY LABEL / REASSIGN ===
+
+grant_stmt = "GRANT"i "ALL"i "PRIVILEGES"i? opt_column_list? "ON"i privilege_target "TO"i
+                 grantee_list ("WITH"i "GRANT"i "OPTION"i)? ("GRANTED"i "BY"i role_spec)?
+           | "GRANT"i grant_head_list "ON"i privilege_target "TO"i grantee_list
+                 ("WITH"i "GRANT"i "OPTION"i)? ("GRANTED"i "BY"i role_spec)?
+           | "GRANT"i grant_head_list "TO"i grantee_list grant_role_opts?
+                 ("GRANTED"i "BY"i role_spec)?
+
+revoke_stmt = "REVOKE"i "GRANT"i "OPTION"i "FOR"i privileges "ON"i privilege_target "FROM"i
+                  grantee_list ("GRANTED"i "BY"i role_spec)? ("CASCADE"i | "RESTRICT"i)?
+            | "REVOKE"i ("ADMIN"i | "INHERIT"i | "SET"i) "OPTION"i "FOR"i role_list "FROM"i
+                  role_spec_list ("GRANTED"i "BY"i role_spec)? ("CASCADE"i | "RESTRICT"i)?
+            | "REVOKE"i "ALL"i "PRIVILEGES"i? opt_column_list? "ON"i privilege_target "FROM"i
+                  grantee_list ("GRANTED"i "BY"i role_spec)? ("CASCADE"i | "RESTRICT"i)?
+            | "REVOKE"i grant_head_list "ON"i privilege_target "FROM"i grantee_list
+                  ("GRANTED"i "BY"i role_spec)? ("CASCADE"i | "RESTRICT"i)?
+            | "REVOKE"i grant_head_list "FROM"i grantee_list ("GRANTED"i "BY"i role_spec)?
+                  ("CASCADE"i | "RESTRICT"i)?
+
+privileges = "ALL"i "PRIVILEGES"i? opt_column_list?
+           | grant_head_list
+
+grant_head_list = grant_head_item (COMMA grant_head_item)*
+
+grant_head_item = ("SELECT"i | "REFERENCES"i | "CREATE"i | "ALTER"i "SYSTEM"i | col_id)
+                      opt_column_list?
+
+privilege_target = "TABLE"i qualified_name_list
+                 | "ALL"i ("TABLES"i | "SEQUENCES"i | "FUNCTIONS"i | "PROCEDURES"i | "ROUTINES"i)
+                       "IN"i "SCHEMA"i name_list
+                 | "FOREIGN"i ("DATA"i "WRAPPER"i | "SERVER"i) qualified_name_list
+                 | "LARGE"i "OBJECT"i numeric_only_list
+                 | "LARGE"i "OBJECTS"i
+                 | (
+                       "SEQUENCE"i
+                       | "DATABASE"i
+                       | "DOMAIN"i
+                       | "LANGUAGE"i
+                       | "PARAMETER"i
+                       | "SCHEMA"i
+                       | "TABLESPACE"i
+                       | "TYPE"i
+                   ) qualified_name_list
+                 | ("FUNCTION"i | "PROCEDURE"i | "ROUTINE"i) function_with_argtypes_list
+                 | qualified_name_list
+
+numeric_only_list = numeric_only (COMMA numeric_only)*
+
+grantee_list = grantee (COMMA grantee)*
+
+grantee = "GROUP"i role_spec
+        | role_spec
+
+role_spec_list = role_spec (COMMA role_spec)*
+
+role_spec = "CURRENT_ROLE"i
+          | "CURRENT_USER"i
+          | "SESSION_USER"i
+          | "USER"i
+          | role_id
+
+role_list = role_id (COMMA role_id)*
+
+role_id = col_id
+
+grant_role_opts = "WITH"i grant_role_opt (COMMA grant_role_opt)*
+
+grant_role_opt = ("ADMIN"i | "INHERIT"i | "SET"i) ("OPTION"i | "TRUE"i | "FALSE"i | "ON"i | "OFF"i)?
+
+function_with_argtypes_list = function_with_argtypes (COMMA function_with_argtypes)*
+
+function_with_argtypes = func_name (LPAREN func_arg_types? RPAREN)?
+
+func_arg_types = func_arg_type (COMMA func_arg_type)*
+
+func_arg_type = func_arg_mode func_arg_body
+              | func_arg_body
+
+func_arg_mode = "IN"i
+              | "OUT"i
+              | "INOUT"i
+              | "VARIADIC"i
+
+func_arg_body = "SETOF"i func_simple_typename opt_array_bounds?
+              | non_generic_typename opt_array_bounds?
+              | type_func_name func_arg_after_name?
+
+func_arg_after_name = func_arg_mode func_type
+                    | func_type
+                    | attrs (PERCENT "TYPE"i | opt_type_modifiers? opt_array_bounds?)
+                    | PERCENT "TYPE"i
+                    | opt_type_modifiers opt_array_bounds?
+                    | opt_array_bounds
+
+non_generic_typename = numeric_type
+                     | bit_type
+                     | character_type
+                     | const_datetime
+                     | const_interval opt_interval?
+                     | const_interval LPAREN ICONST RPAREN
+                     | json_type
+
+comment_stmt = "COMMENT"i "ON"i comment_target "IS"i (sconst | "NULL"i)
+
+sec_label_stmt = "SECURITY"i "LABEL"i ("FOR"i (non_reserved_word | sconst))? "ON"i comment_target
+                     "IS"i (sconst | "NULL"i)
+
+comment_target = (
+                     "TABLE"i
+                     | "INDEX"i
+                     | "SEQUENCE"i
+                     | "VIEW"i
+                     | "MATERIALIZED"i "VIEW"i
+                     | "COLUMN"i
+                     | "SCHEMA"i
+                     | "DATABASE"i
+                     | "TABLESPACE"i
+                     | "ROLE"i
+                     | "EXTENSION"i
+                     | "EVENT"i "TRIGGER"i
+                     | "SERVER"i
+                     | "LANGUAGE"i
+                     | "PROCEDURAL"i "LANGUAGE"i
+                     | "PUBLICATION"i
+                     | "SUBSCRIPTION"i
+                     | "STATISTICS"i
+                     | "ACCESS"i "METHOD"i
+                     | "COLLATION"i
+                     | "CONVERSION"i
+                     | "TEXT"i "SEARCH"i
+                         ("CONFIGURATION"i | "DICTIONARY"i | "PARSER"i | "TEMPLATE"i)
+                 ) qualified_name
+               | "FOREIGN"i ("TABLE"i | "DATA"i "WRAPPER"i) qualified_name
+               | ("TYPE"i | "DOMAIN"i) typename
+               | ("FUNCTION"i | "PROCEDURE"i | "ROUTINE"i) function_with_argtypes
+               | "AGGREGATE"i func_name LPAREN
+                     (STAR | func_arg_types? ("ORDER"i "BY"i func_arg_types)?) RPAREN
+               | "OPERATOR"i any_operator LPAREN (typename | "NONE"i) COMMA (typename | "NONE"i)
+                     RPAREN
+               | "OPERATOR"i ("CLASS"i | "FAMILY"i) qualified_name "USING"i col_id
+               | ("CONSTRAINT"i | "TRIGGER"i | "RULE"i | "POLICY"i) col_id "ON"i
+                     ("DOMAIN"i typename | col_id_not_domain attrs?)
+               | "CAST"i LPAREN typename "AS"i typename RPAREN
+               | "TRANSFORM"i "FOR"i typename "LANGUAGE"i col_id
+               | "LARGE"i "OBJECT"i numeric_only
+
+reassign_owned_stmt = "REASSIGN"i "OWNED"i "BY"i role_spec_list "TO"i role_spec
+
+// === Cursors, Prepared Statements, DO, CALL, Misc Utility ===
+
+declare_cursor_stmt = "DECLARE"i col_id cursor_opt* "CURSOR"i (("WITH"i | "WITHOUT"i) "HOLD"i)?
+                          "FOR"i select_stmt
+
+cursor_opt = "BINARY"i
+           | "INSENSITIVE"i
+           | "ASENSITIVE"i
+           | "NO"i? "SCROLL"i
+
+fetch_stmt = ("FETCH"i | "MOVE"i) ("FROM"i | "IN"i) col_id
+           | ("FETCH"i | "MOVE"i) fetch_direction ("FROM"i | "IN"i)? col_id
+           | ("FETCH"i | "MOVE"i) col_id_not_fetch
+
+fetch_direction = "NEXT"i
+                | "PRIOR"i
+                | "FIRST"i
+                | "LAST"i
+                | "ALL"i
+                | "ABSOLUTE"i signed_iconst
+                | "RELATIVE"i signed_iconst
+                | "FORWARD"i (signed_iconst | "ALL"i)?
+                | "BACKWARD"i (signed_iconst | "ALL"i)?
+                | signed_iconst
+
+close_portal_stmt = "CLOSE"i (col_id | "ALL"i)
+
+prepare_stmt = "PREPARE"i col_id (LPAREN type_list RPAREN)? "AS"i preparable_stmt
+
+type_list = typename (COMMA typename)*
+
+execute_stmt = "EXECUTE"i col_id (LPAREN expr_list RPAREN)?
+
+deallocate_stmt = "DEALLOCATE"i "PREPARE"i (col_id | "ALL"i)
+                | "DEALLOCATE"i "ALL"i
+                | "DEALLOCATE"i col_id_not_prepare
+
+do_stmt = "DO"i do_stmt_opt+
+
+do_stmt_opt = sconst
+            | "LANGUAGE"i (sconst | non_reserved_word)
+
+call_stmt = "CALL"i func_application
+
+listen_stmt = "LISTEN"i col_id
+
+unlisten_stmt = "UNLISTEN"i (col_id | STAR)
+
+notify_stmt = "NOTIFY"i col_id (COMMA sconst)?
+
+discard_stmt = "DISCARD"i ("ALL"i | "PLANS"i | "SEQUENCES"i | "TEMP"i | "TEMPORARY"i)
+
+checkpoint_stmt = "CHECKPOINT"i
+
+load_stmt = "LOAD"i sconst
+
+import_foreign_schema_stmt = "IMPORT"i "FOREIGN"i "SCHEMA"i col_id
+                                 (("LIMIT"i "TO"i | "EXCEPT"i) LPAREN name_list RPAREN)? "FROM"i
+                                 "SERVER"i col_id "INTO"i col_id
+                                 ("OPTIONS"i LPAREN generic_option_list RPAREN)?
+
+// === Expressions (PostgreSQL Precedence Hierarchy) ===
+
+expr_list = a_expr (COMMA a_expr)*
+
+// Full expression (`a_expr`)
+a_expr = or_expr
+
+or_expr = and_expr ("OR"i and_expr)*
+
+and_expr = not_expr ("AND"i not_expr)*
+
+not_expr = "NOT"i not_expr
+         | is_expr
+
+is_expr = cmp_expr
+        | is_expr "ISNULL"i
+        | is_expr "NOTNULL"i
+        | is_expr "IS"i is_predicate
+        | is_expr "IS"i "NOT"i is_predicate
+
+is_predicate = "NULL"i
+             | "TRUE"i
+             | "FALSE"i
+             | "UNKNOWN"i
+             | "DISTINCT"i "FROM"i cmp_expr
+             | "DOCUMENT"i
+             | "NORMALIZED"i
+             | unicode_normal_form "NORMALIZED"i
+             | "JSON"i json_predicate_type_constraint? json_key_uniqueness?
+
+unicode_normal_form = "NFC"i
+                    | "NFD"i
+                    | "NFKC"i
+                    | "NFKD"i
+
+json_predicate_type_constraint = "VALUE"i
+                               | "ARRAY"i
+                               | "OBJECT"i
+                               | "SCALAR"i
+
+json_key_uniqueness = (WITH_UNIQUE | WITHOUT_UNIQUE) "KEYS"i?
+
+cmp_expr = pred_expr (cmp_op pred_expr | cmp_op subquery_op subquery_op_arg)?
+
+inline cmp_op = EQ
+              | NOT_EQUALS
+              | BANG_EQUALS
+              | LT
+              | GT
+              | LESS_EQUALS
+              | GREATER_EQUALS
+
+subquery_op = "ANY"i
+            | "SOME"i
+            | "ALL"i
+
+subquery_op_arg = LPAREN (select_no_leading_parens | a_expr) RPAREN
+
+pred_expr = op_expr
+          | op_expr "IN"i in_expr
+          | op_expr "NOT"i "IN"i in_expr
+          | op_expr "BETWEEN"i ("ASYMMETRIC"i | "SYMMETRIC"i)? b_expr "AND"i pred_expr
+          | op_expr "NOT"i "BETWEEN"i ("ASYMMETRIC"i | "SYMMETRIC"i)? b_expr "AND"i pred_expr
+          | op_expr ("LIKE"i | "ILIKE"i) op_expr ("ESCAPE"i op_expr)?
+          | op_expr ("LIKE"i | "ILIKE"i) subquery_op subquery_op_arg
+          | op_expr "NOT"i ("LIKE"i | "ILIKE"i) op_expr ("ESCAPE"i op_expr)?
+          | op_expr "NOT"i ("LIKE"i | "ILIKE"i) subquery_op subquery_op_arg
+          | op_expr SIMILAR_TO op_expr ("ESCAPE"i op_expr)?
+          | op_expr "NOT"i SIMILAR_TO op_expr ("ESCAPE"i op_expr)?
+          | op_expr "OVERLAPS"i op_expr
+
+in_expr = LPAREN (select_no_leading_parens | expr_list) RPAREN
+
+// Operator precedence tiers (exact PG `gram.y` binding order)
+op_expr = add_expr
+        | op_expr qual_op add_expr
+        | op_expr qual_op subquery_op subquery_op_arg
+
+add_expr = mul_expr
+         | add_expr (PLUS | MINUS) mul_expr
+         | add_expr (PLUS | MINUS) subquery_op subquery_op_arg
+
+mul_expr = exp_expr
+         | mul_expr (STAR | SLASH | PERCENT) exp_expr
+         | mul_expr (STAR | SLASH | PERCENT) subquery_op subquery_op_arg
+
+exp_expr = at_expr
+         | exp_expr CARET at_expr
+         | exp_expr CARET subquery_op subquery_op_arg
+
+at_expr = collate_expr ("AT"i ("TIME"i "ZONE"i collate_expr | "LOCAL"i))*
+
+collate_expr = unary_expr ("COLLATE"i qualified_name)*
+
+unary_expr = PLUS unary_expr
+           | MINUS unary_expr
+           | qual_op unary_expr
+           | postfix_expr
+
+postfix_expr = c_expr
+             | postfix_expr TYPECAST typename
+
+subscript_el = a_expr (COLON a_expr?)?
+             | COLON a_expr?
+
+// Restricted expression (`b_expr`) used inside `BETWEEN b_expr AND ...` (no `AND`/`OR`/`NOT`/`IS`)
+b_expr = b_cmp_expr
+
+b_cmp_expr = b_op_expr (cmp_op b_op_expr)?
+
+b_op_expr = b_add_expr (qual_op b_add_expr)*
+
+b_add_expr = b_mul_expr ((PLUS | MINUS) b_mul_expr)*
+
+b_mul_expr = b_exp_expr ((STAR | SLASH | PERCENT) b_exp_expr)*
+
+b_exp_expr = b_unary_expr (CARET b_unary_expr)*
+
+b_unary_expr = PLUS b_unary_expr
+             | MINUS b_unary_expr
+             | qual_op b_unary_expr
+             | postfix_expr
+
+// Constant expression for CYCLE/options
+a_expr_const = a_expr
+
+// === Primary / Atomic Expressions (`c_expr`) ===
+
+c_expr = columnref
+       | aexpr_const
+       | PARAM indirection?
+       | LPAREN a_expr RPAREN indirection?
+       | LPAREN a_expr COMMA expr_list RPAREN indirection?
+       | LPAREN select_no_leading_parens RPAREN indirection?
+       | case_expr
+       | func_expr
+       | "EXISTS"i select_with_parens
+       | "ARRAY"i select_with_parens
+       | "ARRAY"i array_expr
+       | "ROW"i LPAREN expr_list? RPAREN
+       | "GROUPING"i LPAREN expr_list RPAREN
+
+columnref = col_id
+          | col_id DOT STAR
+          | col_id col_subscripts
+          | col_id attrs
+          | col_id attrs DOT STAR
+          | col_id attrs col_subscripts
+
+col_subscripts = LBRACKET subscript_el RBRACKET indirection_el*
+
+indirection = indirection_el+
+
+aexpr_const = ICONST
+            | FCONST
+            | sconst
+            | BCONST
+            | "TRUE"i
+            | "FALSE"i
+            | "NULL"i
+            | func_name sconst
+            | const_typename sconst
+            | const_interval sconst opt_interval?
+            | const_interval LPAREN ICONST RPAREN sconst
+
+sconst = SCONST
+       | DOLLAR_OPEN DOLLAR_CLOSE
+
+case_expr = "CASE"i a_expr? when_clause+ ("ELSE"i a_expr)? "END"i
+
+when_clause = "WHEN"i a_expr "THEN"i a_expr
+
+array_expr = LBRACKET array_expr_list? RBRACKET
+
+array_expr_list = array_expr (COMMA array_expr)*
+                | expr_list
+
+// === Function Calls, Special SQL Functions, Window & Aggregate Clauses ===
+
+func_expr = func_application sconst
+          | func_application within_group_clause? filter_clause? over_clause?
+          | json_agg_expr filter_clause? over_clause?
+          | func_expr_common_subexpr
+
+func_expr_windowless = func_application
+                     | func_expr_common_subexpr
+
+func_application = func_name LPAREN func_args? RPAREN
+
+func_args = "ALL"i func_arg_list sort_clause?
+          | "DISTINCT"i func_arg_list sort_clause?
+          | "VARIADIC"i func_arg_expr sort_clause?
+          | func_arg_list sort_clause?
+          | func_arg_list COMMA "VARIADIC"i func_arg_expr sort_clause?
+          | STAR
+
+func_arg_list = func_arg_expr
+              | func_arg_list COMMA func_arg_expr
+
+func_arg_expr = a_expr
+              | param_name EQUALS_GREATER a_expr
+              | param_name COLON_EQUALS a_expr
+
+param_name = type_func_name
+
+within_group_clause = "WITHIN"i "GROUP"i LPAREN sort_clause RPAREN
+
+filter_clause = "FILTER"i LPAREN "WHERE"i a_expr RPAREN
+
+over_clause = "OVER"i window_specification
+            | "OVER"i col_id
+
+func_expr_common_subexpr = "COLLATION"i "FOR"i LPAREN a_expr RPAREN
+                         | "CURRENT_DATE"i
+                         | "CURRENT_TIME"i (LPAREN ICONST RPAREN)?
+                         | "CURRENT_TIMESTAMP"i (LPAREN ICONST RPAREN)?
+                         | "LOCALTIME"i (LPAREN ICONST RPAREN)?
+                         | "LOCALTIMESTAMP"i (LPAREN ICONST RPAREN)?
+                         | "CURRENT_ROLE"i
+                         | "CURRENT_USER"i
+                         | "SESSION_USER"i
+                         | "SYSTEM_USER"i
+                         | "USER"i
+                         | "CURRENT_CATALOG"i
+                         | "CURRENT_SCHEMA"i
+                         | "CAST"i LPAREN a_expr "AS"i typename RPAREN
+                         | "EXTRACT"i LPAREN extract_arg "FROM"i a_expr RPAREN
+                         | "NORMALIZE"i LPAREN a_expr (COMMA unicode_normal_form)? RPAREN
+                         | "OVERLAY"i LPAREN overlay_list RPAREN
+                         | "POSITION"i LPAREN b_expr "IN"i b_expr RPAREN
+                         | "SUBSTRING"i LPAREN substr_list? RPAREN
+                         | "TREAT"i LPAREN a_expr "AS"i typename RPAREN
+                         | "TRIM"i LPAREN ("BOTH"i | "LEADING"i | "TRAILING"i)? trim_list RPAREN
+                         | "NULLIF"i LPAREN a_expr COMMA a_expr RPAREN
+                         | "COALESCE"i LPAREN expr_list RPAREN
+                         | "GREATEST"i LPAREN expr_list RPAREN
+                         | "LEAST"i LPAREN expr_list RPAREN
+                         | "MERGE_ACTION"i LPAREN RPAREN
+                         | xml_expr
+                         | json_expr
+
+extract_arg = IDENT
+            | sconst
+            | "YEAR"i
+            | "MONTH"i
+            | "DAY"i
+            | "HOUR"i
+            | "MINUTE"i
+            | "SECOND"i
+
+overlay_list = a_expr "PLACING"i a_expr "FROM"i a_expr ("FOR"i a_expr)?
+             | expr_list
+
+substr_list = a_expr "FROM"i a_expr ("FOR"i a_expr)?
+            | a_expr "FOR"i a_expr ("FROM"i a_expr)?
+            | a_expr "SIMILAR"i b_expr "ESCAPE"i a_expr
+            | expr_list
+
+trim_list = a_expr "FROM"i expr_list
+          | "FROM"i expr_list
+          | expr_list
+
+// === SQL/XML & SQL/JSON Functions ===
+
+xml_expr = "XMLCONCAT"i LPAREN expr_list RPAREN
+         | "XMLELEMENT"i LPAREN "NAME"i col_label
+               (
+                   COMMA "XMLATTRIBUTES"i LPAREN xml_attribute_list RPAREN (COMMA expr_list)?
+                   | COMMA expr_list
+               )? RPAREN
+         | "XMLEXISTS"i LPAREN c_expr "PASSING"i xml_passing_clause RPAREN
+         | "XMLFOREST"i LPAREN xml_attribute_list RPAREN
+         | "XMLPARSE"i LPAREN ("DOCUMENT"i | "CONTENT"i) a_expr xml_whitespace? RPAREN
+         | "XMLPI"i LPAREN "NAME"i col_label (COMMA a_expr)? RPAREN
+         | "XMLROOT"i LPAREN a_expr COMMA "VERSION"i (a_expr | "NO"i "VALUE"i)
+               (COMMA "STANDALONE"i ("YES"i | "NO"i "VALUE"i?))? RPAREN
+         | "XMLSERIALIZE"i LPAREN ("DOCUMENT"i | "CONTENT"i) a_expr "AS"i simple_typename
+               ("NO"i? "INDENT"i)? RPAREN
+
+xml_passing_clause = xml_passing_mech a_expr xml_passing_mech?
+                   | a_expr xml_passing_mech?
+
+xml_attribute_list = xml_attribute_el (COMMA xml_attribute_el)*
+
+xml_attribute_el = a_expr ("AS"i col_label)?
+
+xml_passing_mech = "BY"i ("REF"i | "VALUE"i)
+
+xml_whitespace = ("PRESERVE"i | "STRIP"i) "WHITESPACE"i
+
+xmltable = "XMLTABLE"i LPAREN xmlnamespaces COMMA c_expr "PASSING"i xml_passing_clause "COLUMNS"i
+               xmltable_column_list RPAREN
+         | "XMLTABLE"i LPAREN c_expr "PASSING"i xml_passing_clause "COLUMNS"i xmltable_column_list
+               RPAREN
+
+xmlnamespaces = "XMLNAMESPACES"i LPAREN xmlnamespace_el (COMMA xmlnamespace_el)* RPAREN
+
+xmlnamespace_el = b_expr "AS"i col_label
+                | "DEFAULT"i b_expr
+
+xmltable_column_list = xmltable_column_el (COMMA xmltable_column_el)*
+
+xmltable_column_el = col_id "FOR"i "ORDINALITY"i
+                   | col_id typename xmltable_col_opt*
+
+xmltable_col_opt = "PATH"i b_expr
+                 | "DEFAULT"i b_expr
+                 | "NOT"i? "NULL"i
+
+json_expr = "JSON"i LPAREN b_expr json_format? json_key_uniqueness? RPAREN
+          | "JSON_SCALAR"i LPAREN a_expr RPAREN
+          | "JSON_SERIALIZE"i LPAREN a_expr json_format? json_returning? RPAREN
+          | "JSON_OBJECT"i LPAREN json_object_body? RPAREN
+          | "JSON_ARRAY"i LPAREN RPAREN
+          | "JSON_ARRAY"i LPAREN json_returning RPAREN
+          | "JSON_ARRAY"i LPAREN json_value_list json_null_clause? json_returning? RPAREN
+          | "JSON_ARRAY"i LPAREN select_no_leading_parens json_returning? RPAREN
+          | "JSON_VALUE"i LPAREN a_expr json_format? COMMA a_expr json_passing? json_returning?
+                json_behavior_clause* RPAREN
+          | "JSON_QUERY"i LPAREN a_expr json_format? COMMA b_expr json_passing? json_returning?
+                json_wrapper? json_quotes? json_behavior_clause* RPAREN
+          | "JSON_EXISTS"i LPAREN a_expr json_format? COMMA a_expr json_passing? json_on_error?
+                RPAREN
+
+json_object_body = json_returning
+                 | c_expr "VALUE"i b_expr json_format? (COMMA json_name_and_value)*
+                       json_null_clause? json_key_uniqueness? json_returning?
+                 | a_expr
+                       (
+                           COLON b_expr json_format? (COMMA json_name_and_value)* json_null_clause?
+                               json_key_uniqueness? json_returning?
+                           | (COMMA a_expr)*
+                       )
+
+json_agg_expr = "JSON_OBJECTAGG"i LPAREN json_name_and_value json_null_clause? json_key_uniqueness?
+                    json_returning? RPAREN
+              | "JSON_ARRAYAGG"i LPAREN a_expr json_format? sort_clause? json_null_clause?
+                    json_returning? RPAREN
+
+json_name_and_value = c_expr "VALUE"i b_expr json_format?
+                    | a_expr COLON b_expr json_format?
+
+json_value_list = json_value_item (COMMA json_value_item)*
+
+json_value_item = a_expr json_format?
+
+json_format = "FORMAT"i "JSON"i ("ENCODING"i col_id)?
+
+json_returning = "RETURNING"i typename json_format?
+
+json_null_clause = ("NULL"i | "ABSENT"i) "ON"i "NULL"i
+
+json_passing = "PASSING"i json_arg (COMMA json_arg)*
+
+json_arg = a_expr json_format? "AS"i col_label
+
+json_wrapper = "WITHOUT"i "ARRAY"i? "WRAPPER"i
+             | "WITH"i ("CONDITIONAL"i | "UNCONDITIONAL"i)? "ARRAY"i? "WRAPPER"i
+
+json_quotes = ("KEEP"i | "OMIT"i) "QUOTES"i ("ON"i "SCALAR"i "STRING"i)?
+
+json_behavior_clause = json_behavior "ON"i ("EMPTY"i | "ERROR"i)
+
+json_on_error = json_behavior "ON"i "ERROR"i
+
+json_behavior = "ERROR"i
+              | "NULL"i
+              | "TRUE"i
+              | "FALSE"i
+              | "UNKNOWN"i
+              | "EMPTY"i ("ARRAY"i | "OBJECT"i)?
+              | "DEFAULT"i a_expr
+
+json_table = "JSON_TABLE"i LPAREN a_expr json_format? COMMA a_expr ("AS"i col_id)? json_passing?
+                 "COLUMNS"i LPAREN json_table_col_list RPAREN json_on_error? RPAREN
+
+json_table_col_list = json_table_col (COMMA json_table_col)*
+
+json_table_col = col_id_not_nested "FOR"i "ORDINALITY"i
+               | col_id_not_nested typename json_format? "EXISTS"i? ("PATH"i sconst)? json_wrapper?
+                     json_quotes? json_behavior_clause*
+               | "NESTED"i "PATH"i? sconst ("AS"i col_id)? "COLUMNS"i LPAREN json_table_col_list
+                     RPAREN
+
+// === Type Names ===
+
+typename = "SETOF"i? simple_typename opt_array_bounds?
+
+simple_typename = generic_type
+                | numeric_type
+                | bit_type
+                | character_type
+                | const_datetime
+                | const_interval opt_interval?
+                | const_interval LPAREN ICONST RPAREN
+                | json_type
+
+const_typename = numeric_type
+               | bit_type
+               | character_type
+               | const_datetime
+               | json_type
+
+generic_type = type_func_name attrs? opt_type_modifiers?
+
+opt_type_modifiers = LPAREN expr_list RPAREN
+
+numeric_type = "INT"i
+             | "INTEGER"i
+             | "SMALLINT"i
+             | "BIGINT"i
+             | "REAL"i
+             | "FLOAT"i opt_float?
+             | "DOUBLE"i "PRECISION"i
+             | ("DECIMAL"i | "DEC"i | "NUMERIC"i) opt_type_modifiers?
+             | "BOOLEAN"i
+
+opt_float = LPAREN ICONST RPAREN
+
+bit_type = "BIT"i "VARYING"i? opt_type_modifiers?
+
+character_type = ("CHARACTER"i | "CHAR"i | "NCHAR"i | "NATIONAL"i ("CHARACTER"i | "CHAR"i))
+                     "VARYING"i? (LPAREN ICONST RPAREN)?
+               | "VARCHAR"i (LPAREN ICONST RPAREN)?
+
+const_datetime = ("TIMESTAMP"i | "TIME"i) (LPAREN ICONST RPAREN)?
+                     (WITH_TIME_ZONE | WITHOUT_TIME_ZONE)?
+
+const_interval = "INTERVAL"i
+
+opt_interval = "YEAR"i ("TO"i "MONTH"i)?
+             | "MONTH"i
+             | "DAY"i ("TO"i ("HOUR"i | "MINUTE"i | "SECOND"i (LPAREN ICONST RPAREN)?))?
+             | "HOUR"i ("TO"i ("MINUTE"i | "SECOND"i (LPAREN ICONST RPAREN)?))?
+             | "MINUTE"i ("TO"i "SECOND"i (LPAREN ICONST RPAREN)?)?
+             | "SECOND"i (LPAREN ICONST RPAREN)?
+
+json_type = "JSON"i
+
+opt_array_bounds = array_bound+
+                 | "ARRAY"i (LBRACKET ICONST RBRACKET)?
+
+array_bound = LBRACKET ICONST? RBRACKET
+
+opt_collate_clause = "COLLATE"i qualified_name
+
+// === Qualified Names, Operators & Numeric Helpers ===
+
+qualified_name = col_id attrs?
+
+func_name = type_func_name
+          | col_id attrs
+
+attrs = DOT attr_name
+      | attrs DOT attr_name
+
+attr_name = col_label
+
+qual_op = OP
+        | "OPERATOR"i LPAREN any_operator RPAREN
+
+qual_all_op = all_op
+            | "OPERATOR"i LPAREN any_operator RPAREN
+
+any_operator = all_op
+             | col_id DOT any_operator
+
+all_op = OP
+       | PLUS
+       | MINUS
+       | STAR
+       | SLASH
+       | PERCENT
+       | CARET
+       | LT
+       | GT
+       | EQ
+       | LESS_EQUALS
+       | GREATER_EQUALS
+       | NOT_EQUALS
+       | BANG_EQUALS
+
+signed_iconst = ICONST
+              | PLUS ICONST
+              | MINUS ICONST
+
+numeric_only = FCONST
+             | PLUS FCONST
+             | MINUS FCONST
+             | signed_iconst
+
+// === Identifier & Keyword Classes (Exact PostgreSQL 18 kwlist.h Partition) ===
+
+col_id = IDENT
+       | QIDENT
+       | unreserved_keyword
+       | col_name_keyword
+
+col_id_not_recursive = IDENT
+                     | QIDENT
+                     | unreserved_keyword_not_recursive
+                     | col_name_keyword
+
+col_id_not_set = IDENT
+               | QIDENT
+               | unreserved_keyword_not_set
+               | col_name_keyword
+
+col_id_window = IDENT
+              | QIDENT
+              | unreserved_keyword_window
+              | col_name_keyword
+
+col_id_not_nulls = IDENT
+                 | QIDENT
+                 | unreserved_keyword_not_nulls
+                 | col_name_keyword
+
+col_id_not_nested = IDENT
+                  | QIDENT
+                  | unreserved_keyword_not_nested
+                  | col_name_keyword
+
+col_id_not_savepoint = IDENT
+                     | QIDENT
+                     | unreserved_keyword_not_savepoint
+                     | col_name_keyword
+
+col_id_not_prepare = IDENT
+                   | QIDENT
+                   | unreserved_keyword_not_prepare
+                   | col_name_keyword
+
+col_id_not_fetch = IDENT
+                 | QIDENT
+                 | unreserved_keyword_not_fetch
+                 | col_name_keyword
+
+col_id_not_domain = IDENT
+                  | QIDENT
+                  | unreserved_keyword_not_domain
+                  | col_name_keyword
+
+col_id_not_if = IDENT
+              | QIDENT
+              | unreserved_keyword_not_if
+              | col_name_keyword
+
+col_id_not_exclude = IDENT
+                   | QIDENT
+                   | unreserved_keyword_not_exclude
+                   | col_name_keyword
+
+col_id_not_if_exclude = IDENT
+                      | QIDENT
+                      | unreserved_keyword_not_if_exclude
+                      | col_name_keyword
+
+col_id_not_mapping = IDENT
+                   | QIDENT
+                   | unreserved_keyword_not_mapping
+                   | col_name_keyword
+
+col_id_not_if_mapping = IDENT
+                      | QIDENT
+                      | unreserved_keyword_not_if_mapping
+                      | col_name_keyword
+
+col_id_not_cf = IDENT
+              | QIDENT
+              | unreserved_keyword_not_cf
+              | col_name_keyword
+
+col_id_not_if_cf = IDENT
+                 | QIDENT
+                 | unreserved_keyword_not_if_cf
+                 | col_name_keyword
+
+col_id_not_schema = IDENT
+                  | QIDENT
+                  | unreserved_keyword_not_schema
+                  | col_name_keyword
+
+col_id_not_tablespace = IDENT
+                      | QIDENT
+                      | unreserved_keyword_not_tablespace
+                      | col_name_keyword
+
+col_id_not_tables = IDENT
+                  | QIDENT
+                  | unreserved_keyword_not_tables
+                  | col_name_keyword
+
+type_func_name = IDENT
+               | QIDENT
+               | unreserved_keyword_type_func
+               | type_func_name_keyword
+
+type_func_name_not_if = IDENT
+                      | QIDENT
+                      | unreserved_keyword_type_func_not_if
+                      | type_func_name_keyword
+
+non_reserved_word = IDENT
+                  | QIDENT
+                  | unreserved_keyword
+                  | col_name_keyword
+                  | type_func_name_keyword
+
+col_label = IDENT
+          | QIDENT
+          | unreserved_keyword
+          | col_name_keyword
+          | type_func_name_keyword
+          | reserved_keyword
+
+col_label_not_asd = IDENT
+                  | QIDENT
+                  | unreserved_keyword_not_asd
+                  | col_name_keyword
+                  | type_func_name_keyword
+                  | reserved_keyword
+
+col_label_not_conn = IDENT
+                   | QIDENT
+                   | unreserved_keyword_not_conn
+                   | col_name_keyword
+                   | type_func_name_keyword
+                   | reserved_keyword
+
+col_label_not_with_conn = IDENT
+                        | QIDENT
+                        | unreserved_keyword_not_conn
+                        | col_name_keyword
+                        | type_func_name_keyword
+                        | reserved_keyword_not_with
+
+col_label_not_db_act = IDENT
+                     | QIDENT
+                     | unreserved_keyword_not_db_act
+                     | col_name_keyword
+                     | type_func_name_keyword
+                     | reserved_keyword_not_with
+
+bare_col_label = IDENT
+               | QIDENT
+               | bare_label_keyword
+
+unreserved_keyword = "ABSOLUTE"i
+                   | "ADD"i
+                   | "BACKWARD"i
+                   | "CLASS"i
+                   | "CONNECTION"i
+                   | "CUBE"i
+                   | "DOMAIN"i
+                   | "DROP"i
+                   | "EXCLUDE"i
+                   | "FAMILY"i
+                   | "FIRST"i
+                   | "FORWARD"i
+                   | "GROUPS"i
+                   | "IF"i
+                   | "LAST"i
+                   | "MAPPING"i
+                   | "NESTED"i
+                   | "NEXT"i
+                   | "NULLS"i
+                   | "OPERATOR"i
+                   | "OWNER"i
+                   | "PARTITION"i
+                   | "PREPARE"i
+                   | "PRIOR"i
+                   | "RANGE"i
+                   | "RECURSIVE"i
+                   | "REFRESH"i
+                   | "RELATIVE"i
+                   | "RENAME"i
+                   | "RESET"i
+                   | "ROLLUP"i
+                   | "ROWS"i
+                   | "SAVEPOINT"i
+                   | "SCHEMA"i
+                   | "SET"i
+                   | "TABLES"i
+                   | "TABLESPACE"i
+                   | unreserved_keyword_core
+
+unreserved_keyword_not_recursive = "ABSOLUTE"i
+                                 | "ADD"i
+                                 | "BACKWARD"i
+                                 | "CLASS"i
+                                 | "CONNECTION"i
+                                 | "CUBE"i
+                                 | "DOMAIN"i
+                                 | "DROP"i
+                                 | "EXCLUDE"i
+                                 | "FAMILY"i
+                                 | "FIRST"i
+                                 | "FORWARD"i
+                                 | "GROUPS"i
+                                 | "IF"i
+                                 | "LAST"i
+                                 | "MAPPING"i
+                                 | "NESTED"i
+                                 | "NEXT"i
+                                 | "NULLS"i
+                                 | "OPERATOR"i
+                                 | "OWNER"i
+                                 | "PARTITION"i
+                                 | "PREPARE"i
+                                 | "PRIOR"i
+                                 | "RANGE"i
+                                 | "REFRESH"i
+                                 | "RELATIVE"i
+                                 | "RENAME"i
+                                 | "RESET"i
+                                 | "ROLLUP"i
+                                 | "ROWS"i
+                                 | "SAVEPOINT"i
+                                 | "SCHEMA"i
+                                 | "SET"i
+                                 | "TABLES"i
+                                 | "TABLESPACE"i
+                                 | unreserved_keyword_core
+
+unreserved_keyword_not_set = "ABSOLUTE"i
+                           | "ADD"i
+                           | "BACKWARD"i
+                           | "CLASS"i
+                           | "CONNECTION"i
+                           | "CUBE"i
+                           | "DOMAIN"i
+                           | "DROP"i
+                           | "EXCLUDE"i
+                           | "FAMILY"i
+                           | "FIRST"i
+                           | "FORWARD"i
+                           | "GROUPS"i
+                           | "IF"i
+                           | "LAST"i
+                           | "MAPPING"i
+                           | "NESTED"i
+                           | "NEXT"i
+                           | "NULLS"i
+                           | "OPERATOR"i
+                           | "OWNER"i
+                           | "PARTITION"i
+                           | "PREPARE"i
+                           | "PRIOR"i
+                           | "RANGE"i
+                           | "RECURSIVE"i
+                           | "REFRESH"i
+                           | "RELATIVE"i
+                           | "RENAME"i
+                           | "RESET"i
+                           | "ROLLUP"i
+                           | "ROWS"i
+                           | "SAVEPOINT"i
+                           | "SCHEMA"i
+                           | "TABLES"i
+                           | "TABLESPACE"i
+                           | unreserved_keyword_core
+
+unreserved_keyword_type_func = "ABSOLUTE"i
+                             | "ADD"i
+                             | "BACKWARD"i
+                             | "CLASS"i
+                             | "CONNECTION"i
+                             | "DOMAIN"i
+                             | "DROP"i
+                             | "EXCLUDE"i
+                             | "FAMILY"i
+                             | "FIRST"i
+                             | "FORWARD"i
+                             | "GROUPS"i
+                             | "IF"i
+                             | "LAST"i
+                             | "MAPPING"i
+                             | "NESTED"i
+                             | "NEXT"i
+                             | "NULLS"i
+                             | "OWNER"i
+                             | "PARTITION"i
+                             | "PREPARE"i
+                             | "PRIOR"i
+                             | "RANGE"i
+                             | "RECURSIVE"i
+                             | "REFRESH"i
+                             | "RELATIVE"i
+                             | "RENAME"i
+                             | "RESET"i
+                             | "ROWS"i
+                             | "SAVEPOINT"i
+                             | "SCHEMA"i
+                             | "SET"i
+                             | "TABLES"i
+                             | "TABLESPACE"i
+                             | unreserved_keyword_core
+
+unreserved_keyword_type_func_not_if = "ABSOLUTE"i
+                                    | "ADD"i
+                                    | "BACKWARD"i
+                                    | "CLASS"i
+                                    | "CONNECTION"i
+                                    | "DOMAIN"i
+                                    | "DROP"i
+                                    | "EXCLUDE"i
+                                    | "FAMILY"i
+                                    | "FIRST"i
+                                    | "FORWARD"i
+                                    | "GROUPS"i
+                                    | "LAST"i
+                                    | "MAPPING"i
+                                    | "NESTED"i
+                                    | "NEXT"i
+                                    | "NULLS"i
+                                    | "OWNER"i
+                                    | "PARTITION"i
+                                    | "PREPARE"i
+                                    | "PRIOR"i
+                                    | "RANGE"i
+                                    | "RECURSIVE"i
+                                    | "REFRESH"i
+                                    | "RELATIVE"i
+                                    | "RENAME"i
+                                    | "RESET"i
+                                    | "ROWS"i
+                                    | "SAVEPOINT"i
+                                    | "SCHEMA"i
+                                    | "SET"i
+                                    | "TABLES"i
+                                    | "TABLESPACE"i
+                                    | unreserved_keyword_core
+
+unreserved_keyword_window = "ABSOLUTE"i
+                          | "ADD"i
+                          | "BACKWARD"i
+                          | "CLASS"i
+                          | "CONNECTION"i
+                          | "CUBE"i
+                          | "DOMAIN"i
+                          | "DROP"i
+                          | "EXCLUDE"i
+                          | "FAMILY"i
+                          | "FIRST"i
+                          | "FORWARD"i
+                          | "IF"i
+                          | "LAST"i
+                          | "MAPPING"i
+                          | "NESTED"i
+                          | "NEXT"i
+                          | "NULLS"i
+                          | "OPERATOR"i
+                          | "OWNER"i
+                          | "PREPARE"i
+                          | "PRIOR"i
+                          | "RECURSIVE"i
+                          | "REFRESH"i
+                          | "RELATIVE"i
+                          | "RENAME"i
+                          | "RESET"i
+                          | "ROLLUP"i
+                          | "SAVEPOINT"i
+                          | "SCHEMA"i
+                          | "SET"i
+                          | "TABLES"i
+                          | "TABLESPACE"i
+                          | unreserved_keyword_core
+
+unreserved_keyword_not_nulls = "ABSOLUTE"i
+                             | "ADD"i
+                             | "BACKWARD"i
+                             | "CLASS"i
+                             | "CONNECTION"i
+                             | "CUBE"i
+                             | "DOMAIN"i
+                             | "DROP"i
+                             | "EXCLUDE"i
+                             | "FAMILY"i
+                             | "FIRST"i
+                             | "FORWARD"i
+                             | "GROUPS"i
+                             | "IF"i
+                             | "LAST"i
+                             | "MAPPING"i
+                             | "NESTED"i
+                             | "NEXT"i
+                             | "OPERATOR"i
+                             | "OWNER"i
+                             | "PARTITION"i
+                             | "PREPARE"i
+                             | "PRIOR"i
+                             | "RANGE"i
+                             | "RECURSIVE"i
+                             | "REFRESH"i
+                             | "RELATIVE"i
+                             | "RENAME"i
+                             | "RESET"i
+                             | "ROLLUP"i
+                             | "ROWS"i
+                             | "SAVEPOINT"i
+                             | "SCHEMA"i
+                             | "SET"i
+                             | "TABLES"i
+                             | "TABLESPACE"i
+                             | unreserved_keyword_core
+
+unreserved_keyword_not_nested = "ABSOLUTE"i
+                              | "ADD"i
+                              | "BACKWARD"i
+                              | "CLASS"i
+                              | "CONNECTION"i
+                              | "CUBE"i
+                              | "DOMAIN"i
+                              | "DROP"i
+                              | "EXCLUDE"i
+                              | "FAMILY"i
+                              | "FIRST"i
+                              | "FORWARD"i
+                              | "GROUPS"i
+                              | "IF"i
+                              | "LAST"i
+                              | "MAPPING"i
+                              | "NEXT"i
+                              | "NULLS"i
+                              | "OPERATOR"i
+                              | "OWNER"i
+                              | "PARTITION"i
+                              | "PREPARE"i
+                              | "PRIOR"i
+                              | "RANGE"i
+                              | "RECURSIVE"i
+                              | "REFRESH"i
+                              | "RELATIVE"i
+                              | "RENAME"i
+                              | "RESET"i
+                              | "ROLLUP"i
+                              | "ROWS"i
+                              | "SAVEPOINT"i
+                              | "SCHEMA"i
+                              | "SET"i
+                              | "TABLES"i
+                              | "TABLESPACE"i
+                              | unreserved_keyword_core
+
+unreserved_keyword_not_savepoint = "ABSOLUTE"i
+                                 | "ADD"i
+                                 | "BACKWARD"i
+                                 | "CLASS"i
+                                 | "CONNECTION"i
+                                 | "CUBE"i
+                                 | "DOMAIN"i
+                                 | "DROP"i
+                                 | "EXCLUDE"i
+                                 | "FAMILY"i
+                                 | "FIRST"i
+                                 | "FORWARD"i
+                                 | "GROUPS"i
+                                 | "IF"i
+                                 | "LAST"i
+                                 | "MAPPING"i
+                                 | "NESTED"i
+                                 | "NEXT"i
+                                 | "NULLS"i
+                                 | "OPERATOR"i
+                                 | "OWNER"i
+                                 | "PARTITION"i
+                                 | "PREPARE"i
+                                 | "PRIOR"i
+                                 | "RANGE"i
+                                 | "RECURSIVE"i
+                                 | "REFRESH"i
+                                 | "RELATIVE"i
+                                 | "RENAME"i
+                                 | "RESET"i
+                                 | "ROLLUP"i
+                                 | "ROWS"i
+                                 | "SCHEMA"i
+                                 | "SET"i
+                                 | "TABLES"i
+                                 | "TABLESPACE"i
+                                 | unreserved_keyword_core
+
+unreserved_keyword_not_prepare = "ABSOLUTE"i
+                               | "ADD"i
+                               | "BACKWARD"i
+                               | "CLASS"i
+                               | "CONNECTION"i
+                               | "CUBE"i
+                               | "DOMAIN"i
+                               | "DROP"i
+                               | "EXCLUDE"i
+                               | "FAMILY"i
+                               | "FIRST"i
+                               | "FORWARD"i
+                               | "GROUPS"i
+                               | "IF"i
+                               | "LAST"i
+                               | "MAPPING"i
+                               | "NESTED"i
+                               | "NEXT"i
+                               | "NULLS"i
+                               | "OPERATOR"i
+                               | "OWNER"i
+                               | "PARTITION"i
+                               | "PRIOR"i
+                               | "RANGE"i
+                               | "RECURSIVE"i
+                               | "REFRESH"i
+                               | "RELATIVE"i
+                               | "RENAME"i
+                               | "RESET"i
+                               | "ROLLUP"i
+                               | "ROWS"i
+                               | "SAVEPOINT"i
+                               | "SCHEMA"i
+                               | "SET"i
+                               | "TABLES"i
+                               | "TABLESPACE"i
+                               | unreserved_keyword_core
+
+unreserved_keyword_not_fetch = "ADD"i
+                             | "CLASS"i
+                             | "CONNECTION"i
+                             | "CUBE"i
+                             | "DOMAIN"i
+                             | "DROP"i
+                             | "EXCLUDE"i
+                             | "FAMILY"i
+                             | "GROUPS"i
+                             | "IF"i
+                             | "MAPPING"i
+                             | "NESTED"i
+                             | "NULLS"i
+                             | "OPERATOR"i
+                             | "OWNER"i
+                             | "PARTITION"i
+                             | "PREPARE"i
+                             | "RANGE"i
+                             | "RECURSIVE"i
+                             | "REFRESH"i
+                             | "RENAME"i
+                             | "RESET"i
+                             | "ROLLUP"i
+                             | "ROWS"i
+                             | "SAVEPOINT"i
+                             | "SCHEMA"i
+                             | "SET"i
+                             | "TABLES"i
+                             | "TABLESPACE"i
+                             | unreserved_keyword_core
+
+unreserved_keyword_not_domain = "ABSOLUTE"i
+                              | "ADD"i
+                              | "BACKWARD"i
+                              | "CLASS"i
+                              | "CONNECTION"i
+                              | "CUBE"i
+                              | "DROP"i
+                              | "EXCLUDE"i
+                              | "FAMILY"i
+                              | "FIRST"i
+                              | "FORWARD"i
+                              | "GROUPS"i
+                              | "IF"i
+                              | "LAST"i
+                              | "MAPPING"i
+                              | "NESTED"i
+                              | "NEXT"i
+                              | "NULLS"i
+                              | "OPERATOR"i
+                              | "OWNER"i
+                              | "PARTITION"i
+                              | "PREPARE"i
+                              | "PRIOR"i
+                              | "RANGE"i
+                              | "RECURSIVE"i
+                              | "REFRESH"i
+                              | "RELATIVE"i
+                              | "RENAME"i
+                              | "RESET"i
+                              | "ROLLUP"i
+                              | "ROWS"i
+                              | "SAVEPOINT"i
+                              | "SCHEMA"i
+                              | "SET"i
+                              | "TABLES"i
+                              | "TABLESPACE"i
+                              | unreserved_keyword_core
+
+unreserved_keyword_not_if = "ABSOLUTE"i
+                          | "ADD"i
+                          | "BACKWARD"i
+                          | "CLASS"i
+                          | "CONNECTION"i
+                          | "CUBE"i
+                          | "DOMAIN"i
+                          | "DROP"i
+                          | "EXCLUDE"i
+                          | "FAMILY"i
+                          | "FIRST"i
+                          | "FORWARD"i
+                          | "GROUPS"i
+                          | "LAST"i
+                          | "MAPPING"i
+                          | "NESTED"i
+                          | "NEXT"i
+                          | "NULLS"i
+                          | "OPERATOR"i
+                          | "OWNER"i
+                          | "PARTITION"i
+                          | "PREPARE"i
+                          | "PRIOR"i
+                          | "RANGE"i
+                          | "RECURSIVE"i
+                          | "REFRESH"i
+                          | "RELATIVE"i
+                          | "RENAME"i
+                          | "RESET"i
+                          | "ROLLUP"i
+                          | "ROWS"i
+                          | "SAVEPOINT"i
+                          | "SCHEMA"i
+                          | "SET"i
+                          | "TABLES"i
+                          | "TABLESPACE"i
+                          | unreserved_keyword_core
+
+unreserved_keyword_not_exclude = "ABSOLUTE"i
+                               | "ADD"i
+                               | "BACKWARD"i
+                               | "CLASS"i
+                               | "CONNECTION"i
+                               | "CUBE"i
+                               | "DOMAIN"i
+                               | "DROP"i
+                               | "FAMILY"i
+                               | "FIRST"i
+                               | "FORWARD"i
+                               | "GROUPS"i
+                               | "IF"i
+                               | "LAST"i
+                               | "MAPPING"i
+                               | "NESTED"i
+                               | "NEXT"i
+                               | "NULLS"i
+                               | "OPERATOR"i
+                               | "OWNER"i
+                               | "PARTITION"i
+                               | "PREPARE"i
+                               | "PRIOR"i
+                               | "RANGE"i
+                               | "RECURSIVE"i
+                               | "REFRESH"i
+                               | "RELATIVE"i
+                               | "RENAME"i
+                               | "RESET"i
+                               | "ROLLUP"i
+                               | "ROWS"i
+                               | "SAVEPOINT"i
+                               | "SCHEMA"i
+                               | "SET"i
+                               | "TABLES"i
+                               | "TABLESPACE"i
+                               | unreserved_keyword_core
+
+unreserved_keyword_not_if_exclude = "ABSOLUTE"i
+                                  | "ADD"i
+                                  | "BACKWARD"i
+                                  | "CLASS"i
+                                  | "CONNECTION"i
+                                  | "CUBE"i
+                                  | "DOMAIN"i
+                                  | "DROP"i
+                                  | "FAMILY"i
+                                  | "FIRST"i
+                                  | "FORWARD"i
+                                  | "GROUPS"i
+                                  | "LAST"i
+                                  | "MAPPING"i
+                                  | "NESTED"i
+                                  | "NEXT"i
+                                  | "NULLS"i
+                                  | "OPERATOR"i
+                                  | "OWNER"i
+                                  | "PARTITION"i
+                                  | "PREPARE"i
+                                  | "PRIOR"i
+                                  | "RANGE"i
+                                  | "RECURSIVE"i
+                                  | "REFRESH"i
+                                  | "RELATIVE"i
+                                  | "RENAME"i
+                                  | "RESET"i
+                                  | "ROLLUP"i
+                                  | "ROWS"i
+                                  | "SAVEPOINT"i
+                                  | "SCHEMA"i
+                                  | "SET"i
+                                  | "TABLES"i
+                                  | "TABLESPACE"i
+                                  | unreserved_keyword_core
+
+unreserved_keyword_not_mapping = "ABSOLUTE"i
+                               | "ADD"i
+                               | "BACKWARD"i
+                               | "CLASS"i
+                               | "CONNECTION"i
+                               | "CUBE"i
+                               | "DOMAIN"i
+                               | "DROP"i
+                               | "EXCLUDE"i
+                               | "FAMILY"i
+                               | "FIRST"i
+                               | "FORWARD"i
+                               | "GROUPS"i
+                               | "IF"i
+                               | "LAST"i
+                               | "NESTED"i
+                               | "NEXT"i
+                               | "NULLS"i
+                               | "OPERATOR"i
+                               | "OWNER"i
+                               | "PARTITION"i
+                               | "PREPARE"i
+                               | "PRIOR"i
+                               | "RANGE"i
+                               | "RECURSIVE"i
+                               | "REFRESH"i
+                               | "RELATIVE"i
+                               | "RENAME"i
+                               | "RESET"i
+                               | "ROLLUP"i
+                               | "ROWS"i
+                               | "SAVEPOINT"i
+                               | "SCHEMA"i
+                               | "SET"i
+                               | "TABLES"i
+                               | "TABLESPACE"i
+                               | unreserved_keyword_core
+
+unreserved_keyword_not_if_mapping = "ABSOLUTE"i
+                                  | "ADD"i
+                                  | "BACKWARD"i
+                                  | "CLASS"i
+                                  | "CONNECTION"i
+                                  | "CUBE"i
+                                  | "DOMAIN"i
+                                  | "DROP"i
+                                  | "EXCLUDE"i
+                                  | "FAMILY"i
+                                  | "FIRST"i
+                                  | "FORWARD"i
+                                  | "GROUPS"i
+                                  | "LAST"i
+                                  | "NESTED"i
+                                  | "NEXT"i
+                                  | "NULLS"i
+                                  | "OPERATOR"i
+                                  | "OWNER"i
+                                  | "PARTITION"i
+                                  | "PREPARE"i
+                                  | "PRIOR"i
+                                  | "RANGE"i
+                                  | "RECURSIVE"i
+                                  | "REFRESH"i
+                                  | "RELATIVE"i
+                                  | "RENAME"i
+                                  | "RESET"i
+                                  | "ROLLUP"i
+                                  | "ROWS"i
+                                  | "SAVEPOINT"i
+                                  | "SCHEMA"i
+                                  | "SET"i
+                                  | "TABLES"i
+                                  | "TABLESPACE"i
+                                  | unreserved_keyword_core
+
+unreserved_keyword_not_asd = "ABSOLUTE"i
+                           | "BACKWARD"i
+                           | "CLASS"i
+                           | "CONNECTION"i
+                           | "CUBE"i
+                           | "DOMAIN"i
+                           | "EXCLUDE"i
+                           | "FAMILY"i
+                           | "FIRST"i
+                           | "FORWARD"i
+                           | "GROUPS"i
+                           | "IF"i
+                           | "LAST"i
+                           | "MAPPING"i
+                           | "NESTED"i
+                           | "NEXT"i
+                           | "NULLS"i
+                           | "OPERATOR"i
+                           | "OWNER"i
+                           | "PARTITION"i
+                           | "PREPARE"i
+                           | "PRIOR"i
+                           | "RANGE"i
+                           | "RECURSIVE"i
+                           | "REFRESH"i
+                           | "RELATIVE"i
+                           | "RENAME"i
+                           | "RESET"i
+                           | "ROLLUP"i
+                           | "ROWS"i
+                           | "SAVEPOINT"i
+                           | "SCHEMA"i
+                           | "TABLES"i
+                           | "TABLESPACE"i
+                           | unreserved_keyword_core
+
+unreserved_keyword_not_db_act = "ABSOLUTE"i
+                              | "ADD"i
+                              | "BACKWARD"i
+                              | "CLASS"i
+                              | "CUBE"i
+                              | "DOMAIN"i
+                              | "DROP"i
+                              | "EXCLUDE"i
+                              | "FAMILY"i
+                              | "FIRST"i
+                              | "FORWARD"i
+                              | "GROUPS"i
+                              | "IF"i
+                              | "LAST"i
+                              | "MAPPING"i
+                              | "NESTED"i
+                              | "NEXT"i
+                              | "NULLS"i
+                              | "OPERATOR"i
+                              | "PARTITION"i
+                              | "PREPARE"i
+                              | "PRIOR"i
+                              | "RANGE"i
+                              | "RECURSIVE"i
+                              | "RELATIVE"i
+                              | "ROLLUP"i
+                              | "ROWS"i
+                              | "SAVEPOINT"i
+                              | "SCHEMA"i
+                              | "TABLES"i
+                              | "TABLESPACE"i
+                              | unreserved_keyword_core
+
+unreserved_keyword_not_conn = "ABSOLUTE"i
+                            | "ADD"i
+                            | "BACKWARD"i
+                            | "CLASS"i
+                            | "CUBE"i
+                            | "DOMAIN"i
+                            | "DROP"i
+                            | "EXCLUDE"i
+                            | "FAMILY"i
+                            | "FIRST"i
+                            | "FORWARD"i
+                            | "GROUPS"i
+                            | "IF"i
+                            | "LAST"i
+                            | "MAPPING"i
+                            | "NESTED"i
+                            | "NEXT"i
+                            | "NULLS"i
+                            | "OPERATOR"i
+                            | "OWNER"i
+                            | "PARTITION"i
+                            | "PREPARE"i
+                            | "PRIOR"i
+                            | "RANGE"i
+                            | "RECURSIVE"i
+                            | "REFRESH"i
+                            | "RELATIVE"i
+                            | "RENAME"i
+                            | "RESET"i
+                            | "ROLLUP"i
+                            | "ROWS"i
+                            | "SAVEPOINT"i
+                            | "SCHEMA"i
+                            | "SET"i
+                            | "TABLES"i
+                            | "TABLESPACE"i
+                            | unreserved_keyword_core
+
+unreserved_keyword_not_cf = "ABSOLUTE"i
+                          | "ADD"i
+                          | "BACKWARD"i
+                          | "CONNECTION"i
+                          | "CUBE"i
+                          | "DOMAIN"i
+                          | "DROP"i
+                          | "EXCLUDE"i
+                          | "FIRST"i
+                          | "FORWARD"i
+                          | "GROUPS"i
+                          | "IF"i
+                          | "LAST"i
+                          | "MAPPING"i
+                          | "NESTED"i
+                          | "NEXT"i
+                          | "NULLS"i
+                          | "OPERATOR"i
+                          | "OWNER"i
+                          | "PARTITION"i
+                          | "PREPARE"i
+                          | "PRIOR"i
+                          | "RANGE"i
+                          | "RECURSIVE"i
+                          | "REFRESH"i
+                          | "RELATIVE"i
+                          | "RENAME"i
+                          | "RESET"i
+                          | "ROLLUP"i
+                          | "ROWS"i
+                          | "SAVEPOINT"i
+                          | "SCHEMA"i
+                          | "SET"i
+                          | "TABLES"i
+                          | "TABLESPACE"i
+                          | unreserved_keyword_core
+
+unreserved_keyword_not_if_cf = "ABSOLUTE"i
+                             | "ADD"i
+                             | "BACKWARD"i
+                             | "CONNECTION"i
+                             | "CUBE"i
+                             | "DOMAIN"i
+                             | "DROP"i
+                             | "EXCLUDE"i
+                             | "FIRST"i
+                             | "FORWARD"i
+                             | "GROUPS"i
+                             | "LAST"i
+                             | "MAPPING"i
+                             | "NESTED"i
+                             | "NEXT"i
+                             | "NULLS"i
+                             | "OPERATOR"i
+                             | "OWNER"i
+                             | "PARTITION"i
+                             | "PREPARE"i
+                             | "PRIOR"i
+                             | "RANGE"i
+                             | "RECURSIVE"i
+                             | "REFRESH"i
+                             | "RELATIVE"i
+                             | "RENAME"i
+                             | "RESET"i
+                             | "ROLLUP"i
+                             | "ROWS"i
+                             | "SAVEPOINT"i
+                             | "SCHEMA"i
+                             | "SET"i
+                             | "TABLES"i
+                             | "TABLESPACE"i
+                             | unreserved_keyword_core
+
+unreserved_keyword_not_schema = "ABSOLUTE"i
+                              | "ADD"i
+                              | "BACKWARD"i
+                              | "CLASS"i
+                              | "CONNECTION"i
+                              | "CUBE"i
+                              | "DOMAIN"i
+                              | "DROP"i
+                              | "EXCLUDE"i
+                              | "FAMILY"i
+                              | "FIRST"i
+                              | "FORWARD"i
+                              | "GROUPS"i
+                              | "IF"i
+                              | "LAST"i
+                              | "MAPPING"i
+                              | "NESTED"i
+                              | "NEXT"i
+                              | "NULLS"i
+                              | "OPERATOR"i
+                              | "OWNER"i
+                              | "PARTITION"i
+                              | "PREPARE"i
+                              | "PRIOR"i
+                              | "RANGE"i
+                              | "RECURSIVE"i
+                              | "REFRESH"i
+                              | "RELATIVE"i
+                              | "RENAME"i
+                              | "RESET"i
+                              | "ROLLUP"i
+                              | "ROWS"i
+                              | "SAVEPOINT"i
+                              | "SET"i
+                              | "TABLES"i
+                              | "TABLESPACE"i
+                              | unreserved_keyword_core
+
+unreserved_keyword_not_tablespace = "ABSOLUTE"i
+                                  | "ADD"i
+                                  | "BACKWARD"i
+                                  | "CLASS"i
+                                  | "CONNECTION"i
+                                  | "CUBE"i
+                                  | "DOMAIN"i
+                                  | "DROP"i
+                                  | "EXCLUDE"i
+                                  | "FAMILY"i
+                                  | "FIRST"i
+                                  | "FORWARD"i
+                                  | "GROUPS"i
+                                  | "IF"i
+                                  | "LAST"i
+                                  | "MAPPING"i
+                                  | "NESTED"i
+                                  | "NEXT"i
+                                  | "NULLS"i
+                                  | "OPERATOR"i
+                                  | "OWNER"i
+                                  | "PARTITION"i
+                                  | "PREPARE"i
+                                  | "PRIOR"i
+                                  | "RANGE"i
+                                  | "RECURSIVE"i
+                                  | "REFRESH"i
+                                  | "RELATIVE"i
+                                  | "RENAME"i
+                                  | "RESET"i
+                                  | "ROLLUP"i
+                                  | "ROWS"i
+                                  | "SAVEPOINT"i
+                                  | "SCHEMA"i
+                                  | "SET"i
+                                  | "TABLES"i
+                                  | unreserved_keyword_core
+
+unreserved_keyword_not_tables = "ABSOLUTE"i
+                              | "ADD"i
+                              | "BACKWARD"i
+                              | "CLASS"i
+                              | "CONNECTION"i
+                              | "CUBE"i
+                              | "DOMAIN"i
+                              | "DROP"i
+                              | "EXCLUDE"i
+                              | "FAMILY"i
+                              | "FIRST"i
+                              | "FORWARD"i
+                              | "GROUPS"i
+                              | "IF"i
+                              | "LAST"i
+                              | "MAPPING"i
+                              | "NESTED"i
+                              | "NEXT"i
+                              | "NULLS"i
+                              | "OPERATOR"i
+                              | "OWNER"i
+                              | "PARTITION"i
+                              | "PREPARE"i
+                              | "PRIOR"i
+                              | "RANGE"i
+                              | "RECURSIVE"i
+                              | "REFRESH"i
+                              | "RELATIVE"i
+                              | "RENAME"i
+                              | "RESET"i
+                              | "ROLLUP"i
+                              | "ROWS"i
+                              | "SAVEPOINT"i
+                              | "SCHEMA"i
+                              | "SET"i
+                              | "TABLESPACE"i
+                              | unreserved_keyword_core
+
+unreserved_keyword_core = "ABORT"i
+                        | "ABSENT"i
+                        | "ACCESS"i
+                        | "ACTION"i
+                        | "ADMIN"i
+                        | "AFTER"i
+                        | "AGGREGATE"i
+                        | "ALSO"i
+                        | "ALTER"i
+                        | "ALWAYS"i
+                        | "ASENSITIVE"i
+                        | "ASSIGNMENT"i
+                        | "AT"i
+                        | "ATOMIC"i
+                        | "ATTACH"i
+                        | "ATTRIBUTE"i
+                        | "BEFORE"i
+                        | "BEGIN"i
+                        | "BREADTH"i
+                        | "BY"i
+                        | "CACHE"i
+                        | "CALL"i
+                        | "CALLED"i
+                        | "CASCADE"i
+                        | "CASCADED"i
+                        | "CATALOG"i
+                        | "CHAIN"i
+                        | "CHARACTERISTICS"i
+                        | "CHECKPOINT"i
+                        | "CLOSE"i
+                        | "CLUSTER"i
+                        | "COLUMNS"i
+                        | "COMMENT"i
+                        | "COMMENTS"i
+                        | "COMMIT"i
+                        | "COMMITTED"i
+                        | "COMPRESSION"i
+                        | "CONDITIONAL"i
+                        | "CONFIGURATION"i
+                        | "CONFLICT"i
+                        | "CONSTRAINTS"i
+                        | "CONTENT"i
+                        | "CONTINUE"i
+                        | "CONVERSION"i
+                        | "COPY"i
+                        | "COST"i
+                        | "CSV"i
+                        | "CURRENT"i
+                        | "CURSOR"i
+                        | "CYCLE"i
+                        | "DATA"i
+                        | "DATABASE"i
+                        | "DAY"i
+                        | "DEALLOCATE"i
+                        | "DECLARE"i
+                        | "DEFAULTS"i
+                        | "DEFERRED"i
+                        | "DEFINER"i
+                        | "DELETE"i
+                        | "DELIMITER"i
+                        | "DEPENDS"i
+                        | "DEPTH"i
+                        | "DETACH"i
+                        | "DICTIONARY"i
+                        | "DISABLE"i
+                        | "DISCARD"i
+                        | "DOCUMENT"i
+                        | "DOUBLE"i
+                        | "EACH"i
+                        | "EMPTY"i
+                        | "ENABLE"i
+                        | "ENCODING"i
+                        | "ENCRYPTED"i
+                        | "ENFORCED"i
+                        | "ENUM"i
+                        | "ERROR"i
+                        | "ESCAPE"i
+                        | "EVENT"i
+                        | "EXCLUDING"i
+                        | "EXCLUSIVE"i
+                        | "EXECUTE"i
+                        | "EXPLAIN"i
+                        | "EXPRESSION"i
+                        | "EXTENSION"i
+                        | "EXTERNAL"i
+                        | "FILTER"i
+                        | "FINALIZE"i
+                        | "FOLLOWING"i
+                        | "FORCE"i
+                        | "FORMAT"i
+                        | "FUNCTION"i
+                        | "FUNCTIONS"i
+                        | "GENERATED"i
+                        | "GLOBAL"i
+                        | "GRANTED"i
+                        | "HANDLER"i
+                        | "HEADER"i
+                        | "HOLD"i
+                        | "HOUR"i
+                        | "IDENTITY"i
+                        | "IMMEDIATE"i
+                        | "IMMUTABLE"i
+                        | "IMPLICIT"i
+                        | "IMPORT"i
+                        | "INCLUDE"i
+                        | "INCLUDING"i
+                        | "INCREMENT"i
+                        | "INDENT"i
+                        | "INDEX"i
+                        | "INDEXES"i
+                        | "INHERIT"i
+                        | "INHERITS"i
+                        | "INLINE"i
+                        | "INPUT"i
+                        | "INSENSITIVE"i
+                        | "INSERT"i
+                        | "INSTEAD"i
+                        | "INVOKER"i
+                        | "ISOLATION"i
+                        | "KEEP"i
+                        | "KEY"i
+                        | "KEYS"i
+                        | "LABEL"i
+                        | "LANGUAGE"i
+                        | "LARGE"i
+                        | "LEAKPROOF"i
+                        | "LEVEL"i
+                        | "LISTEN"i
+                        | "LOAD"i
+                        | "LOCAL"i
+                        | "LOCATION"i
+                        | "LOCK"i
+                        | "LOCKED"i
+                        | "LOGGED"i
+                        | "MATCH"i
+                        | "MATCHED"i
+                        | "MATERIALIZED"i
+                        | "MAXVALUE"i
+                        | "MERGE"i
+                        | "METHOD"i
+                        | "MINUTE"i
+                        | "MINVALUE"i
+                        | "MODE"i
+                        | "MONTH"i
+                        | "MOVE"i
+                        | "NAME"i
+                        | "NAMES"i
+                        | "NEW"i
+                        | "NFC"i
+                        | "NFD"i
+                        | "NFKC"i
+                        | "NFKD"i
+                        | "NO"i
+                        | "NORMALIZED"i
+                        | "NOTHING"i
+                        | "NOTIFY"i
+                        | "NOWAIT"i
+                        | "OBJECT"i
+                        | "OBJECTS"i
+                        | "OF"i
+                        | "OFF"i
+                        | "OIDS"i
+                        | "OLD"i
+                        | "OMIT"i
+                        | "OPTION"i
+                        | "OPTIONS"i
+                        | "ORDINALITY"i
+                        | "OTHERS"i
+                        | "OVER"i
+                        | "OVERRIDING"i
+                        | "OWNED"i
+                        | "PARALLEL"i
+                        | "PARAMETER"i
+                        | "PARSER"i
+                        | "PARTIAL"i
+                        | "PASSING"i
+                        | "PASSWORD"i
+                        | "PATH"i
+                        | "PERIOD"i
+                        | "PLANS"i
+                        | "POLICY"i
+                        | "PRECEDING"i
+                        | "PREPARED"i
+                        | "PRESERVE"i
+                        | "PRIVILEGES"i
+                        | "PROCEDURAL"i
+                        | "PROCEDURE"i
+                        | "PROCEDURES"i
+                        | "PROGRAM"i
+                        | "PUBLICATION"i
+                        | "QUOTE"i
+                        | "QUOTES"i
+                        | "READ"i
+                        | "REASSIGN"i
+                        | "REF"i
+                        | "REFERENCING"i
+                        | "REINDEX"i
+                        | "RELEASE"i
+                        | "REPEATABLE"i
+                        | "REPLACE"i
+                        | "REPLICA"i
+                        | "RESTART"i
+                        | "RESTRICT"i
+                        | "RETURN"i
+                        | "RETURNS"i
+                        | "REVOKE"i
+                        | "ROLE"i
+                        | "ROLLBACK"i
+                        | "ROUTINE"i
+                        | "ROUTINES"i
+                        | "RULE"i
+                        | "SCALAR"i
+                        | "SCROLL"i
+                        | "SEARCH"i
+                        | "SECOND"i
+                        | "SECURITY"i
+                        | "SEQUENCE"i
+                        | "SEQUENCES"i
+                        | "SERIALIZABLE"i
+                        | "SERVER"i
+                        | "SESSION"i
+                        | "SETS"i
+                        | "SHARE"i
+                        | "SHOW"i
+                        | "SIMPLE"i
+                        | "SKIP"i
+                        | "SNAPSHOT"i
+                        | "SOURCE"i
+                        | "SQL"i
+                        | "STABLE"i
+                        | "STANDALONE"i
+                        | "START"i
+                        | "STATEMENT"i
+                        | "STATISTICS"i
+                        | "STDIN"i
+                        | "STDOUT"i
+                        | "STORAGE"i
+                        | "STORED"i
+                        | "STRICT"i
+                        | "STRING"i
+                        | "STRIP"i
+                        | "SUBSCRIPTION"i
+                        | "SUPPORT"i
+                        | "SYSID"i
+                        | "SYSTEM"i
+                        | "TARGET"i
+                        | "TEMP"i
+                        | "TEMPLATE"i
+                        | "TEMPORARY"i
+                        | "TEXT"i
+                        | "TIES"i
+                        | "TRANSACTION"i
+                        | "TRANSFORM"i
+                        | "TRIGGER"i
+                        | "TRUNCATE"i
+                        | "TRUSTED"i
+                        | "TYPE"i
+                        | "UNBOUNDED"i
+                        | "UNCOMMITTED"i
+                        | "UNCONDITIONAL"i
+                        | "UNENCRYPTED"i
+                        | "UNKNOWN"i
+                        | "UNLISTEN"i
+                        | "UNLOGGED"i
+                        | "UNTIL"i
+                        | "UPDATE"i
+                        | "VACUUM"i
+                        | "VALID"i
+                        | "VALIDATE"i
+                        | "VALIDATOR"i
+                        | "VALUE"i
+                        | "VARYING"i
+                        | "VERSION"i
+                        | "VIEW"i
+                        | "VIRTUAL"i
+                        | "VOLATILE"i
+                        | "WHITESPACE"i
+                        | "WITHIN"i
+                        | "WITHOUT"i
+                        | "WORK"i
+                        | "WRAPPER"i
+                        | "WRITE"i
+                        | "XML"i
+                        | "YEAR"i
+                        | "YES"i
+                        | "ZONE"i
+
+col_name_keyword = "BETWEEN"i
+                 | "BIGINT"i
+                 | "BIT"i
+                 | "BOOLEAN"i
+                 | "CHAR"i
+                 | "CHARACTER"i
+                 | "COALESCE"i
+                 | "DEC"i
+                 | "DECIMAL"i
+                 | "EXISTS"i
+                 | "EXTRACT"i
+                 | "FLOAT"i
+                 | "GREATEST"i
+                 | "GROUPING"i
+                 | "INOUT"i
+                 | "INT"i
+                 | "INTEGER"i
+                 | "INTERVAL"i
+                 | "JSON"i
+                 | "JSON_ARRAY"i
+                 | "JSON_ARRAYAGG"i
+                 | "JSON_EXISTS"i
+                 | "JSON_OBJECT"i
+                 | "JSON_OBJECTAGG"i
+                 | "JSON_QUERY"i
+                 | "JSON_SCALAR"i
+                 | "JSON_SERIALIZE"i
+                 | "JSON_TABLE"i
+                 | "JSON_VALUE"i
+                 | "LEAST"i
+                 | "MERGE_ACTION"i
+                 | "NATIONAL"i
+                 | "NCHAR"i
+                 | "NONE"i
+                 | "NORMALIZE"i
+                 | "NULLIF"i
+                 | "NUMERIC"i
+                 | "OUT"i
+                 | "OVERLAY"i
+                 | "POSITION"i
+                 | "PRECISION"i
+                 | "REAL"i
+                 | "ROW"i
+                 | "SETOF"i
+                 | "SMALLINT"i
+                 | "SUBSTRING"i
+                 | "TIME"i
+                 | "TIMESTAMP"i
+                 | "TREAT"i
+                 | "TRIM"i
+                 | "VALUES"i
+                 | "VARCHAR"i
+                 | "XMLATTRIBUTES"i
+                 | "XMLCONCAT"i
+                 | "XMLELEMENT"i
+                 | "XMLEXISTS"i
+                 | "XMLFOREST"i
+                 | "XMLNAMESPACES"i
+                 | "XMLPARSE"i
+                 | "XMLPI"i
+                 | "XMLROOT"i
+                 | "XMLSERIALIZE"i
+                 | "XMLTABLE"i
+
+type_func_name_keyword = "AUTHORIZATION"i
+                       | "BINARY"i
+                       | "COLLATION"i
+                       | "CONCURRENTLY"i
+                       | "CROSS"i
+                       | "CURRENT_SCHEMA"i
+                       | "FREEZE"i
+                       | "FULL"i
+                       | "ILIKE"i
+                       | "INNER"i
+                       | "IS"i
+                       | "ISNULL"i
+                       | "JOIN"i
+                       | "LEFT"i
+                       | "LIKE"i
+                       | "NATURAL"i
+                       | "NOTNULL"i
+                       | "OUTER"i
+                       | "OVERLAPS"i
+                       | "RIGHT"i
+                       | "SIMILAR"i
+                       | "TABLESAMPLE"i
+                       | "VERBOSE"i
+
+reserved_keyword = "WITH"i
+                 | reserved_keyword_not_with
+
+reserved_keyword_not_with = "ALL"i
+                          | "ANALYSE"i
+                          | "ANALYZE"i
+                          | "AND"i
+                          | "ANY"i
+                          | "ARRAY"i
+                          | "AS"i
+                          | "ASC"i
+                          | "ASYMMETRIC"i
+                          | "BOTH"i
+                          | "CASE"i
+                          | "CAST"i
+                          | "CHECK"i
+                          | "COLLATE"i
+                          | "COLUMN"i
+                          | "CONSTRAINT"i
+                          | "CREATE"i
+                          | "CURRENT_CATALOG"i
+                          | "CURRENT_DATE"i
+                          | "CURRENT_ROLE"i
+                          | "CURRENT_TIME"i
+                          | "CURRENT_TIMESTAMP"i
+                          | "CURRENT_USER"i
+                          | "DEFAULT"i
+                          | "DEFERRABLE"i
+                          | "DESC"i
+                          | "DISTINCT"i
+                          | "DO"i
+                          | "ELSE"i
+                          | "END"i
+                          | "EXCEPT"i
+                          | "FALSE"i
+                          | "FETCH"i
+                          | "FOR"i
+                          | "FOREIGN"i
+                          | "FROM"i
+                          | "GRANT"i
+                          | "GROUP"i
+                          | "HAVING"i
+                          | "IN"i
+                          | "INITIALLY"i
+                          | "INTERSECT"i
+                          | "INTO"i
+                          | "LATERAL"i
+                          | "LEADING"i
+                          | "LIMIT"i
+                          | "LOCALTIME"i
+                          | "LOCALTIMESTAMP"i
+                          | "NOT"i
+                          | "NULL"i
+                          | "OFFSET"i
+                          | "ON"i
+                          | "ONLY"i
+                          | "OR"i
+                          | "ORDER"i
+                          | "PLACING"i
+                          | "PRIMARY"i
+                          | "REFERENCES"i
+                          | "RETURNING"i
+                          | "SELECT"i
+                          | "SESSION_USER"i
+                          | "SOME"i
+                          | "SYMMETRIC"i
+                          | "SYSTEM_USER"i
+                          | "TABLE"i
+                          | "THEN"i
+                          | "TO"i
+                          | "TRAILING"i
+                          | "TRUE"i
+                          | "UNION"i
+                          | "UNIQUE"i
+                          | "USER"i
+                          | "USING"i
+                          | "VARIADIC"i
+                          | "WHEN"i
+                          | "WHERE"i
+                          | "WINDOW"i
+
+bare_label_keyword = "ABORT"i
+                   | "ABSENT"i
+                   | "ABSOLUTE"i
+                   | "ACCESS"i
+                   | "ACTION"i
+                   | "ADD"i
+                   | "ADMIN"i
+                   | "AFTER"i
+                   | "AGGREGATE"i
+                   | "ALL"i
+                   | "ALSO"i
+                   | "ALTER"i
+                   | "ALWAYS"i
+                   | "ANALYSE"i
+                   | "ANALYZE"i
+                   | "ANY"i
+                   | "ASENSITIVE"i
+                   | "ASSIGNMENT"i
+                   | "ASYMMETRIC"i
+                   | "ATOMIC"i
+                   | "ATTACH"i
+                   | "ATTRIBUTE"i
+                   | "AUTHORIZATION"i
+                   | "BACKWARD"i
+                   | "BEFORE"i
+                   | "BEGIN"i
+                   | "BIGINT"i
+                   | "BINARY"i
+                   | "BIT"i
+                   | "BOOLEAN"i
+                   | "BOTH"i
+                   | "BREADTH"i
+                   | "BY"i
+                   | "CACHE"i
+                   | "CALL"i
+                   | "CALLED"i
+                   | "CASCADE"i
+                   | "CASCADED"i
+                   | "CASE"i
+                   | "CAST"i
+                   | "CATALOG"i
+                   | "CHAIN"i
+                   | "CHARACTERISTICS"i
+                   | "CHECK"i
+                   | "CHECKPOINT"i
+                   | "CLASS"i
+                   | "CLOSE"i
+                   | "CLUSTER"i
+                   | "COALESCE"i
+                   | "COLLATION"i
+                   | "COLUMN"i
+                   | "COLUMNS"i
+                   | "COMMENT"i
+                   | "COMMENTS"i
+                   | "COMMIT"i
+                   | "COMMITTED"i
+                   | "COMPRESSION"i
+                   | "CONCURRENTLY"i
+                   | "CONDITIONAL"i
+                   | "CONFIGURATION"i
+                   | "CONNECTION"i
+                   | "CONSTRAINT"i
+                   | "CONSTRAINTS"i
+                   | "CONTENT"i
+                   | "CONTINUE"i
+                   | "CONVERSION"i
+                   | "COPY"i
+                   | "COST"i
+                   | "CROSS"i
+                   | "CSV"i
+                   | "CUBE"i
+                   | "CURRENT"i
+                   | "CURRENT_CATALOG"i
+                   | "CURRENT_DATE"i
+                   | "CURRENT_ROLE"i
+                   | "CURRENT_SCHEMA"i
+                   | "CURRENT_TIME"i
+                   | "CURRENT_TIMESTAMP"i
+                   | "CURRENT_USER"i
+                   | "CURSOR"i
+                   | "CYCLE"i
+                   | "DATA"i
+                   | "DATABASE"i
+                   | "DEALLOCATE"i
+                   | "DEC"i
+                   | "DECIMAL"i
+                   | "DECLARE"i
+                   | "DEFAULTS"i
+                   | "DEFERRABLE"i
+                   | "DEFERRED"i
+                   | "DEFINER"i
+                   | "DELETE"i
+                   | "DELIMITER"i
+                   | "DEPENDS"i
+                   | "DEPTH"i
+                   | "DETACH"i
+                   | "DICTIONARY"i
+                   | "DISABLE"i
+                   | "DISCARD"i
+                   | "DISTINCT"i
+                   | "DO"i
+                   | "DOCUMENT"i
+                   | "DOMAIN"i
+                   | "DOUBLE"i
+                   | "DROP"i
+                   | "EACH"i
+                   | "EMPTY"i
+                   | "ENABLE"i
+                   | "ENCODING"i
+                   | "ENCRYPTED"i
+                   | "ENFORCED"i
+                   | "ENUM"i
+                   | "ERROR"i
+                   | "EVENT"i
+                   | "EXCLUDE"i
+                   | "EXCLUDING"i
+                   | "EXCLUSIVE"i
+                   | "EXECUTE"i
+                   | "EXISTS"i
+                   | "EXPLAIN"i
+                   | "EXPRESSION"i
+                   | "EXTENSION"i
+                   | "EXTERNAL"i
+                   | "EXTRACT"i
+                   | "FALSE"i
+                   | "FAMILY"i
+                   | "FINALIZE"i
+                   | "FIRST"i
+                   | "FLOAT"i
+                   | "FOLLOWING"i
+                   | "FORCE"i
+                   | "FOREIGN"i
+                   | "FORWARD"i
+                   | "FREEZE"i
+                   | "FULL"i
+                   | "FUNCTION"i
+                   | "FUNCTIONS"i
+                   | "GENERATED"i
+                   | "GLOBAL"i
+                   | "GRANTED"i
+                   | "GREATEST"i
+                   | "GROUPING"i
+                   | "GROUPS"i
+                   | "HANDLER"i
+                   | "HEADER"i
+                   | "HOLD"i
+                   | "IDENTITY"i
+                   | "IF"i
+                   | "IMMEDIATE"i
+                   | "IMMUTABLE"i
+                   | "IMPLICIT"i
+                   | "IMPORT"i
+                   | "INCLUDE"i
+                   | "INCLUDING"i
+                   | "INCREMENT"i
+                   | "INDENT"i
+                   | "INDEX"i
+                   | "INDEXES"i
+                   | "INHERIT"i
+                   | "INHERITS"i
+                   | "INITIALLY"i
+                   | "INLINE"i
+                   | "INNER"i
+                   | "INOUT"i
+                   | "INPUT"i
+                   | "INSENSITIVE"i
+                   | "INSERT"i
+                   | "INSTEAD"i
+                   | "INT"i
+                   | "INTEGER"i
+                   | "INTERVAL"i
+                   | "INVOKER"i
+                   | "ISOLATION"i
+                   | "JOIN"i
+                   | "JSON"i
+                   | "JSON_ARRAY"i
+                   | "JSON_ARRAYAGG"i
+                   | "JSON_EXISTS"i
+                   | "JSON_OBJECT"i
+                   | "JSON_OBJECTAGG"i
+                   | "JSON_QUERY"i
+                   | "JSON_SCALAR"i
+                   | "JSON_SERIALIZE"i
+                   | "JSON_TABLE"i
+                   | "JSON_VALUE"i
+                   | "KEEP"i
+                   | "KEY"i
+                   | "LABEL"i
+                   | "LANGUAGE"i
+                   | "LARGE"i
+                   | "LAST"i
+                   | "LATERAL"i
+                   | "LEADING"i
+                   | "LEAKPROOF"i
+                   | "LEAST"i
+                   | "LEFT"i
+                   | "LEVEL"i
+                   | "LISTEN"i
+                   | "LOAD"i
+                   | "LOCAL"i
+                   | "LOCALTIME"i
+                   | "LOCALTIMESTAMP"i
+                   | "LOCATION"i
+                   | "LOCK"i
+                   | "LOCKED"i
+                   | "LOGGED"i
+                   | "MAPPING"i
+                   | "MATCH"i
+                   | "MATCHED"i
+                   | "MATERIALIZED"i
+                   | "MAXVALUE"i
+                   | "MERGE"i
+                   | "MERGE_ACTION"i
+                   | "METHOD"i
+                   | "MINVALUE"i
+                   | "MODE"i
+                   | "MOVE"i
+                   | "NAME"i
+                   | "NAMES"i
+                   | "NATIONAL"i
+                   | "NATURAL"i
+                   | "NCHAR"i
+                   | "NESTED"i
+                   | "NEW"i
+                   | "NEXT"i
+                   | "NFC"i
+                   | "NFD"i
+                   | "NFKC"i
+                   | "NFKD"i
+                   | "NO"i
+                   | "NONE"i
+                   | "NORMALIZE"i
+                   | "NORMALIZED"i
+                   | "NOTHING"i
+                   | "NOTIFY"i
+                   | "NOWAIT"i
+                   | "NULL"i
+                   | "NULLIF"i
+                   | "NUMERIC"i
+                   | "OBJECTS"i
+                   | "OF"i
+                   | "OIDS"i
+                   | "OLD"i
+                   | "OMIT"i
+                   | "ONLY"i
+                   | "OPTION"i
+                   | "OPTIONS"i
+                   | "ORDINALITY"i
+                   | "OTHERS"i
+                   | "OUT"i
+                   | "OUTER"i
+                   | "OVERLAY"i
+                   | "OVERRIDING"i
+                   | "OWNED"i
+                   | "OWNER"i
+                   | "PARALLEL"i
+                   | "PARAMETER"i
+                   | "PARSER"i
+                   | "PARTIAL"i
+                   | "PARTITION"i
+                   | "PASSING"i
+                   | "PASSWORD"i
+                   | "PATH"i
+                   | "PERIOD"i
+                   | "PLACING"i
+                   | "PLANS"i
+                   | "POLICY"i
+                   | "POSITION"i
+                   | "PRECEDING"i
+                   | "PREPARE"i
+                   | "PREPARED"i
+                   | "PRESERVE"i
+                   | "PRIMARY"i
+                   | "PRIOR"i
+                   | "PRIVILEGES"i
+                   | "PROCEDURAL"i
+                   | "PROCEDURE"i
+                   | "PROCEDURES"i
+                   | "PROGRAM"i
+                   | "PUBLICATION"i
+                   | "QUOTE"i
+                   | "QUOTES"i
+                   | "RANGE"i
+                   | "READ"i
+                   | "REAL"i
+                   | "REASSIGN"i
+                   | "RECURSIVE"i
+                   | "REF"i
+                   | "REFERENCES"i
+                   | "REFERENCING"i
+                   | "REFRESH"i
+                   | "REINDEX"i
+                   | "RELATIVE"i
+                   | "RELEASE"i
+                   | "RENAME"i
+                   | "REPEATABLE"i
+                   | "REPLACE"i
+                   | "REPLICA"i
+                   | "RESET"i
+                   | "RESTART"i
+                   | "RESTRICT"i
+                   | "RETURN"i
+                   | "RETURNS"i
+                   | "REVOKE"i
+                   | "RIGHT"i
+                   | "ROLE"i
+                   | "ROLLBACK"i
+                   | "ROLLUP"i
+                   | "ROUTINE"i
+                   | "ROUTINES"i
+                   | "ROW"i
+                   | "ROWS"i
+                   | "RULE"i
+                   | "SAVEPOINT"i
+                   | "SCHEMA"i
+                   | "SCROLL"i
+                   | "SEARCH"i
+                   | "SECURITY"i
+                   | "SELECT"i
+                   | "SEQUENCE"i
+                   | "SEQUENCES"i
+                   | "SERIALIZABLE"i
+                   | "SERVER"i
+                   | "SESSION"i
+                   | "SESSION_USER"i
+                   | "SETOF"i
+                   | "SETS"i
+                   | "SHARE"i
+                   | "SHOW"i
+                   | "SIMPLE"i
+                   | "SKIP"i
+                   | "SMALLINT"i
+                   | "SNAPSHOT"i
+                   | "SOME"i
+                   | "SOURCE"i
+                   | "SQL"i
+                   | "STABLE"i
+                   | "STANDALONE"i
+                   | "START"i
+                   | "STATEMENT"i
+                   | "STATISTICS"i
+                   | "STDIN"i
+                   | "STDOUT"i
+                   | "STORAGE"i
+                   | "STORED"i
+                   | "STRICT"i
+                   | "STRING"i
+                   | "STRIP"i
+                   | "SUBSCRIPTION"i
+                   | "SUBSTRING"i
+                   | "SUPPORT"i
+                   | "SYMMETRIC"i
+                   | "SYSID"i
+                   | "SYSTEM"i
+                   | "SYSTEM_USER"i
+                   | "TABLE"i
+                   | "TABLES"i
+                   | "TABLESAMPLE"i
+                   | "TABLESPACE"i
+                   | "TARGET"i
+                   | "TEMP"i
+                   | "TEMPLATE"i
+                   | "TEMPORARY"i
+                   | "TEXT"i
+                   | "TIES"i
+                   | "TIME"i
+                   | "TIMESTAMP"i
+                   | "TRAILING"i
+                   | "TRANSACTION"i
+                   | "TRANSFORM"i
+                   | "TREAT"i
+                   | "TRIGGER"i
+                   | "TRIM"i
+                   | "TRUE"i
+                   | "TRUNCATE"i
+                   | "TRUSTED"i
+                   | "TYPE"i
+                   | "UNBOUNDED"i
+                   | "UNCOMMITTED"i
+                   | "UNCONDITIONAL"i
+                   | "UNENCRYPTED"i
+                   | "UNIQUE"i
+                   | "UNKNOWN"i
+                   | "UNLISTEN"i
+                   | "UNLOGGED"i
+                   | "UNTIL"i
+                   | "UPDATE"i
+                   | "USER"i
+                   | "VACUUM"i
+                   | "VALID"i
+                   | "VALIDATE"i
+                   | "VALIDATOR"i
+                   | "VARCHAR"i
+                   | "VARIADIC"i
+                   | "VERBOSE"i
+                   | "VERSION"i
+                   | "VIEW"i
+                   | "VIRTUAL"i
+                   | "VOLATILE"i
+                   | "WHITESPACE"i
+                   | "WORK"i
+                   | "WRAPPER"i
+                   | "WRITE"i
+                   | "XML"i
+                   | "XMLATTRIBUTES"i
+                   | "XMLCONCAT"i
+                   | "XMLELEMENT"i
+                   | "XMLEXISTS"i
+                   | "XMLFOREST"i
+                   | "XMLNAMESPACES"i
+                   | "XMLPARSE"i
+                   | "XMLPI"i
+                   | "XMLROOT"i
+                   | "XMLSERIALIZE"i
+                   | "XMLTABLE"i
+                   | "YES"i
