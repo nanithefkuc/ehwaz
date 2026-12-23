@@ -5,17 +5,44 @@ mod lalr;
 mod lr0;
 mod table;
 
-use crate::diagnostic::Diagnostics;
+use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::Hir;
 use crate::plan::{GlrPlan, LrKind, LrPlan};
 use crate::schema::{Schema, TreePlan};
+
+fn reject_disambig_for_lr(
+    grammar: &bnf::BnfGrammar,
+    engine_name: &str,
+    table_res: Result<LrPlan, Diagnostics>,
+) -> Result<LrPlan, Diagnostics> {
+    if grammar.disambig_spans.is_empty() {
+        return table_res;
+    }
+    let mut diags = match table_res {
+        Ok(_) => Diagnostics::new(),
+        Err(d) => d,
+    };
+    for &span in &grammar.disambig_spans {
+        diags.push(
+            Diagnostic::error(
+                "E_ENGINE_UNSUPPORTED_FEATURE",
+                format!(
+                    "GLR disambiguation annotations (`@prefer`, `@avoid`, `@longest`, `@shortest`) are not supported by the `{engine_name}` engine"
+                ),
+            )
+            .with_label(span, "unsupported outside `--engine glr`"),
+        );
+    }
+    Err(diags)
+}
 
 /// Lower `hir` into BNF, construct direct LALR(1) tables, and build [`LrPlan`].
 pub fn build_lr_plan(hir: &Hir, schema: &Schema, trees: &TreePlan) -> Result<LrPlan, Diagnostics> {
     let grammar = bnf::lower_to_bnf(hir, schema, trees)?;
     let automaton = lalr::build_lalr_automaton(&grammar);
     let lr0_states = u32::try_from(automaton.states.len()).expect("LR(0) state count exceeds u32");
-    table::build_lr_table(hir, trees, &grammar, &automaton, LrKind::Lalr, lr0_states)
+    let res = table::build_lr_table(hir, trees, &grammar, &automaton, LrKind::Lalr, lr0_states);
+    reject_disambig_for_lr(&grammar, "lalr", res)
 }
 
 /// Lower `hir` into BNF, construct minimal IELR(1) tables, and build [`LrPlan`].
@@ -26,7 +53,8 @@ pub fn build_ielr_plan(
 ) -> Result<LrPlan, Diagnostics> {
     let grammar = bnf::lower_to_bnf(hir, schema, trees)?;
     let (automaton, lr0_states) = ielr::build_ielr_automaton(&grammar);
-    table::build_lr_table(hir, trees, &grammar, &automaton, LrKind::Ielr, lr0_states)
+    let res = table::build_lr_table(hir, trees, &grammar, &automaton, LrKind::Ielr, lr0_states);
+    reject_disambig_for_lr(&grammar, "ielr", res)
 }
 
 /// Lower `hir` into BNF and build RNGLR ([`GlrPlan`]) tables over the IELR(1) automaton.
@@ -130,6 +158,7 @@ mod tests {
                 .map(|(expr, variant)| AltArm {
                     expr,
                     variant: variant.map(str::to_string),
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 })
                 .collect();
@@ -160,6 +189,7 @@ mod tests {
                 name: name.to_string(),
                 visibility,
                 body: RuleBody::Ebnf(dummy),
+                single_arm_disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             });
             while self.trees.rule_recipes.len() <= id.index() {
@@ -1073,11 +1103,13 @@ mod tests {
                 AltArm {
                     expr: labeled_num,
                     variant: Some("Lit".to_string()),
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
                 AltArm {
                     expr: paren_ref,
                     variant: None, // delegating atom variant!
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
             ],
@@ -1092,6 +1124,7 @@ mod tests {
                             suffix: bang_e,
                         },
                         raw_expr: bang_e,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1107,6 +1140,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: labeled_pow,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1121,6 +1155,7 @@ mod tests {
                             operand_field: f_operand,
                         },
                         raw_expr: minus_e,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1135,6 +1170,7 @@ mod tests {
                             operand_field: f_operand,
                         },
                         raw_expr: tilde_e,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1150,6 +1186,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: labeled_plus,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1165,6 +1202,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: eqeq_e,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1182,6 +1220,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: qmark_e,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1410,6 +1449,7 @@ mod tests {
             atoms: vec![AltArm {
                 expr: l_num,
                 variant: None,
+                disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             }],
             tiers: Vec::new(),
@@ -1728,6 +1768,7 @@ mod tests {
             atoms: vec![AltArm {
                 expr: val_num,
                 variant: None,
+                disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             }],
             tiers: vec![OpTier {
@@ -1740,6 +1781,7 @@ mod tests {
                         rhs_field: f_rhs,
                     },
                     raw_expr: op_seq,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 }],
                 span: Span::dummy(),

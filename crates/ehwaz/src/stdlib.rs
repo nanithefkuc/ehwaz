@@ -145,6 +145,7 @@ impl StdTemplate {
             body: RuleBody::Arms(vec![Arm {
                 expr: body_expr,
                 variant: None,
+                disambig: None,
                 span,
             }]),
             span,

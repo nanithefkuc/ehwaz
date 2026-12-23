@@ -2,10 +2,10 @@ use crate::arena::FileId;
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::span::Span;
 use crate::syntax::ast::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, CountGuardAst, EofActionAst,
-    EofDecl, FallbackTargetAst, GrammarFile, Ident, IndentActionAst, Item, LexActionAst,
-    MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier, RepeatKind, RuleBody, RuleDecl,
-    SurfaceExpr, TerminalDecl, TerminalValue, TierFixity, UseDecl, UseTarget,
+    Arm, ArmDisambigAst, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, CountGuardAst,
+    EofActionAst, EofDecl, ExtentDir, FallbackTargetAst, GrammarFile, Ident, IndentActionAst, Item,
+    LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier, RepeatKind,
+    RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity, UseDecl, UseTarget,
 };
 use crate::syntax::lexer::{LexOutput, Token, TokenKind};
 
@@ -1526,6 +1526,7 @@ impl<'a> Parser<'a> {
             return RuleBody::Arms(vec![Arm {
                 expr: SurfaceExpr::Empty(semi.span),
                 variant: None,
+                disambig: None,
                 span: semi.span,
             }]);
         }
@@ -1655,12 +1656,34 @@ impl<'a> Parser<'a> {
         if let Some(arrow) = self.eat_tok(TokenKind::Arrow) {
             let empty_span = Span::new(self.file, arrow.span.start, arrow.span.start);
             let variant = self.expect_ident("variant name after `->`");
+            let disambig = self.parse_arm_disambig();
             self.finish_arm_tail();
-            let end = variant.as_ref().map_or(arrow.span, |v| v.span);
+            let mut end = variant.as_ref().map_or(arrow.span, |v| v.span);
+            if let Some(ref d) = disambig {
+                end = end.merge(d.span);
+            }
             return Arm {
                 expr: SurfaceExpr::Empty(empty_span),
                 variant,
+                disambig,
                 span: arrow.span.merge(end),
+            };
+        }
+
+        if matches!(self.peek_kind(), Some(TokenKind::At)) {
+            let empty_span = Span::new(
+                self.file,
+                self.current_span().start,
+                self.current_span().start,
+            );
+            let disambig = self.parse_arm_disambig();
+            self.finish_arm_tail();
+            let sp = disambig.as_ref().map_or(empty_span, |d| d.span);
+            return Arm {
+                expr: SurfaceExpr::Empty(empty_span),
+                variant: None,
+                disambig,
+                span: sp,
             };
         }
 
@@ -1677,23 +1700,27 @@ impl<'a> Parser<'a> {
             return Arm {
                 expr: SurfaceExpr::Empty(sp),
                 variant: None,
+                disambig: None,
                 span: sp,
             };
         }
 
         let expr = self.parse_seq_expr(Delim::Arm);
-        if let Some(arrow) = self.eat_tok(TokenKind::Arrow) {
-            let variant = self.expect_ident("variant name after `->`");
-            self.finish_arm_tail();
-            let end = variant.as_ref().map_or(arrow.span, |v| v.span);
-            return Arm {
-                span: expr.span().merge(end),
-                expr,
-                variant,
-            };
+        let mut end = expr.span();
+        let variant = if let Some(arrow) = self.eat_tok(TokenKind::Arrow) {
+            let v = self.expect_ident("variant name after `->`");
+            end = end.merge(v.as_ref().map_or(arrow.span, |id| id.span));
+            v
+        } else {
+            None
+        };
+        let disambig = self.parse_arm_disambig();
+        if let Some(ref d) = disambig {
+            end = end.merge(d.span);
         }
-
-        if !self.at_declaration_boundary(0, 0)
+        if variant.is_some() || disambig.is_some() {
+            self.finish_arm_tail();
+        } else if !self.at_declaration_boundary(0, 0)
             && !matches!(self.peek_kind(), Some(TokenKind::Pipe | TokenKind::Gt))
         {
             let sp = self.current_span();
@@ -1710,9 +1737,118 @@ impl<'a> Parser<'a> {
         }
 
         Arm {
-            span: expr.span(),
+            span: expr.span().merge(end),
             expr,
-            variant: None,
+            variant,
+            disambig,
+        }
+    }
+
+    fn parse_arm_disambig(&mut self) -> Option<ArmDisambigAst> {
+        let mut out = ArmDisambigAst::default();
+        let mut parsed_any = false;
+        let mut full_span = Span::dummy();
+
+        while let Some(at_tok) = self.eat_tok(TokenKind::At) {
+            parsed_any = true;
+            let Some(kw) = self.expect_ident(
+                "disambiguation annotation (`prefer`, `avoid`, `longest`, or `shortest`)",
+            ) else {
+                full_span = if full_span.is_dummy() {
+                    at_tok.span
+                } else {
+                    full_span.merge(at_tok.span)
+                };
+                break;
+            };
+            let ann_span = at_tok.span.merge(kw.span);
+            match kw.name.as_str() {
+                "prefer" | "avoid" => {
+                    let rank_val = if kw.name == "prefer" { 1i8 } else { -1i8 };
+                    if let Some((_, prev_sp)) = out.rank {
+                        self.push_error(
+                            "SYN019",
+                            format!("duplicate rank annotation `@{}` on rule arm", kw.name),
+                            ann_span,
+                            "conflicting or duplicate `@prefer`/`@avoid`",
+                        );
+                        let _ = prev_sp;
+                    } else {
+                        out.rank = Some((rank_val, ann_span));
+                    }
+                    full_span = if full_span.is_dummy() {
+                        ann_span
+                    } else {
+                        full_span.merge(ann_span)
+                    };
+                }
+                "longest" | "shortest" => {
+                    let dir = if kw.name == "longest" {
+                        ExtentDir::Longest
+                    } else {
+                        ExtentDir::Shortest
+                    };
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        full_span = if full_span.is_dummy() {
+                            ann_span
+                        } else {
+                            full_span.merge(ann_span)
+                        };
+                        break;
+                    }
+                    let Some(field) =
+                        self.expect_ident("field label inside `@longest(...)` / `@shortest(...)`")
+                    else {
+                        full_span = if full_span.is_dummy() {
+                            ann_span
+                        } else {
+                            full_span.merge(ann_span)
+                        };
+                        break;
+                    };
+                    let rparen = self
+                        .expect_punct(TokenKind::RParen, "`)`")
+                        .unwrap_or(field.span);
+                    let ext_span = at_tok.span.merge(rparen);
+                    if out.extent.is_some() {
+                        self.push_error(
+                            "SYN019",
+                            format!("duplicate extent annotation `@{}(...)` on rule arm", kw.name),
+                            ext_span,
+                            "only one `@longest(field)` or `@shortest(field)` annotation is allowed per arm",
+                        );
+                    } else {
+                        out.extent = Some((dir, field, ext_span));
+                    }
+                    full_span = if full_span.is_dummy() {
+                        ext_span
+                    } else {
+                        full_span.merge(ext_span)
+                    };
+                }
+                other => {
+                    self.push_error(
+                        "SYN019",
+                        format!(
+                            "unknown disambiguation annotation `@{other}`; expected `@prefer`, `@avoid`, `@longest(field)`, or `@shortest(field)`"
+                        ),
+                        ann_span,
+                        "unknown annotation",
+                    );
+                    full_span = if full_span.is_dummy() {
+                        ann_span
+                    } else {
+                        full_span.merge(ann_span)
+                    };
+                }
+            }
+        }
+
+        if parsed_any {
+            out.span = full_span;
+            Some(out)
+        } else {
+            None
         }
     }
 
@@ -1780,7 +1916,7 @@ impl<'a> Parser<'a> {
                 self.at_declaration_boundary(0, 0)
                     || matches!(
                         self.peek_kind(),
-                        Some(TokenKind::Pipe | TokenKind::Gt | TokenKind::Arrow)
+                        Some(TokenKind::Pipe | TokenKind::Gt | TokenKind::Arrow | TokenKind::At)
                     )
             }
             Delim::Paren => {

@@ -2,12 +2,14 @@ use std::collections::VecDeque;
 
 use rustc_hash::FxHashMap;
 
-use crate::arena::{ExprId, Idx, OpRuleId, RuleId};
+use crate::arena::{ExprId, FieldId, Idx, OpRuleId, RuleId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::{
-    AltArm, Associativity, ExprKind, Hir, OpForm, RuleBody, RuleVisibility, TierKind,
+    AltArm, ArmDisambig, Associativity, ExprKind, ExtentDir, Hir, OpForm, RuleBody, RuleVisibility,
+    TierKind,
 };
 use crate::schema::{Schema, SlotRecipe, TreePlan, TreeRecipe};
+use crate::span::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Sym {
@@ -21,6 +23,8 @@ pub(super) struct BnfProduction {
     pub rhs: Vec<Sym>,
     pub recipe: TreeRecipe,
     pub source_rule: Option<RuleId>,
+    pub rank: i8,
+    pub extent: Option<(u16, ExtentDir, FieldId)>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +39,7 @@ pub(super) struct BnfGrammar {
     pub num_terminals: u32,
     pub nonterminals: Vec<BnfNonTerminal>,
     pub productions: Vec<BnfProduction>,
+    pub disambig_spans: Vec<Span>,
 }
 
 /// Flatten all reachable HIR rules (including EBNF repeats and structural operator
@@ -81,6 +86,7 @@ pub(super) fn lower_to_bnf(
         rule_to_nt: FxHashMap::default(),
         pending_rules: VecDeque::new(),
         synth_counter: 0,
+        disambig_spans: Vec::new(),
     };
 
     // Nonterminal 0 is always the augmented start symbol `__start -> start_rule`.
@@ -108,6 +114,7 @@ pub(super) fn lower_to_bnf(
         num_terminals,
         nonterminals: builder.nonterminals,
         productions: builder.productions,
+        disambig_spans: builder.disambig_spans,
     })
 }
 
@@ -120,6 +127,7 @@ struct BnfBuilder<'a> {
     rule_to_nt: FxHashMap<RuleId, u32>,
     pending_rules: VecDeque<RuleId>,
     synth_counter: u32,
+    disambig_spans: Vec<Span>,
 }
 
 impl<'a> BnfBuilder<'a> {
@@ -169,6 +177,17 @@ impl<'a> BnfBuilder<'a> {
         recipe: TreeRecipe,
         source_rule: Option<RuleId>,
     ) {
+        self.push_prod_disambig(lhs, rhs, recipe, source_rule, ArmDisambig::default());
+    }
+
+    fn push_prod_disambig(
+        &mut self,
+        lhs: u32,
+        rhs: Vec<Sym>,
+        recipe: TreeRecipe,
+        source_rule: Option<RuleId>,
+        disambig: ArmDisambig,
+    ) {
         let prod_id = u32::try_from(self.productions.len()).expect("production count exceeds u32");
         if rhs.len() > u16::MAX as usize {
             self.diags.push(Diagnostic::error(
@@ -177,11 +196,67 @@ impl<'a> BnfBuilder<'a> {
             ));
             return;
         }
+        if !disambig.is_empty() {
+            self.disambig_spans.push(disambig.span);
+        }
+        let extent = if let Some((dir, field)) = disambig.extent {
+            let slots = match &recipe {
+                TreeRecipe::Transparent { slots } | TreeRecipe::Construct { slots, .. } => slots,
+            };
+            let mut matched_slots: Vec<u16> = slots
+                .iter()
+                .filter(|sr| sr.field == field)
+                .map(|sr| sr.slot)
+                .collect();
+            matched_slots.sort_unstable();
+            matched_slots.dedup();
+            let field_name = self
+                .hir
+                .fields
+                .get(field)
+                .map_or("<unknown>", String::as_str);
+            let dir_kw = match dir {
+                ExtentDir::Longest => "@longest",
+                ExtentDir::Shortest => "@shortest",
+            };
+            match matched_slots.as_slice() {
+                [only_slot] => Some((*only_slot, dir, field)),
+                [] => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_DISAMBIG_FIELD",
+                            format!(
+                                "`{dir_kw}({field_name})` references field `{field_name}`, which does not label any direct RHS symbol in this arm"
+                            ),
+                        )
+                        .with_label(disambig.span, "invalid extent field"),
+                    );
+                    None
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_DISAMBIG_FIELD",
+                            format!(
+                                "`{dir_kw}({field_name})` references field `{field_name}`, which labels {} direct RHS slots in this arm (expected exactly 1)",
+                                matched_slots.len()
+                            ),
+                        )
+                        .with_label(disambig.span, "ambiguous extent field"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.productions.push(BnfProduction {
             lhs,
             rhs,
             recipe,
             source_rule,
+            rank: disambig.rank,
+            extent,
         });
         self.nonterminals[lhs as usize].prods.push(prod_id);
     }
@@ -216,16 +291,29 @@ impl<'a> BnfBuilder<'a> {
         };
 
         let kind = expr.kind.clone();
+        let single_disambig = self.hir.rules[rule_id].single_arm_disambig;
         match visibility {
             RuleVisibility::Inline => {
                 if let ExprKind::Alt(arms) = kind {
                     for arm in &arms {
                         let (rhs, slots) = self.flatten_seq(arm.expr, Some(rule_id));
-                        self.push_prod(nt, rhs, TreeRecipe::Transparent { slots }, Some(rule_id));
+                        self.push_prod_disambig(
+                            nt,
+                            rhs,
+                            TreeRecipe::Transparent { slots },
+                            Some(rule_id),
+                            arm.disambig,
+                        );
                     }
                 } else {
                     let (rhs, slots) = self.flatten_seq(expr_id, Some(rule_id));
-                    self.push_prod(nt, rhs, TreeRecipe::Transparent { slots }, Some(rule_id));
+                    self.push_prod_disambig(
+                        nt,
+                        rhs,
+                        TreeRecipe::Transparent { slots },
+                        Some(rule_id),
+                        single_disambig,
+                    );
                 }
             }
             RuleVisibility::Normal => {
@@ -233,20 +321,22 @@ impl<'a> BnfBuilder<'a> {
                     if let ExprKind::Alt(arms) = kind {
                         for arm in &arms {
                             let (rhs, slots) = self.flatten_seq(arm.expr, Some(rule_id));
-                            self.push_prod(
+                            self.push_prod_disambig(
                                 nt,
                                 rhs,
                                 TreeRecipe::Construct { kind: nk, slots },
                                 Some(rule_id),
+                                arm.disambig,
                             );
                         }
                     } else {
                         let (rhs, slots) = self.flatten_seq(expr_id, Some(rule_id));
-                        self.push_prod(
+                        self.push_prod_disambig(
                             nt,
                             rhs,
                             TreeRecipe::Construct { kind: nk, slots },
                             Some(rule_id),
+                            single_disambig,
                         );
                     }
                 } else if let ExprKind::Alt(arms) = kind {
@@ -256,11 +346,17 @@ impl<'a> BnfBuilder<'a> {
                             Some(nk) => TreeRecipe::Construct { kind: nk, slots },
                             None => TreeRecipe::Transparent { slots },
                         };
-                        self.push_prod(nt, rhs, recipe, Some(rule_id));
+                        self.push_prod_disambig(nt, rhs, recipe, Some(rule_id), arm.disambig);
                     }
                 } else {
                     let (rhs, slots) = self.flatten_seq(expr_id, Some(rule_id));
-                    self.push_prod(nt, rhs, TreeRecipe::Transparent { slots }, Some(rule_id));
+                    self.push_prod_disambig(
+                        nt,
+                        rhs,
+                        TreeRecipe::Transparent { slots },
+                        Some(rule_id),
+                        single_disambig,
+                    );
                 }
             }
         }
@@ -303,7 +399,7 @@ impl<'a> BnfBuilder<'a> {
                 Some(kind) => TreeRecipe::Construct { kind, slots },
                 None => TreeRecipe::Transparent { slots },
             };
-            self.push_prod(atom_nt, rhs, recipe, Some(rule_id));
+            self.push_prod_disambig(atom_nt, rhs, recipe, Some(rule_id), atom.disambig);
         }
 
         // Lower tiers 0..T (tightest to loosest).
@@ -453,7 +549,7 @@ impl<'a> BnfBuilder<'a> {
                     Some(kind) => TreeRecipe::Construct { kind, slots },
                     None => TreeRecipe::Transparent { slots },
                 };
-                self.push_prod(cur_nt, rhs, recipe, Some(rule_id));
+                self.push_prod_disambig(cur_nt, rhs, recipe, Some(rule_id), arm.disambig);
             }
         }
     }

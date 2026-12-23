@@ -2,8 +2,10 @@ use std::fmt::Write;
 
 use crate::arena::Idx;
 use crate::emit::symbols::{Language, string_literal};
+use crate::hir::ExtentDir;
 use crate::plan::{
-    CompiledGrammar, GLR_ACTION_ERROR, GLR_ACTION_PAYLOAD_MASK, GLR_ACTION_TAG_SHIFT, GlrPlan,
+    CompiledGrammar, GLR_ACTION_ERROR, GLR_ACTION_PAYLOAD_MASK, GLR_ACTION_TAG_SHIFT,
+    GlrEpsResolution, GlrPlan,
 };
 use crate::schema::TreeRecipe;
 
@@ -19,7 +21,8 @@ pub(super) fn emit_glr_parser(
     let none_fld = &names.field_none_variant;
     let has_trivia = !compiled.hir.trivia_terms.is_empty();
     let eof_col = plan.num_terminals.saturating_sub(1);
-    let has_ambiguous_eps = plan.eps_nodes.iter().any(|en| en.families_len > 1);
+    let has_ambiguous_eps = plan.has_unresolved_eps;
+    let has_disambig = plan.has_disambig;
     let has_conflicts = !plan.conflict_ranges.is_empty();
 
     let is_unit_rn: Vec<bool> = plan
@@ -89,6 +92,7 @@ mod glr_rt {{
     const NUM_NONTERMINALS: usize = {};
     const EOF_COL: u16 = {};
     const HAS_AMBIGUOUS_EPS: bool = {};
+    const HAS_DISAMBIG: bool = {};
     const HAS_CONFLICTS: bool = {};
     const HAS_TRIVIA: bool = {};
     const NONE: u32 = u32::MAX;",
@@ -97,6 +101,7 @@ mod glr_rt {{
         plan.num_nonterminals,
         eof_col,
         has_ambiguous_eps,
+        has_disambig,
         has_conflicts,
         has_trivia,
     )
@@ -393,6 +398,52 @@ mod glr_rt {{
     }
     emit_u32_array(out, "EPS_CHILD_POOL", &plan.eps_child_pool);
 
+    if has_disambig {
+        write!(out, "    const PROD_RANK: &[i8] = &[").ok();
+        for (i, &r) in plan.prod_rank.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write!(out, "{r}").ok();
+        }
+        writeln!(out, "];").ok();
+
+        write!(out, "    const PROD_EXTENT: &[(u16, u8, u32)] = &[").ok();
+        for (i, ext) in plan.prod_extent.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            match ext {
+                None => out.push_str("(0, 0, 0)"),
+                Some(e) => {
+                    let dir_u8 = match e.dir {
+                        ExtentDir::Longest => 1u8,
+                        ExtentDir::Shortest => 2u8,
+                    };
+                    write!(out, "({}, {dir_u8}, {})", e.slot, e.field.as_u32()).ok();
+                }
+            }
+        }
+        writeln!(out, "];").ok();
+    } else {
+        writeln!(out, "    const PROD_RANK: &[i8] = &[];").ok();
+        writeln!(out, "    const PROD_EXTENT: &[(u16, u8, u32)] = &[];").ok();
+    }
+
+    write!(out, "    const EPS_AMBIGUOUS: &[bool] = &[").ok();
+    for (i, res) in plan.eps_resolution.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(if matches!(res, GlrEpsResolution::Ambiguous) {
+            "true"
+        } else {
+            "false"
+        });
+    }
+    writeln!(out, "];").ok();
+    emit_u16_array(out, "EPS_CHOICE", &plan.eps_recovery_choice);
+
     write!(out, "    const RULE_NAMES: &[&str] = &[").ok();
     for (i, rule) in compiled.hir.rules.values().iter().enumerate() {
         if i > 0 {
@@ -553,6 +604,7 @@ mod glr_rt {{
     enum SppfNode {{
         Token {{
             tok_idx: u32,
+            pos: u32,
         }},
         Eps {{
             eps_id: u32,
@@ -561,6 +613,8 @@ mod glr_rt {{
         DetSlice {{
             start: u32,
             end: u32,
+            left: u32,
+            right: u32,
         }},
         NonTerm {{
             nt: u32,
@@ -921,9 +975,9 @@ mod glr_rt {{
         }}
 
         #[inline]
-        fn alloc_token(&mut self, tok_idx: u32) -> u32 {{
+        fn alloc_token(&mut self, tok_idx: u32, pos: u32) -> u32 {{
             let id = self.sppf.len() as u32;
-            self.sppf.push(SppfNode::Token {{ tok_idx }});
+            self.sppf.push(SppfNode::Token {{ tok_idx, pos }});
             id
         }}
 
@@ -974,7 +1028,12 @@ mod glr_rt {{
                 orig_pending_len
             }};
             let sppf_id = self.sppf.len() as u32;
-            self.sppf.push(SppfNode::DetSlice {{ start, end }});
+            self.sppf.push(SppfNode::DetSlice {{
+                start,
+                end,
+                left: prev_frame.tok_pos,
+                right: cur_frame.tok_pos,
+            }});
             let prev_gss = self.gss.len() as u32;
             self.gss.push(GssNode {{
                 state: prev_frame.state,
@@ -1334,7 +1393,7 @@ mod glr_rt {{
         }}
 
         fn perform_shifts_no_seed(&mut self, cur_step: usize, tok_idx: u32) {{
-            let tok_sppf = self.alloc_token(tok_idx);
+            let tok_sppf = self.alloc_token(tok_idx, cur_step as u32);
             for &w in &self.frontier {{
                 let st = self.gss[w as usize].state as usize;
                 self.state_to_gss[st] = NONE;
@@ -1599,7 +1658,105 @@ mod glr_rt {{
         }}
     }}
 
-    fn find_ambiguity(
+    #[inline]
+    fn sppf_span(node: &SppfNode) -> (u32, u32) {{
+        match node {{
+            SppfNode::Token {{ pos, .. }} => (*pos, *pos + 1),
+            SppfNode::Eps {{ pos, .. }} => (*pos, *pos),
+            SppfNode::DetSlice {{ left, right, .. }} => (*left, *right),
+            SppfNode::NonTerm {{ left, right, .. }} => (*left, *right),
+        }}
+    }}
+
+    fn select_optimal_families(
+        first_family: u32,
+        family_count: u16,
+        sppf: &[SppfNode],
+        sppf_families: &[SppfFamilyEntry],
+        sppf_children: &[u32],
+        out: &mut Vec<u32>,
+    ) {{
+        out.clear();
+        if first_family == NONE {{
+            return;
+        }}
+        if family_count <= 1 || !HAS_DISAMBIG {{
+            let mut f = first_family;
+            while f != NONE {{
+                out.push(f);
+                f = sppf_families[f as usize].next;
+            }}
+            return;
+        }}
+
+        let mut max_rank = i8::MIN;
+        let mut f = first_family;
+        while f != NONE {{
+            let fam = sppf_families[f as usize];
+            let r = PROD_RANK[fam.prod_id as usize];
+            if r > max_rank {{
+                max_rank = r;
+            }}
+            f = fam.next;
+        }}
+        f = first_family;
+        while f != NONE {{
+            let fam = sppf_families[f as usize];
+            if PROD_RANK[fam.prod_id as usize] == max_rank {{
+                out.push(f);
+            }}
+            f = fam.next;
+        }}
+        if out.len() <= 1 {{
+            return;
+        }}
+
+        let first_ext = PROD_EXTENT[sppf_families[out[0] as usize].prod_id as usize];
+        if first_ext.1 == 0 {{
+            return;
+        }}
+        let mut common_left = NONE;
+        let mut best_len = if first_ext.1 == 1 {{ 0u32 }} else {{ u32::MAX }};
+        for &fid in out.iter() {{
+            let fam = sppf_families[fid as usize];
+            let ext = PROD_EXTENT[fam.prod_id as usize];
+            if ext.1 != first_ext.1 || ext.2 != first_ext.2 || ext.0 >= fam.children_len {{
+                return;
+            }}
+            let child_id = sppf_children[fam.children_start as usize + ext.0 as usize];
+            let (cl, cr) = sppf_span(&sppf[child_id as usize]);
+            if common_left == NONE {{
+                common_left = cl;
+            }} else if common_left != cl {{
+                return;
+            }}
+            let len = cr.saturating_sub(cl);
+            if first_ext.1 == 1 {{
+                if len > best_len {{
+                    best_len = len;
+                }}
+            }} else if len < best_len {{
+                best_len = len;
+            }}
+        }}
+
+        let mut write = 0usize;
+        for read in 0..out.len() {{
+            let fid = out[read];
+            let fam = sppf_families[fid as usize];
+            let ext = PROD_EXTENT[fam.prod_id as usize];
+            let child_id = sppf_children[fam.children_start as usize + ext.0 as usize];
+            let (cl, cr) = sppf_span(&sppf[child_id as usize]);
+            if cr.saturating_sub(cl) == best_len {{
+                out[write] = fid;
+                write += 1;
+            }}
+        }}
+        out.truncate(write);
+    }}
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_strict_sppf(
         source: &str,
         tokens: &[Token],
         non_trivia: &[u32],
@@ -1607,153 +1764,230 @@ mod glr_rt {{
         sppf_families: &[SppfFamilyEntry],
         sppf_children: &[u32],
         root_sppf: u32,
-    ) -> Option<ParseError> {{
-        let mut visited = vec![false; sppf.len()];
-        let mut visiting = vec![false; sppf.len()];
-        let mut visited_eps = vec![false; EPS_NODES.len()];
-        find_ambiguity_sppf(
-            root_sppf,
-            source,
-            tokens,
-            non_trivia,
-            sppf,
-            sppf_families,
-            sppf_children,
-            &mut visited,
-            &mut visiting,
-            &mut visited_eps,
-        )
-    }}
+    ) -> Result<Vec<u32>, ParseError> {{
+        let mut state = vec![0u8; sppf.len()];
+        let mut chosen = vec![NONE; sppf.len()];
+        let mut stack: Vec<(u32, u32, usize)> = Vec::with_capacity(64);
+        let mut winners: Vec<u32> = Vec::with_capacity(8);
 
-    fn find_ambiguity_sppf(
-        sppf_id: u32,
-        source: &str,
-        tokens: &[Token],
-        non_trivia: &[u32],
-        sppf: &[SppfNode],
-        sppf_families: &[SppfFamilyEntry],
-        sppf_children: &[u32],
-        visited: &mut [bool],
-        visiting: &mut [bool],
-        visited_eps: &mut [bool],
-    ) -> Option<ParseError> {{
-        let idx = sppf_id as usize;
-        if visiting[idx] {{
-            if let SppfNode::NonTerm {{ nt, left, right, .. }} = &sppf[idx] {{
-                return Some(make_ambiguous_error(
-                    source,
-                    tokens,
-                    non_trivia,
-                    *nt,
-                    *left as usize,
-                    *right as usize,
-                ));
-            }}
-            return None;
-        }}
-        if visited[idx] {{
-            return None;
-        }}
-        visiting[idx] = true;
-
-        match &sppf[idx] {{
-            SppfNode::Token {{ .. }} | SppfNode::DetSlice {{ .. }} => {{}}
-            SppfNode::Eps {{ eps_id, pos }} => {{
-                if let Some(err) = find_ambiguity_eps(
-                    *eps_id,
-                    *pos as usize,
-                    source,
-                    tokens,
-                    non_trivia,
-                    visited_eps,
-                ) {{
-                    return Some(err);
-                }}
-            }}
-            SppfNode::NonTerm {{
-                nt,
-                left,
-                right,
-                first_family,
-                family_count,
-                ..
-            }} => {{
-                if *family_count > 1 {{
-                    return Some(make_ambiguous_error(
-                        source,
-                        tokens,
-                        non_trivia,
-                        *nt,
-                        *left as usize,
-                        *right as usize,
-                    ));
-                }}
-                if *first_family != NONE {{
-                    let fam = sppf_families[*first_family as usize];
-                    let s = fam.children_start as usize;
-                    let e = s + fam.children_len as usize;
-                    for &child in &sppf_children[s..e] {{
-                        if let Some(err) = find_ambiguity_sppf(
-                            child,
+        let mut push_node = |id: u32,
+                             state: &mut [u8],
+                             chosen: &mut [u32],
+                             stack: &mut Vec<(u32, u32, usize)>|
+         -> Result<(), ParseError> {{
+            let idx = id as usize;
+            match state[idx] {{
+                2 => return Ok(()),
+                1 => {{
+                    if let SppfNode::NonTerm {{ nt, left, right, .. }} = &sppf[idx] {{
+                        return Err(make_ambiguous_error(
                             source,
                             tokens,
                             non_trivia,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            visited,
-                            visiting,
-                            visited_eps,
-                        ) {{
-                            return Some(err);
-                        }}
+                            *nt,
+                            *left as usize,
+                            *right as usize,
+                        ));
                     }}
+                    return Ok(());
+                }}
+                _ => {{}}
+            }}
+            match &sppf[idx] {{
+                SppfNode::Token {{ .. }} | SppfNode::DetSlice {{ .. }} => {{
+                    state[idx] = 2;
+                }}
+                SppfNode::Eps {{ eps_id, pos }} => {{
+                    let e_idx = *eps_id as usize;
+                    if EPS_AMBIGUOUS[e_idx] {{
+                        let node = EPS_NODES[e_idx];
+                        return Err(make_ambiguous_error(
+                            source,
+                            tokens,
+                            non_trivia,
+                            node.nt,
+                            *pos as usize,
+                            *pos as usize,
+                        ));
+                    }}
+                    state[idx] = 2;
+                }}
+                SppfNode::NonTerm {{
+                    nt,
+                    left,
+                    right,
+                    first_family,
+                    family_count,
+                    ..
+                }} => {{
+                    select_optimal_families(
+                        *first_family,
+                        *family_count,
+                        sppf,
+                        sppf_families,
+                        sppf_children,
+                        &mut winners,
+                    );
+                    if winners.len() != 1 {{
+                        return Err(make_ambiguous_error(
+                            source,
+                            tokens,
+                            non_trivia,
+                            *nt,
+                            *left as usize,
+                            *right as usize,
+                        ));
+                    }}
+                    let fam_id = winners[0];
+                    chosen[idx] = fam_id;
+                    state[idx] = 1;
+                    stack.push((id, fam_id, 0));
                 }}
             }}
-        }}
+            Ok(())
+        }};
 
-        visiting[idx] = false;
-        visited[idx] = true;
-        None
+        push_node(root_sppf, &mut state, &mut chosen, &mut stack)?;
+        while let Some((nid, fam_id, child_i)) = stack.pop() {{
+            let fam = sppf_families[fam_id as usize];
+            if child_i < fam.children_len as usize {{
+                stack.push((nid, fam_id, child_i + 1));
+                let child = sppf_children[fam.children_start as usize + child_i];
+                push_node(child, &mut state, &mut chosen, &mut stack)?;
+            }} else {{
+                state[nid as usize] = 2;
+            }}
+        }}
+        Ok(chosen)
     }}
 
-    fn find_ambiguity_eps(
-        eps_id: u32,
-        pos: usize,
-        source: &str,
-        tokens: &[Token],
-        non_trivia: &[u32],
-        visited_eps: &mut [bool],
-    ) -> Option<ParseError> {{
-        let idx = eps_id as usize;
-        let node = EPS_NODES[idx];
-        if node.families_len > 1 {{
-            return Some(make_ambiguous_error(
-                source, tokens, non_trivia, node.nt, pos, pos,
-            ));
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_strict_chain(
+        chain: &[(u32, u32, u32)],
+        sppf: &[SppfNode],
+        sppf_families: &[SppfFamilyEntry],
+        sppf_children: &[u32],
+        state: &mut Vec<u8>,
+        chosen: &mut Vec<u32>,
+        stack: &mut Vec<(u32, u32, usize)>,
+        winners: &mut Vec<u32>,
+    ) -> bool {{
+        if state.len() < sppf.len() {{
+            state.resize(sppf.len(), 0);
+            chosen.resize(sppf.len(), NONE);
         }}
-        if visited_eps[idx] {{
-            return None;
-        }}
-        visited_eps[idx] = true;
-        if node.families_len == 1 {{
-            let fam = EPS_FAMILIES[node.families_start as usize];
-            let start = fam.children_start as usize;
-            let end = start + fam.children_len as usize;
-            for &child_eps in &EPS_CHILD_POOL[start..end] {{
-                if let Some(err) = find_ambiguity_eps(
-                    child_eps,
-                    pos,
-                    source,
-                    tokens,
-                    non_trivia,
-                    visited_eps,
-                ) {{
-                    return Some(err);
+        stack.clear();
+        for &(_, _, root_id) in chain {{
+            let mut fail = false;
+            match state[root_id as usize] {{
+                2 => continue,
+                3 => return false,
+                _ => {{}}
+            }}
+            let mut cur_id = root_id;
+            loop {{
+                let idx = cur_id as usize;
+                let push_ok = match state[idx] {{
+                    2 => true,
+                    1 | 3 => false,
+                    _ => match &sppf[idx] {{
+                        SppfNode::Token {{ .. }} | SppfNode::DetSlice {{ .. }} => {{
+                            state[idx] = 2;
+                            true
+                        }}
+                        SppfNode::Eps {{ eps_id, .. }} => {{
+                            if EPS_AMBIGUOUS[*eps_id as usize] {{
+                                state[idx] = 3;
+                                false
+                            }} else {{
+                                state[idx] = 2;
+                                true
+                            }}
+                        }}
+                        SppfNode::NonTerm {{
+                            first_family,
+                            family_count,
+                            ..
+                        }} => {{
+                            select_optimal_families(
+                                *first_family,
+                                *family_count,
+                                sppf,
+                                sppf_families,
+                                sppf_children,
+                                winners,
+                            );
+                            if winners.len() != 1 {{
+                                state[idx] = 3;
+                                false
+                            }} else {{
+                                let fam_id = winners[0];
+                                chosen[idx] = fam_id;
+                                state[idx] = 1;
+                                stack.push((cur_id, fam_id, 0));
+                                true
+                            }}
+                        }}
+                    }},
+                }};
+                if !push_ok {{
+                    fail = true;
+                    break;
+                }}
+                let mut next_child = None;
+                while let Some((nid, fam_id, ci)) = stack.pop() {{
+                    let fam = sppf_families[fam_id as usize];
+                    if ci < fam.children_len as usize {{
+                        stack.push((nid, fam_id, ci + 1));
+                        next_child = Some(sppf_children[fam.children_start as usize + ci]);
+                        break;
+                    }} else {{
+                        state[nid as usize] = 2;
+                    }}
+                }}
+                if let Some(nc) = next_child {{
+                    cur_id = nc;
+                }} else {{
+                    break;
                 }}
             }}
+            if fail {{
+                // Mark every active DFS ancestor as blocked (`3`) so future shift
+                // checks reject in O(1) without leaving any node stuck in `visiting (1)`.
+                while let Some((nid, _, _)) = stack.pop() {{
+                    state[nid as usize] = 3;
+                }}
+                return false;
+            }}
         }}
-        None
+        true
+    }}
+
+    fn family_better_tiebreak(
+        sppf: &[SppfNode],
+        sppf_children: &[u32],
+        cand_h: u32,
+        cand_fam: SppfFamilyEntry,
+        cur_h: u32,
+        cur_fam: SppfFamilyEntry,
+    ) -> bool {{
+        if cand_h != cur_h {{
+            return cand_h < cur_h;
+        }}
+        if cand_fam.prod_id != cur_fam.prod_id {{
+            return cand_fam.prod_id < cur_fam.prod_id;
+        }}
+        let ca_s = cand_fam.children_start as usize;
+        let cb_s = cur_fam.children_start as usize;
+        let n = cand_fam.children_len.min(cur_fam.children_len) as usize;
+        for i in 0..n {{
+            let ra = sppf_span(&sppf[sppf_children[ca_s + i] as usize]).1;
+            let rb = sppf_span(&sppf[sppf_children[cb_s + i] as usize]).1;
+            if ra != rb {{
+                return ra < rb;
+            }}
+        }}
+        false
     }}
 
     fn compute_best_families(
@@ -1762,56 +1996,86 @@ mod glr_rt {{
         sppf_children: &[u32],
     ) -> Vec<Option<(u32, u32)>> {{
         let mut best: Vec<Option<(u32, u32)>> = vec![None; sppf.len()];
+        let mut is_opt_fam = vec![false; sppf_families.len()];
+        let mut winners: Vec<u32> = Vec::with_capacity(8);
         for (id, node) in sppf.iter().enumerate() {{
-            if matches!(
-                node,
-                SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }} | SppfNode::DetSlice {{ .. }}
-            ) {{
-                best[id] = Some((1, 0));
+            match node {{
+                SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }} | SppfNode::DetSlice {{ .. }} => {{
+                    best[id] = Some((1, 0));
+                }}
+                SppfNode::NonTerm {{
+                    first_family,
+                    family_count,
+                    ..
+                }} => {{
+                    select_optimal_families(
+                        *first_family,
+                        *family_count,
+                        sppf,
+                        sppf_families,
+                        sppf_children,
+                        &mut winners,
+                    );
+                    for &fid in &winners {{
+                        is_opt_fam[fid as usize] = true;
+                    }}
+                }}
             }}
         }}
 
-        loop {{
-            let mut changed = false;
-            for (id, node) in sppf.iter().enumerate() {{
-                let SppfNode::NonTerm {{ first_family, .. }} = node else {{
-                    continue;
-                }};
-                let mut f = *first_family;
-                while f != NONE {{
-                    let fam = sppf_families[f as usize];
-                    let s = fam.children_start as usize;
-                    let e = s + fam.children_len as usize;
-                    let mut max_child_h = 0u32;
-                    let mut all_ready = true;
-                    for &c in &sppf_children[s..e] {{
-                        if let Some((ch, _)) = best[c as usize] {{
-                            max_child_h = max_child_h.max(ch);
-                        }} else {{
-                            all_ready = false;
-                            break;
-                        }}
+        for pass in 0..2 {{
+            loop {{
+                let mut changed = false;
+                for (id, node) in sppf.iter().enumerate() {{
+                    if pass == 1 && best[id].is_some() {{
+                        continue;
                     }}
-                    if all_ready {{
-                        let cand_h = max_child_h.saturating_add(1);
-                        let is_better = match best[id] {{
-                            None => true,
-                            Some((cur_h, cur_fam)) => {{
-                                cand_h < cur_h
-                                    || (cand_h == cur_h
-                                        && fam.prod_id < sppf_families[cur_fam as usize].prod_id)
+                    let SppfNode::NonTerm {{ first_family, .. }} = node else {{
+                        continue;
+                    }};
+                    let mut f = *first_family;
+                    while f != NONE {{
+                        let fam = sppf_families[f as usize];
+                        if pass == 0 && !is_opt_fam[f as usize] {{
+                            f = fam.next;
+                            continue;
+                        }}
+                        let s = fam.children_start as usize;
+                        let e = s + fam.children_len as usize;
+                        let mut max_child_h = 0u32;
+                        let mut all_ready = true;
+                        for &c in &sppf_children[s..e] {{
+                            if let Some((ch, _)) = best[c as usize] {{
+                                max_child_h = max_child_h.max(ch);
+                            }} else {{
+                                all_ready = false;
+                                break;
                             }}
-                        }};
-                        if is_better {{
-                            best[id] = Some((cand_h, f));
-                            changed = true;
                         }}
+                        if all_ready {{
+                            let cand_h = max_child_h.saturating_add(1);
+                            let is_better = match best[id] {{
+                                None => true,
+                                Some((cur_h, cur_fam)) => family_better_tiebreak(
+                                    sppf,
+                                    sppf_children,
+                                    cand_h,
+                                    fam,
+                                    cur_h,
+                                    sppf_families[cur_fam as usize],
+                                ),
+                            }};
+                            if is_better {{
+                                best[id] = Some((cand_h, f));
+                                changed = true;
+                            }}
+                        }}
+                        f = fam.next;
                     }}
-                    f = fam.next;
                 }}
-            }}
-            if !changed {{
-                break;
+                if !changed {{
+                    break;
+                }}
             }}
         }}
 
@@ -1879,58 +2143,60 @@ mod glr_rt {{
         sppf: &[SppfNode],
         sppf_families: &[SppfFamilyEntry],
         sppf_children: &[u32],
+        chosen_fam: Option<&[u32]>,
         mark_stack: &mut Vec<u32>,
         builder: &mut TreeBuilder<'_>,
     ) {{
-        match &sppf[sppf_id as usize] {{
-            SppfNode::Token {{ tok_idx }} => {{
-                builder.push_token(*tok_idx, FieldId::{none_fld});
-            }}
-            SppfNode::DetSlice {{ .. }} => {{}}
-            SppfNode::Eps {{ eps_id, .. }} => {{
-                materialize_eps(*eps_id, mark_stack, builder);
-            }}
-            SppfNode::NonTerm {{ first_family, .. }} => {{
-                let fam_id = *first_family;
-                if fam_id == NONE {{
-                    return;
-                }}
-                let fam = sppf_families[fam_id as usize];
-                let prod = PRODS[fam.prod_id as usize];
-                let lhs_mark = builder.mark();
-                let c_start = fam.children_start as usize;
-                let c_len = fam.children_len as usize;
-                if prod.slots_len == 0 {{
-                    for i in 0..c_len {{
-                        let child = sppf_children[c_start + i];
-                        materialize_sppf_unambiguous(
-                            child,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            mark_stack,
-                            builder,
-                        );
+        // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
+        // Frame: (prod_id, lhs_mark, mark_base, next_c, c_end)
+        let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
+        let mut cur = Some(sppf_id);
+        loop {{
+            if let Some(id) = cur.take() {{
+                match &sppf[id as usize] {{
+                    SppfNode::Token {{ tok_idx, .. }} => {{
+                        builder.push_token(*tok_idx, FieldId::{none_fld});
                     }}
+                    SppfNode::DetSlice {{ .. }} => {{}}
+                    SppfNode::Eps {{ eps_id, .. }} => {{
+                        materialize_eps(*eps_id, mark_stack, builder);
+                    }}
+                    SppfNode::NonTerm {{ first_family, .. }} => {{
+                        let fam_id = match chosen_fam {{
+                            Some(cf) if cf[id as usize] != NONE => cf[id as usize],
+                            _ => *first_family,
+                        }};
+                        if fam_id != NONE {{
+                            let fam = sppf_families[fam_id as usize];
+                            let lhs_mark = builder.mark();
+                            let mark_base = mark_stack.len();
+                            let c_start = fam.children_start as usize;
+                            let c_end = c_start + fam.children_len as usize;
+                            frames.push((fam.prod_id, lhs_mark, mark_base, c_start, c_end));
+                        }}
+                    }}
+                }}
+            }}
+            let Some(top) = frames.last_mut() else {{
+                break;
+            }};
+            if top.3 < top.4 {{
+                let child = sppf_children[top.3];
+                top.3 += 1;
+                if PRODS[top.0 as usize].slots_len > 0 {{
+                    mark_stack.push(builder.mark());
+                }}
+                cur = Some(child);
+            }} else {{
+                let (prod_id, lhs_mark, mark_base, _, _) = frames.pop().unwrap();
+                let prod = PRODS[prod_id as usize];
+                if prod.slots_len == 0 {{
                     if let Some(nk) = prod.node_kind {{
                         builder.wrap(lhs_mark, nk);
                     }}
                 }} else {{
-                    let base = mark_stack.len();
-                    for i in 0..c_len {{
-                        mark_stack.push(builder.mark());
-                        let child = sppf_children[c_start + i];
-                        materialize_sppf_unambiguous(
-                            child,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            mark_stack,
-                            builder,
-                        );
-                    }}
-                    apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
-                    mark_stack.truncate(base);
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[mark_base..], builder);
+                    mark_stack.truncate(mark_base);
                 }}
             }}
         }}
@@ -1945,63 +2211,58 @@ mod glr_rt {{
         mark_stack: &mut Vec<u32>,
         builder: &mut TreeBuilder<'_>,
     ) {{
-        match &sppf[sppf_id as usize] {{
-            SppfNode::Token {{ tok_idx }} => {{
-                builder.push_token(*tok_idx, FieldId::{none_fld});
-            }}
-            SppfNode::DetSlice {{ .. }} => {{}}
-            SppfNode::Eps {{ eps_id, .. }} => {{
-                materialize_eps(*eps_id, mark_stack, builder);
-            }}
-            SppfNode::NonTerm {{ first_family, .. }} => {{
-                let fam_id = match best_fam {{
-                    Some(best) => match best[sppf_id as usize] {{
-                        Some((_, idx)) => idx,
-                        None => return,
-                    }},
-                    None => *first_family,
-                }};
-                if fam_id == NONE {{
-                    return;
-                }}
-                let fam = sppf_families[fam_id as usize];
-                let prod = PRODS[fam.prod_id as usize];
-                let lhs_mark = builder.mark();
-                let c_start = fam.children_start as usize;
-                let c_len = fam.children_len as usize;
-                if prod.slots_len == 0 {{
-                    for i in 0..c_len {{
-                        let child = sppf_children[c_start + i];
-                        materialize_sppf(
-                            child,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            best_fam,
-                            mark_stack,
-                            builder,
-                        );
+        // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
+        let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
+        let mut cur = Some(sppf_id);
+        loop {{
+            if let Some(id) = cur.take() {{
+                match &sppf[id as usize] {{
+                    SppfNode::Token {{ tok_idx, .. }} => {{
+                        builder.push_token(*tok_idx, FieldId::{none_fld});
                     }}
+                    SppfNode::DetSlice {{ .. }} => {{}}
+                    SppfNode::Eps {{ eps_id, .. }} => {{
+                        materialize_eps(*eps_id, mark_stack, builder);
+                    }}
+                    SppfNode::NonTerm {{ first_family, .. }} => {{
+                        let fam_id = match best_fam {{
+                            Some(best) => match best[id as usize] {{
+                                Some((_, idx)) => idx,
+                                None => NONE,
+                            }},
+                            None => *first_family,
+                        }};
+                        if fam_id != NONE {{
+                            let fam = sppf_families[fam_id as usize];
+                            let lhs_mark = builder.mark();
+                            let mark_base = mark_stack.len();
+                            let c_start = fam.children_start as usize;
+                            let c_end = c_start + fam.children_len as usize;
+                            frames.push((fam.prod_id, lhs_mark, mark_base, c_start, c_end));
+                        }}
+                    }}
+                }}
+            }}
+            let Some(top) = frames.last_mut() else {{
+                break;
+            }};
+            if top.3 < top.4 {{
+                let child = sppf_children[top.3];
+                top.3 += 1;
+                if PRODS[top.0 as usize].slots_len > 0 {{
+                    mark_stack.push(builder.mark());
+                }}
+                cur = Some(child);
+            }} else {{
+                let (prod_id, lhs_mark, mark_base, _, _) = frames.pop().unwrap();
+                let prod = PRODS[prod_id as usize];
+                if prod.slots_len == 0 {{
                     if let Some(nk) = prod.node_kind {{
                         builder.wrap(lhs_mark, nk);
                     }}
                 }} else {{
-                    let base = mark_stack.len();
-                    for i in 0..c_len {{
-                        mark_stack.push(builder.mark());
-                        let child = sppf_children[c_start + i];
-                        materialize_sppf(
-                            child,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            best_fam,
-                            mark_stack,
-                            builder,
-                        );
-                    }}
-                    apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
-                    mark_stack.truncate(base);
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[mark_base..], builder);
+                    mark_stack.truncate(mark_base);
                 }}
             }}
         }}
@@ -2012,32 +2273,43 @@ mod glr_rt {{
         mark_stack: &mut Vec<u32>,
         builder: &mut TreeBuilder<'_>,
     ) {{
-        let node = EPS_NODES[eps_id as usize];
-        if node.families_len == 0 {{
-            return;
-        }}
-        let fam = EPS_FAMILIES[node.families_start as usize];
-        let prod = PRODS[fam.prod_id as usize];
-        let lhs_mark = builder.mark();
-        let start = fam.children_start as usize;
-        let len = fam.children_len as usize;
-        if prod.slots_len == 0 {{
-            for i in 0..len {{
-                let child_eps = EPS_CHILD_POOL[start + i];
-                materialize_eps(child_eps, mark_stack, builder);
+        let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
+        let mut cur = Some(eps_id);
+        loop {{
+            if let Some(id) = cur.take() {{
+                let node = EPS_NODES[id as usize];
+                if node.families_len > 0 {{
+                    let rel = EPS_CHOICE[id as usize] as usize;
+                    let fam = EPS_FAMILIES[node.families_start as usize + rel];
+                    let lhs_mark = builder.mark();
+                    let mark_base = mark_stack.len();
+                    let start = fam.children_start as usize;
+                    let end = start + fam.children_len as usize;
+                    frames.push((fam.prod_id, lhs_mark, mark_base, start, end));
+                }}
             }}
-            if let Some(nk) = prod.node_kind {{
-                builder.wrap(lhs_mark, nk);
+            let Some(top) = frames.last_mut() else {{
+                break;
+            }};
+            if top.3 < top.4 {{
+                let child_eps = EPS_CHILD_POOL[top.3];
+                top.3 += 1;
+                if PRODS[top.0 as usize].slots_len > 0 {{
+                    mark_stack.push(builder.mark());
+                }}
+                cur = Some(child_eps);
+            }} else {{
+                let (prod_id, lhs_mark, mark_base, _, _) = frames.pop().unwrap();
+                let prod = PRODS[prod_id as usize];
+                if prod.slots_len == 0 {{
+                    if let Some(nk) = prod.node_kind {{
+                        builder.wrap(lhs_mark, nk);
+                    }}
+                }} else {{
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[mark_base..], builder);
+                    mark_stack.truncate(mark_base);
+                }}
             }}
-        }} else {{
-            let base = mark_stack.len();
-            for i in 0..len {{
-                mark_stack.push(builder.mark());
-                let child_eps = EPS_CHILD_POOL[start + i];
-                materialize_eps(child_eps, mark_stack, builder);
-            }}
-            apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
-            mark_stack.truncate(base);
         }}
     }}
 
@@ -2111,36 +2383,45 @@ mod glr_rt {{
         sppf: &[SppfNode],
         sppf_families: &[SppfFamilyEntry],
         sppf_children: &[u32],
+        chosen_fam: Option<&[u32]>,
         cursor: &mut u32,
     ) -> bool {{
-        match &sppf[sppf_id as usize] {{
-            SppfNode::DetSlice {{ start, end }} => {{
-                if *start == *cursor {{
-                    *cursor = *end;
-                    true
-                }} else {{
-                    false
-                }}
+        let mut work = vec![sppf_id];
+        while let Some(id) = work.pop() {{
+            if id == NONE {{
+                return false;
             }}
-            SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }} => false,
-            SppfNode::NonTerm {{ first_family, .. }} => {{
-                let fam_id = *first_family;
-                if fam_id == NONE {{
-                    return false;
-                }}
-                let fam = sppf_families[fam_id as usize];
-                let prod = PRODS[fam.prod_id as usize];
-                let c_start = fam.children_start as usize;
-                let c_len = fam.children_len as usize;
-                for i in 0..c_len {{
-                    let child = sppf_children[c_start + i];
-                    if !scan_in_place_sppf(child, sppf, sppf_families, sppf_children, cursor) {{
+            match &sppf[id as usize] {{
+                SppfNode::DetSlice {{ start, end, .. }} => {{
+                    if *start == *cursor {{
+                        *cursor = *end;
+                    }} else {{
                         return false;
                     }}
                 }}
-                prod.node_kind.is_none() && prod.slots_len == 0
+                SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }} => return false,
+                SppfNode::NonTerm {{ first_family, .. }} => {{
+                    let fam_id = match chosen_fam {{
+                        Some(cf) if cf[id as usize] != NONE => cf[id as usize],
+                        _ => *first_family,
+                    }};
+                    if fam_id == NONE {{
+                        return false;
+                    }}
+                    let fam = sppf_families[fam_id as usize];
+                    let prod = PRODS[fam.prod_id as usize];
+                    if prod.node_kind.is_some() || prod.slots_len != 0 {{
+                        work.push(NONE);
+                    }}
+                    let c_start = fam.children_start as usize;
+                    let c_len = fam.children_len as usize;
+                    for i in (0..c_len).rev() {{
+                        work.push(sppf_children[c_start + i]);
+                    }}
+                }}
             }}
         }}
+        true
     }}
 
     #[allow(clippy::too_many_arguments)]
@@ -2149,104 +2430,102 @@ mod glr_rt {{
         sppf: &[SppfNode],
         sppf_families: &[SppfFamilyEntry],
         sppf_children: &[u32],
+        chosen_fam: Option<&[u32]>,
         in_place_end: u32,
         saved_tail: &[Edge],
         live_cursor: &mut u32,
         mark_stack: &mut Vec<u32>,
         builder: &mut TreeBuilder<'_>,
     ) {{
-        match &sppf[sppf_id as usize] {{
-            SppfNode::Token {{ tok_idx }} => {{
-                debug_assert_eq!(*live_cursor, in_place_end);
-                builder.push_token(*tok_idx, FieldId::{none_fld});
-            }}
-            SppfNode::Eps {{ eps_id, .. }} => {{
-                debug_assert_eq!(*live_cursor, in_place_end);
-                materialize_eps(*eps_id, mark_stack, builder);
-            }}
-            SppfNode::DetSlice {{ start, end }} => {{
-                let s = *start;
-                let e = *end;
-                if s < e {{
-                    if *live_cursor < in_place_end && s == *live_cursor && e <= in_place_end {{
-                        *live_cursor = e;
-                    }} else {{
+        // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
+        let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
+        let mut cur = Some(sppf_id);
+        loop {{
+            if let Some(id) = cur.take() {{
+                match &sppf[id as usize] {{
+                    SppfNode::Token {{ tok_idx, .. }} => {{
                         debug_assert_eq!(*live_cursor, in_place_end);
-                        debug_assert!(s >= in_place_end);
-                        let ts = (s - in_place_end) as usize;
-                        let te = (e - in_place_end) as usize;
-                        for &edge in &saved_tail[ts..te] {{
-                            builder.push_edge(edge);
+                        builder.push_token(*tok_idx, FieldId::{none_fld});
+                    }}
+                    SppfNode::Eps {{ eps_id, .. }} => {{
+                        debug_assert_eq!(*live_cursor, in_place_end);
+                        materialize_eps(*eps_id, mark_stack, builder);
+                    }}
+                    SppfNode::DetSlice {{ start, end, .. }} => {{
+                        let s = *start;
+                        let e = *end;
+                        if s < e {{
+                            if *live_cursor < in_place_end && s == *live_cursor && e <= in_place_end
+                            {{
+                                *live_cursor = e;
+                            }} else {{
+                                debug_assert_eq!(*live_cursor, in_place_end);
+                                debug_assert!(s >= in_place_end);
+                                let ts = (s - in_place_end) as usize;
+                                let te = (e - in_place_end) as usize;
+                                for &edge in &saved_tail[ts..te] {{
+                                    builder.push_edge(edge);
+                                }}
+                            }}
+                        }}
+                    }}
+                    SppfNode::NonTerm {{ first_family, .. }} => {{
+                        let fam_id = match chosen_fam {{
+                            Some(cf) if cf[id as usize] != NONE => cf[id as usize],
+                            _ => *first_family,
+                        }};
+                        if fam_id != NONE {{
+                            let fam = sppf_families[fam_id as usize];
+                            let lhs_mark = if *live_cursor < in_place_end {{
+                                *live_cursor
+                            }} else {{
+                                builder.mark()
+                            }};
+                            let mark_base = mark_stack.len();
+                            let c_start = fam.children_start as usize;
+                            let c_end = c_start + fam.children_len as usize;
+                            frames.push((fam.prod_id, lhs_mark, mark_base, c_start, c_end));
                         }}
                     }}
                 }}
             }}
-            SppfNode::NonTerm {{ first_family, .. }} => {{
-                let fam_id = *first_family;
-                if fam_id == NONE {{
-                    return;
+            let Some(top) = frames.last_mut() else {{
+                break;
+            }};
+            if top.3 < top.4 {{
+                let child = sppf_children[top.3];
+                top.3 += 1;
+                if PRODS[top.0 as usize].slots_len > 0 {{
+                    let cm = if *live_cursor < in_place_end {{
+                        *live_cursor
+                    }} else {{
+                        builder.mark()
+                    }};
+                    mark_stack.push(cm);
                 }}
-                let fam = sppf_families[fam_id as usize];
-                let prod = PRODS[fam.prod_id as usize];
-                let lhs_mark = if *live_cursor < in_place_end {{
-                    *live_cursor
-                }} else {{
-                    builder.mark()
-                }};
-                let c_start = fam.children_start as usize;
-                let c_len = fam.children_len as usize;
+                cur = Some(child);
+            }} else {{
+                let (prod_id, lhs_mark, mark_base, _, _) = frames.pop().unwrap();
+                let prod = PRODS[prod_id as usize];
                 if prod.slots_len == 0 {{
-                    for i in 0..c_len {{
-                        let child = sppf_children[c_start + i];
-                        materialize_sppf_hybrid(
-                            child,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            in_place_end,
-                            saved_tail,
-                            live_cursor,
-                            mark_stack,
-                            builder,
-                        );
-                    }}
                     if let Some(nk) = prod.node_kind {{
                         debug_assert_eq!(*live_cursor, in_place_end);
                         builder.wrap(lhs_mark, nk);
                     }}
                 }} else {{
-                    let base = mark_stack.len();
-                    for i in 0..c_len {{
-                        let cm = if *live_cursor < in_place_end {{
-                            *live_cursor
-                        }} else {{
-                            builder.mark()
-                        }};
-                        mark_stack.push(cm);
-                        let child = sppf_children[c_start + i];
-                        materialize_sppf_hybrid(
-                            child,
-                            sppf,
-                            sppf_families,
-                            sppf_children,
-                            in_place_end,
-                            saved_tail,
-                            live_cursor,
-                            mark_stack,
-                            builder,
-                        );
-                    }}
                     debug_assert_eq!(*live_cursor, in_place_end);
-                    apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
-                    mark_stack.truncate(base);
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[mark_base..], builder);
+                    mark_stack.truncate(mark_base);
                 }}
             }}
         }}
     }}
 
+    #[allow(clippy::too_many_arguments)]
     fn collapse_linear_chain_into_det(
         chain: &[(u32, u32, u32)],
         engine: &GlrEngine,
+        chosen_fam: Option<&[u32]>,
         builder: &mut TreeBuilder<'_>,
         stack: &mut Vec<DetFrame>,
         orig_pending_len: u32,
@@ -2265,6 +2544,7 @@ mod glr_rt {{
                 &engine.sppf,
                 &engine.sppf_families,
                 &engine.sppf_children,
+                chosen_fam,
                 &mut cursor,
             ) {{
                 break;
@@ -2290,6 +2570,7 @@ mod glr_rt {{
                 &engine.sppf,
                 &engine.sppf_families,
                 &engine.sppf_children,
+                chosen_fam,
                 in_place_end,
                 saved_tail,
                 &mut live_cursor,
@@ -2308,6 +2589,7 @@ mod glr_rt {{
     fn materialize_root_hybrid(
         root_sppf: u32,
         engine: &GlrEngine,
+        chosen_fam: Option<&[u32]>,
         builder: &mut TreeBuilder<'_>,
         saved_tail: &mut Vec<Edge>,
         mark_stack: &mut Vec<u32>,
@@ -2319,6 +2601,7 @@ mod glr_rt {{
             &engine.sppf,
             &engine.sppf_families,
             &engine.sppf_children,
+            chosen_fam,
             &mut cursor,
         );
         let in_place_end = cursor;
@@ -2334,6 +2617,7 @@ mod glr_rt {{
             &engine.sppf,
             &engine.sppf_families,
             &engine.sppf_children,
+            chosen_fam,
             in_place_end,
             saved_tail,
             &mut live_cursor,
@@ -2408,6 +2692,10 @@ mod glr_rt {{
         linear_chain: Vec<(u32, u32, u32)>,
         saved_tail: Vec<Edge>,
         mark_stack: Vec<u32>,
+        resolve_state: Vec<u8>,
+        chosen_fam: Vec<u32>,
+        resolve_stack: Vec<(u32, u32, usize)>,
+        winners: Vec<u32>,
     }}
 
     impl LocalGlrScratch {{
@@ -2419,6 +2707,10 @@ mod glr_rt {{
                 linear_chain: Vec::new(),
                 saved_tail: Vec::new(),
                 mark_stack: Vec::new(),
+                resolve_state: Vec::new(),
+                chosen_fam: Vec::new(),
+                resolve_stack: Vec::new(),
+                winners: Vec::new(),
             }})
         }}
     }}
@@ -2447,13 +2739,15 @@ mod glr_rt {{
         let orig_pending_len = builder.pending_len() as u32;
         let engine = &mut scratch.engine;
         engine.reset_from_det_stack(stack, orig_pending_len, col);
+        scratch.resolve_state.clear();
+        scratch.chosen_fam.clear();
         let mut cur_col = col;
         loop {{
             engine.process_reductions(*pos, cur_col, stack, orig_pending_len);
             if *pos >= len {{
                 if let Some(root_sppf) = engine.accepted_sppf {{
-                    if engine.any_ambiguous_family
-                        && let Some(err) = find_ambiguity(
+                    let chosen_opt = if engine.any_ambiguous_family {{
+                        match resolve_strict_sppf(
                             source,
                             builder.tokens(),
                             non_trivia,
@@ -2461,13 +2755,17 @@ mod glr_rt {{
                             &engine.sppf_families,
                             &engine.sppf_children,
                             root_sppf,
-                        )
-                    {{
-                        return LocalGlrStep::Failed(err);
-                    }}
+                        ) {{
+                            Ok(cf) => Some(cf),
+                            Err(err) => return LocalGlrStep::Failed(err),
+                        }}
+                    }} else {{
+                        None
+                    }};
                     materialize_root_hybrid(
                         root_sppf,
                         engine,
+                        chosen_opt.as_deref(),
                         builder,
                         &mut scratch.saved_tail,
                         &mut scratch.mark_stack,
@@ -2502,7 +2800,7 @@ mod glr_rt {{
             *pos += 1;
             cur_col = next_col;
 
-            if engine.frontier.len() == 1 && !engine.any_ambiguous_family {{
+            if engine.frontier.len() == 1 && (HAS_DISAMBIG || !engine.any_ambiguous_family) {{
                 let w = engine.frontier[0];
                 let w_state = engine.gss[w as usize].state;
                 let next_raw = action_raw(w_state, cur_col);
@@ -2512,20 +2810,42 @@ mod glr_rt {{
                     || ((next_tag == ACTION_REDUCE || next_tag == ACTION_UNIT)
                         && !col_has_multi(cur_col));
                 if can_resume_det && engine.extract_linear_chain(w, &mut scratch.linear_chain) {{
-                    collapse_linear_chain_into_det(
-                        &scratch.linear_chain,
-                        engine,
-                        builder,
-                        stack,
-                        orig_pending_len,
-                        &mut scratch.saved_tail,
-                        &mut scratch.mark_stack,
-                    );
-                    return LocalGlrStep::ResumedDet {{
-                        state: w_state,
-                        col: cur_col,
-                        raw: next_raw,
+                    let chain_resolved = if !engine.any_ambiguous_family {{
+                        true
+                    }} else {{
+                        resolve_strict_chain(
+                            &scratch.linear_chain,
+                            &engine.sppf,
+                            &engine.sppf_families,
+                            &engine.sppf_children,
+                            &mut scratch.resolve_state,
+                            &mut scratch.chosen_fam,
+                            &mut scratch.resolve_stack,
+                            &mut scratch.winners,
+                        )
                     }};
+                    if chain_resolved {{
+                        let cf_ref = if engine.any_ambiguous_family {{
+                            Some(scratch.chosen_fam.as_slice())
+                        }} else {{
+                            None
+                        }};
+                        collapse_linear_chain_into_det(
+                            &scratch.linear_chain,
+                            engine,
+                            cf_ref,
+                            builder,
+                            stack,
+                            orig_pending_len,
+                            &mut scratch.saved_tail,
+                            &mut scratch.mark_stack,
+                        );
+                        return LocalGlrStep::ResumedDet {{
+                            state: w_state,
+                            col: cur_col,
+                            raw: next_raw,
+                        }};
+                    }}
                 }}
             }}
 
@@ -2845,8 +3165,8 @@ mod glr_rt {{
         }}
 
         if let Some(root_sppf) = engine.accepted_sppf {{
-            if (HAS_AMBIGUOUS_EPS || engine.any_ambiguous_family)
-                && let Some(err) = find_ambiguity(
+            let chosen_opt = if HAS_AMBIGUOUS_EPS || engine.any_ambiguous_family {{
+                match resolve_strict_sppf(
                     source,
                     &tokens,
                     non_trivia,
@@ -2854,10 +3174,13 @@ mod glr_rt {{
                     &engine.sppf_families,
                     &engine.sppf_children,
                     root_sppf,
-                )
-            {{
-                return Err(err);
-            }}
+                ) {{
+                    Ok(cf) => Some(cf),
+                    Err(err) => return Err(err),
+                }}
+            }} else {{
+                None
+            }};
             let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
             let mut mark_stack = Vec::with_capacity(16);
             materialize_sppf_unambiguous(
@@ -2865,6 +3188,7 @@ mod glr_rt {{
                 &engine.sppf,
                 &engine.sppf_families,
                 &engine.sppf_children,
+                chosen_opt.as_deref(),
                 &mut mark_stack,
                 &mut builder,
             );
@@ -2933,7 +3257,7 @@ mod glr_rt {{
             if let Some(root_sppf) = engine.accepted_sppf {{
                 let maybe_ambig = HAS_AMBIGUOUS_EPS || engine.any_ambiguous_family;
                 if maybe_ambig {{
-                    if let Some(err) = find_ambiguity(
+                    if let Err(err) = resolve_strict_sppf(
                         source,
                         &tokens,
                         non_trivia,

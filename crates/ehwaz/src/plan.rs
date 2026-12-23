@@ -1,6 +1,6 @@
 use crate::arena::{Arena, DecisionId, FieldId, NodeKindId, OpRuleId, RuleId, TermId};
 use crate::diagnostic::Diagnostics;
-use crate::hir::{Hir, TokenChannel};
+use crate::hir::{ExtentDir, Hir, TokenChannel};
 use crate::schema::{Schema, TreePlan, TreeRecipe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,6 +472,21 @@ pub struct GlrEpsNode {
     pub families_len: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlrProdExtent {
+    pub slot: u16,
+    pub dir: ExtentDir,
+    pub field: FieldId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlrEpsResolution {
+    /// Unique winning acyclic family offset (`0..node.families_len`).
+    Unique(u16),
+    /// Residual tie or cycle in the selected epsilon forest.
+    Ambiguous,
+}
+
 #[derive(Debug, Clone)]
 pub struct GlrPlan {
     pub start_rule: RuleId,
@@ -484,6 +499,10 @@ pub struct GlrPlan {
     pub nt_rules: Vec<Option<RuleId>>,
     pub nt_names: Vec<String>,
     pub productions: Vec<LrProduction>,
+    /// Node-local disambiguation rank per production (`-1` = `@avoid`, `0` = unmarked, `+1` = `@prefer`).
+    pub prod_rank: Vec<i8>,
+    /// Optional shared-field extent tie-break per production (`@longest(field)` / `@shortest(field)`).
+    pub prod_extent: Vec<Option<GlrProdExtent>>,
     pub rn_reductions: Vec<GlrRnReduction>,
     /// Flat row-major `[state * num_terminals + term_idx]`.
     pub action: Vec<u32>,
@@ -495,6 +514,14 @@ pub struct GlrPlan {
     pub eps_nodes: Vec<GlrEpsNode>,
     pub eps_families: Vec<GlrEpsFamily>,
     pub eps_child_pool: Vec<u32>,
+    /// Static resolution for each epsilon node (`Unique(rel_idx)` or `Ambiguous`).
+    pub eps_resolution: Vec<GlrEpsResolution>,
+    /// Preference-aware acyclic family offset (`0..families_len`) for `materialize_eps`.
+    pub eps_recovery_choice: Vec<u16>,
+    /// True iff any production carries `@prefer`, `@avoid`, `@longest(...)`, or `@shortest(...)`.
+    pub has_disambig: bool,
+    /// True iff any epsilon node remains unresolved (`GlrEpsResolution::Ambiguous`).
+    pub has_unresolved_eps: bool,
     pub eps_tail_pool: Vec<u32>,
     pub state_contexts: Vec<Vec<RuleId>>,
 }

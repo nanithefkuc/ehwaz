@@ -90,6 +90,16 @@ type StepState = Vec<StepItem>;
 pub fn analyze_ll(hir: &Hir, facts: &GrammarFacts, max_k: u8) -> Result<LlAnalysis, Diagnostics> {
     let mut diags = Diagnostics::new();
 
+    for span in hir.collect_reachable_disambig_spans(|rid| facts.is_reachable(rid)) {
+        diags.push(
+            Diagnostic::error(
+                "E_ENGINE_UNSUPPORTED_FEATURE",
+                "GLR disambiguation annotations (`@prefer`, `@avoid`, `@longest`, `@shortest`) are not supported by the `ll` engine",
+            )
+            .with_label(span, "unsupported outside `--engine glr`"),
+        );
+    }
+
     for (rid, rule) in hir.rules.iter() {
         if facts.is_reachable(rid) {
             if !facts.is_productive(rid) {

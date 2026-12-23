@@ -5,8 +5,8 @@ use crate::arena::RuleId;
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::Hir;
 use crate::plan::{
-    GLR_ACTION_ERROR, GLR_ACTION_PAYLOAD_MASK, GlrAction, GlrEpsFamily, GlrEpsNode, GlrPlan,
-    GlrRnReduction, LrProduction, encode_glr_action,
+    GLR_ACTION_ERROR, GLR_ACTION_PAYLOAD_MASK, GlrAction, GlrEpsFamily, GlrEpsNode,
+    GlrEpsResolution, GlrPlan, GlrProdExtent, GlrRnReduction, LrProduction, encode_glr_action,
 };
 use crate::schema::TreePlan;
 
@@ -181,6 +181,26 @@ pub(super) fn build_glr_plan_from_bnf(
         })
         .collect();
 
+    let prod_rank: Vec<i8> = grammar.productions.iter().map(|p| p.rank).collect();
+    let prod_extent: Vec<Option<GlrProdExtent>> = grammar
+        .productions
+        .iter()
+        .map(|p| {
+            p.extent
+                .map(|(slot, dir, field)| GlrProdExtent { slot, dir, field })
+        })
+        .collect();
+    let has_disambig = prod_rank.iter().any(|&r| r != 0) || prod_extent.iter().any(Option::is_some);
+    let (eps_resolution, eps_recovery_choice) = resolve_eps_tables(
+        &eps.eps_nodes,
+        &eps.eps_families,
+        &eps.eps_child_pool,
+        &prod_rank,
+    );
+    let has_unresolved_eps = eps_resolution
+        .iter()
+        .any(|r| matches!(r, GlrEpsResolution::Ambiguous));
+
     Ok(GlrPlan {
         start_rule: hir.start_rule,
         start_node_kind: trees.rule_node_kind(hir.start_rule),
@@ -191,6 +211,8 @@ pub(super) fn build_glr_plan_from_bnf(
         nt_rules,
         nt_names,
         productions,
+        prod_rank,
+        prod_extent,
         rn_reductions,
         action,
         conflict_ranges,
@@ -200,9 +222,176 @@ pub(super) fn build_glr_plan_from_bnf(
         eps_nodes: eps.eps_nodes,
         eps_families: eps.eps_families,
         eps_child_pool: eps.eps_child_pool,
+        eps_resolution,
+        eps_recovery_choice,
+        has_disambig,
+        has_unresolved_eps,
         eps_tail_pool,
         state_contexts,
     })
+}
+
+/// Precompute static strict epsilon resolution (with visiting/visited cycle detection)
+/// and preference-aware finite recovery family indices for every nullable nonterminal.
+fn resolve_eps_tables(
+    eps_nodes: &[GlrEpsNode],
+    eps_families: &[GlrEpsFamily],
+    eps_child_pool: &[u32],
+    prod_rank: &[i8],
+) -> (Vec<GlrEpsResolution>, Vec<u16>) {
+    let n = eps_nodes.len();
+    let mut local_winner: Vec<Option<u16>> = vec![None; n];
+    let mut max_ranks: Vec<i8> = vec![i8::MIN; n];
+
+    for (e_idx, node) in eps_nodes.iter().enumerate() {
+        let len = node.families_len as usize;
+        if len == 0 {
+            continue;
+        }
+        let start = node.families_start as usize;
+        let mut best_r = i8::MIN;
+        for rel in 0..len {
+            let r = prod_rank[eps_families[start + rel].prod_id as usize];
+            if r > best_r {
+                best_r = r;
+            }
+        }
+        max_ranks[e_idx] = best_r;
+        let mut winner = None;
+        let mut count = 0usize;
+        for rel in 0..len {
+            let r = prod_rank[eps_families[start + rel].prod_id as usize];
+            if r == best_r {
+                winner = Some(rel as u16);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            local_winner[e_idx] = winner;
+        }
+    }
+
+    // DFS with visiting/visited cycle detection on the selected epsilon graph.
+    // state: 0 = unvisited, 1 = visiting, 2 = resolved unique acyclic, 3 = ambiguous/cyclic.
+    let mut state = vec![0u8; n];
+    fn dfs_eps(
+        e: usize,
+        eps_nodes: &[GlrEpsNode],
+        eps_families: &[GlrEpsFamily],
+        eps_child_pool: &[u32],
+        local_winner: &[Option<u16>],
+        state: &mut [u8],
+    ) -> bool {
+        match state[e] {
+            2 => return true,
+            1 | 3 => return false,
+            _ => {}
+        }
+        let Some(rel) = local_winner[e] else {
+            state[e] = 3;
+            return false;
+        };
+        state[e] = 1;
+        let fam = &eps_families[eps_nodes[e].families_start as usize + rel as usize];
+        let cs = fam.children_start as usize;
+        let ce = cs + fam.children_len as usize;
+        for &child_eps in &eps_child_pool[cs..ce] {
+            if !dfs_eps(
+                child_eps as usize,
+                eps_nodes,
+                eps_families,
+                eps_child_pool,
+                local_winner,
+                state,
+            ) {
+                state[e] = 3;
+                return false;
+            }
+        }
+        state[e] = 2;
+        true
+    }
+
+    let mut eps_resolution = Vec::with_capacity(n);
+    for e in 0..n {
+        if dfs_eps(
+            e,
+            eps_nodes,
+            eps_families,
+            eps_child_pool,
+            &local_winner,
+            &mut state,
+        ) {
+            eps_resolution.push(GlrEpsResolution::Unique(
+                local_winner[e].expect("resolved epsilon node has winner"),
+            ));
+        } else {
+            eps_resolution.push(GlrEpsResolution::Ambiguous);
+        }
+    }
+
+    // Preference-aware finite recovery choice for `materialize_eps`:
+    // Pass 1 relaxes only max-rank families; Pass 2 falls back to all families for nodes
+    // whose preferred families are all cyclic.
+    let mut best: Vec<Option<(u32, u32, u16)>> = vec![None; n];
+    for pass in 0..2 {
+        loop {
+            let mut changed = false;
+            for (e_idx, node) in eps_nodes.iter().enumerate() {
+                if pass == 1 && best[e_idx].is_some() {
+                    continue;
+                }
+                let start = node.families_start as usize;
+                let len = node.families_len as usize;
+                for rel in 0..len {
+                    let fam = &eps_families[start + rel];
+                    if pass == 0 && prod_rank[fam.prod_id as usize] != max_ranks[e_idx] {
+                        continue;
+                    }
+                    let cs = fam.children_start as usize;
+                    let ce = cs + fam.children_len as usize;
+                    let mut max_ch = 0u32;
+                    let mut ready = true;
+                    for &c in &eps_child_pool[cs..ce] {
+                        if let Some((ch, _, _)) = best[c as usize] {
+                            max_ch = max_ch.max(ch);
+                        } else {
+                            ready = false;
+                            break;
+                        }
+                    }
+                    if !ready {
+                        continue;
+                    }
+                    let cand = (max_ch.saturating_add(1), fam.prod_id, rel as u16);
+                    let better = match best[e_idx] {
+                        None => true,
+                        Some((cur_h, cur_p, _)) => {
+                            cand.0 < cur_h || (cand.0 == cur_h && cand.1 < cur_p)
+                        }
+                    };
+                    if better {
+                        best[e_idx] = Some(cand);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    let eps_recovery_choice: Vec<u16> = best
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| match eps_resolution[i] {
+            GlrEpsResolution::Unique(rel) => rel,
+            GlrEpsResolution::Ambiguous => b.map_or(0, |(_, _, rel)| rel),
+        })
+        .collect();
+
+    (eps_resolution, eps_recovery_choice)
 }
 
 fn is_all_nullable(syms: &[Sym], nullable: &FixedBitSet) -> bool {

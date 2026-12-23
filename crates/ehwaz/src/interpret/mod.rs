@@ -514,6 +514,7 @@ start entry = ("a" "b") | ("a" "c") | "d"?
             name: "entry".to_string(),
             visibility: crate::hir::RuleVisibility::Normal,
             body: crate::hir::RuleBody::Ebnf(dummy_expr),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: crate::span::Span::dummy(),
         });
         hir.start_rule = r_start;
@@ -617,6 +618,7 @@ start entry = ("a" "b") | ("a" "c") | "d"?
             name: "entry".to_string(),
             visibility: crate::hir::RuleVisibility::Normal,
             body: crate::hir::RuleBody::Ebnf(e),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: crate::span::Span::dummy(),
         });
         hir.start_rule = r_start;

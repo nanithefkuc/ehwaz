@@ -107,6 +107,19 @@ impl<'a> PackratBuilder<'a> {
             ));
         }
 
+        for span in self
+            .hir
+            .collect_reachable_disambig_spans(|rid| self.facts.is_reachable(rid))
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    "E_ENGINE_UNSUPPORTED_FEATURE",
+                    "GLR disambiguation annotations (`@prefer`, `@avoid`, `@longest`, `@shortest`) are not supported by the `packrat` engine",
+                )
+                .with_label(span, "unsupported outside `--engine glr`"),
+            );
+        }
+
         for (rid, rule) in self.hir.rules.iter() {
             if self.facts.is_reachable(rid) {
                 if !self.facts.is_productive(rid) {

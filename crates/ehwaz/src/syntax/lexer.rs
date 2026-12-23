@@ -21,6 +21,7 @@ pub enum TokenKind {
     Amp,
     Bang,
     Tilde,
+    At,
     LParen,
     RParen,
     Comma,
@@ -49,6 +50,7 @@ impl TokenKind {
             TokenKind::Amp => "`&`",
             TokenKind::Bang => "`!`",
             TokenKind::Tilde => "`~`",
+            TokenKind::At => "`@`",
             TokenKind::LParen => "`(`",
             TokenKind::RParen => "`)`",
             TokenKind::Comma => "`,`",
@@ -183,6 +185,7 @@ impl<'a> Lexer<'a> {
                 b'&' => self.lex_punct(TokenKind::Amp),
                 b'!' => self.lex_punct(TokenKind::Bang),
                 b'~' => self.lex_punct(TokenKind::Tilde),
+                b'@' => self.lex_punct(TokenKind::At),
                 b'(' => self.lex_punct(TokenKind::LParen),
                 b')' => self.lex_punct(TokenKind::RParen),
                 b',' => self.lex_punct(TokenKind::Comma),
@@ -676,7 +679,7 @@ mod tests {
             r"/escape_eof\",
             "/[unclosed_class",
             "-",
-            "@",
+            "$",
             "99999999999999999",
         ] {
             let err = lex(f(), bad).expect_err(&format!("expected lex error for: {bad}"));
@@ -686,7 +689,7 @@ mod tests {
 
     #[test]
     fn lex_all_punctuation_and_contextual_keywords() {
-        let src = "-> = | > < : ? * + ( ) , . { } ; use skip trivia fragment start inline prefix postfix left right nonassoc";
+        let src = "-> = | > < : ? * + @ ( ) , . { } ; use skip trivia fragment start inline prefix postfix left right nonassoc";
         let out = lex(f(), src).expect("should lex");
         assert_eq!(
             out.tokens.iter().map(|t| &t.kind).collect::<Vec<_>>(),
@@ -700,6 +703,7 @@ mod tests {
                 &TokenKind::Question,
                 &TokenKind::Star,
                 &TokenKind::Plus,
+                &TokenKind::At,
                 &TokenKind::LParen,
                 &TokenKind::RParen,
                 &TokenKind::Comma,

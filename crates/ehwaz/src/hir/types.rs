@@ -163,12 +163,46 @@ pub enum RuleVisibility {
     Inline,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtentDir {
+    Longest,
+    Shortest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmDisambig {
+    /// `-1` for `@avoid`, `0` for unmarked, `+1` for `@prefer`.
+    pub rank: i8,
+    /// Optional shared-field extent tie-break (`@longest(field)` / `@shortest(field)`).
+    pub extent: Option<(ExtentDir, FieldId)>,
+    pub span: Span,
+}
+
+impl Default for ArmDisambig {
+    fn default() -> Self {
+        Self {
+            rank: 0,
+            extent: None,
+            span: Span::dummy(),
+        }
+    }
+}
+
+impl ArmDisambig {
+    pub fn is_empty(&self) -> bool {
+        self.rank == 0 && self.extent.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub id: RuleId,
     pub name: String,
     pub visibility: RuleVisibility,
     pub body: RuleBody,
+    /// Preserved arm disambiguation for single-arm untagged rules whose `Alt` wrapper
+    /// is unwrapped during HIR lowering.
+    pub single_arm_disambig: ArmDisambig,
     pub span: Span,
 }
 
@@ -209,6 +243,7 @@ pub enum ExprKind {
 pub struct AltArm {
     pub expr: ExprId,
     pub variant: Option<String>,
+    pub disambig: ArmDisambig,
     pub span: Span,
 }
 
@@ -245,6 +280,7 @@ pub struct OpArm {
     pub variant: Option<String>,
     pub form: OpForm,
     pub raw_expr: ExprId,
+    pub disambig: ArmDisambig,
     pub span: Span,
 }
 
@@ -318,5 +354,50 @@ impl Hir {
             return id;
         }
         self.fields.alloc(name.to_string())
+    }
+
+    pub fn collect_reachable_disambig_spans<F: Fn(RuleId) -> bool>(
+        &self,
+        is_reachable: F,
+    ) -> Vec<Span> {
+        let mut spans = Vec::new();
+        for (rid, rule) in self.rules.iter() {
+            if !is_reachable(rid) {
+                continue;
+            }
+            if !rule.single_arm_disambig.is_empty() {
+                spans.push(rule.single_arm_disambig.span);
+            }
+            match rule.body {
+                RuleBody::Ebnf(expr_id) => {
+                    if let Some(expr) = self.exprs.get(expr_id)
+                        && let ExprKind::Alt(arms) = &expr.kind
+                    {
+                        for arm in arms {
+                            if !arm.disambig.is_empty() {
+                                spans.push(arm.disambig.span);
+                            }
+                        }
+                    }
+                }
+                RuleBody::Operators(op_id) => {
+                    if let Some(op_rule) = self.op_rules.get(op_id) {
+                        for atom in &op_rule.atoms {
+                            if !atom.disambig.is_empty() {
+                                spans.push(atom.disambig.span);
+                            }
+                        }
+                        for tier in &op_rule.tiers {
+                            for arm in &tier.arms {
+                                if !arm.disambig.is_empty() {
+                                    spans.push(arm.disambig.span);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        spans
     }
 }

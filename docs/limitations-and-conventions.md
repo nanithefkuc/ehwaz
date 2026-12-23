@@ -60,7 +60,7 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 - **IELR(1)**:
   - Splits inadequate LR(0) states to accept all LR(1) grammars, but still uses 1-token lookahead; non-LR(1) ambiguities and unbounded lookahead constructs fail with `E_LR_CONFLICT`.
 - **RNGLR**:
-  - Compiles arbitrary context-free grammars over IELR(1) tables, but rejects multi-derivation ambiguous inputs strictly at runtime with `E_PARSE_AMBIGUOUS` (disambiguation predicates and custom ambiguity forests are not exposed in strict mode).
+  - Compiles arbitrary context-free grammars over IELR(1) tables and supports declarative node-local SPPF disambiguation (`@prefer`, `@avoid`) and shared-field extent tie-breaking (`@longest(field)`, `@shortest(field)`), while rejecting unresolved ties or cycles strictly at runtime with `E_PARSE_AMBIGUOUS` (custom ambiguity forests are not exposed in strict mode; disambiguation annotations emit `E_ENGINE_UNSUPPORTED_FEATURE` on non-GLR engines).
   - Error recovery skips offending tokens and falls back deterministically (`compute_best_families`) without full panic-mode stack search.
 - **Packrat + Pratt**:
   - Direct and mutual left recursion outside `>` precedence tiers is rejected (`E_PACKRAT_LEFT_RECURSION`).

@@ -787,11 +787,13 @@ mod tests {
                 AltArm {
                     expr: e_int,
                     variant: None,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
                 AltArm {
                     expr: e_ident_atom,
                     variant: None,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
             ]),
@@ -873,6 +875,7 @@ mod tests {
             name: "atom".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Ebnf(e_atom),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.rules.alloc(Rule {
@@ -880,6 +883,7 @@ mod tests {
             name: "comma_items".to_string(),
             visibility: RuleVisibility::Inline,
             body: RuleBody::Ebnf(e_plus),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.rules.alloc(Rule {
@@ -887,6 +891,7 @@ mod tests {
             name: "stmt".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Ebnf(e_stmt),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = stmt_id;
@@ -1117,16 +1122,19 @@ mod tests {
                 AltArm {
                     expr: e_arm_ret,
                     variant: Some("Return".to_string()),
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
                 AltArm {
                     expr: e_arm_assign,
                     variant: None,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
                 AltArm {
                     expr: e_arm_pass,
                     variant: Some("Pass".to_string()),
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
             ]),
@@ -1137,6 +1145,7 @@ mod tests {
             name: "assign".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Ebnf(e_assign),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.rules.alloc(Rule {
@@ -1144,6 +1153,7 @@ mod tests {
             name: "stmt".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Ebnf(e_stmt),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = stmt_id;
@@ -1335,11 +1345,13 @@ mod tests {
                 AltArm {
                     expr: e_int,
                     variant: Some("Int".to_string()),
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
                 AltArm {
                     expr: e_group,
                     variant: None,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
             ],
@@ -1354,6 +1366,7 @@ mod tests {
                                 suffix: e_bang,
                             },
                             raw_expr: e_bang,
+                            disambig: crate::hir::ArmDisambig::default(),
                             span: Span::dummy(),
                         },
                         OpArm {
@@ -1363,6 +1376,7 @@ mod tests {
                                 suffix: e_index_suffix,
                             },
                             raw_expr: e_index_suffix,
+                            disambig: crate::hir::ArmDisambig::default(),
                             span: Span::dummy(),
                         },
                     ],
@@ -1378,6 +1392,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: e_caret,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1391,6 +1406,7 @@ mod tests {
                             operand_field: f_operand,
                         },
                         raw_expr: e_minus,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1405,6 +1421,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: e_plus,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1419,6 +1436,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: e_eqeq,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1435,6 +1453,7 @@ mod tests {
                             rhs_field: f_alt,
                         },
                         raw_expr: e_qmark,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1447,6 +1466,7 @@ mod tests {
             name: "expr".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Operators(op_id),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = expr_id;
@@ -1740,6 +1760,7 @@ mod tests {
             atoms: vec![AltArm {
                 expr: e_int,
                 variant: None,
+                disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             }],
             tiers: vec![
@@ -1752,6 +1773,7 @@ mod tests {
                             operand_field: f_op,
                         },
                         raw_expr: e_minus,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1766,6 +1788,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: e_plus,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     }],
                     span: Span::dummy(),
@@ -1778,6 +1801,7 @@ mod tests {
             name: "expr".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Operators(op_id),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = expr_id;
@@ -1865,6 +1889,7 @@ mod tests {
             name: "start".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Ebnf(e_rep),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = r0;
@@ -1896,6 +1921,7 @@ mod tests {
             atoms: vec![AltArm {
                 expr: e_int,
                 variant: None,
+                disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             }],
             tiers: vec![OpTier {
@@ -1907,6 +1933,7 @@ mod tests {
                         operand_field: f_op,
                     },
                     raw_expr: e_minus,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 }],
                 span: Span::dummy(),
@@ -1917,6 +1944,7 @@ mod tests {
             name: "expr".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Operators(op_id),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = expr_id;
@@ -1996,11 +2024,13 @@ mod tests {
                 AltArm {
                     expr: e_lt,
                     variant: None,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
                 AltArm {
                     expr: e_le,
                     variant: None,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 },
             ]),
@@ -2022,6 +2052,7 @@ mod tests {
             atoms: vec![AltArm {
                 expr: e_atom_a,
                 variant: None,
+                disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             }],
             tiers: vec![OpTier {
@@ -2035,6 +2066,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: e_cmp_alt,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     },
                     OpArm {
@@ -2045,6 +2077,7 @@ mod tests {
                             rhs_field: f_rhs,
                         },
                         raw_expr: e_is_op,
+                        disambig: crate::hir::ArmDisambig::default(),
                         span: Span::dummy(),
                     },
                 ],
@@ -2057,6 +2090,7 @@ mod tests {
             name: "list".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Ebnf(e_list),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.rules.alloc(Rule {
@@ -2064,6 +2098,7 @@ mod tests {
             name: "expr".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Operators(op_id),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = expr_id;
@@ -2236,6 +2271,7 @@ mod tests {
             atoms: vec![AltArm {
                 expr: e_tok,
                 variant: None,
+                disambig: crate::hir::ArmDisambig::default(),
                 span: Span::dummy(),
             }],
             tiers: vec![OpTier {
@@ -2247,6 +2283,7 @@ mod tests {
                         suffix: e_tok,
                     },
                     raw_expr: e_tok,
+                    disambig: crate::hir::ArmDisambig::default(),
                     span: Span::dummy(),
                 }],
                 span: Span::dummy(),
@@ -2257,6 +2294,7 @@ mod tests {
             name: "expr".to_string(),
             visibility: RuleVisibility::Normal,
             body: RuleBody::Operators(op_id),
+            single_arm_disambig: crate::hir::ArmDisambig::default(),
             span: Span::dummy(),
         });
         hir.start_rule = r0;

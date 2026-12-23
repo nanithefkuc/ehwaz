@@ -339,6 +339,23 @@ Within an enum rule, each arm becomes either:
 - **Delegating variant (zero-wrapper)**: When the arm's entire body is a bare reference to a single non-inline rule (`let_stmt -> Let`), no extra wrapper CST node is emitted—the CST node has `LetStmt`'s own `NodeKind`, and the enum's `.kind()` dispatches directly to `StmtKind::Let(LetStmt)`. Two variants in the same enum cannot delegate to the same target rule (`E_SCHEMA_DUP_DELEGATE`).
 - **Inline variant**: Any other arm (e.g., `value:expr ";" -> ExprStmt` or `val:UINT -> Int`) allocates a dedicated CST `NodeKind` named `<RulePascal><VariantPascal>` (e.g. `StmtExprStmt`, `ExprInt`) and a wrapper struct of the same name.
 
+### Declarative GLR Disambiguation (`@prefer`, `@avoid`, `@longest`, `@shortest`)
+
+Top-level rule arms (including single-arm rules and `>` precedence tier arms) may carry optional GLR SPPF disambiguation annotations after any `-> Variant`:
+
+```ehwaz
+stmt = "if" "(" cond:expr ")" then_body:stmt "else" else_body:stmt -> IfElse @longest(then_body)
+     | "if" "(" cond:expr ")" then_body:stmt                       -> IfOnly @longest(then_body)
+
+block_item = decl_spec_typedef init_decl ";" -> TypedefDecl @prefer
+           | stmt                            -> Stmt
+```
+
+- **Priority rank**: `@prefer` (`+1`) and `@avoid` (`-1`, default `0`) filter competing packed families strictly **node-locally** at each ambiguous SPPF node (`@prefer` on a child rule does not leak upward into an unannotated parent).
+- **Extent tie-breaking**: `@longest(field)` and `@shortest(field)` break ties among rank-tied competing families when every rank-tied survivor specifies the same `(direction, field_name)` and captures that field from the same left token offset. The named field must bind a **single direct RHS slot** on that arm (`E_DISAMBIG_FIELD`).
+- **Recognition preservation & strictness**: Disambiguation never rejects a parse when only one derivation exists; remaining unresolved ties or cycles still fail strictly with `E_PARSE_AMBIGUOUS`.
+- **Engine gating**: Reachable disambiguation annotations are supported exclusively by `--engine glr`; compiling them under `ll`, `lalr`, `ielr`, or `packrat` emits `E_ENGINE_UNSUPPORTED_FEATURE`.
+
 ---
 
 ## 7. Operator Precedence Rules (`>`)

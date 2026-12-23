@@ -219,10 +219,26 @@ pub enum RuleBody {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtentDir {
+    Longest,
+    Shortest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArmDisambigAst {
+    /// `Some((1, span))` for `@prefer`, `Some((-1, span))` for `@avoid`.
+    pub rank: Option<(i8, Span)>,
+    /// `Some((dir, field_ident, span))` for `@longest(field)` / `@shortest(field)`.
+    pub extent: Option<(ExtentDir, Ident, Span)>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct Arm {
     pub expr: SurfaceExpr,
     pub variant: Option<Ident>,
+    pub disambig: Option<ArmDisambigAst>,
     pub span: Span,
 }
 

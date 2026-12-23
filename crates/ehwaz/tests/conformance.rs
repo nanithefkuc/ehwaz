@@ -2577,3 +2577,374 @@ def formatting(x: float, tag: str) -> tuple[str, object]:
     driver.push_str("    println!(\"ok\");\n}\n");
     assert_eq!(compile_and_run_rust(&py_rs, &driver).trim(), "ok");
 }
+
+#[test]
+fn conformance_glr_disambiguation_and_hybrid_collapse() {
+    let provider = MemorySourceProvider::new();
+
+    // 1. Dangling else (`@longest(then_body)`), C-like block_item (`@prefer` on Decl vs ExprStmt),
+    //    binary-vs-cast (`@prefer` on binary op over cast), plus multi-statement hybrid collapse!
+    let grammar = r#"
+use std.ascii.IDENT
+use std.ws.WHITESPACE
+
+skip WHITESPACE
+
+start program = items:item*
+
+item = decl ";"     -> DeclItem @prefer
+     | stmt         -> StmtItem
+
+decl = ty:IDENT "*"? name:IDENT
+
+stmt = "if" "(" cond:expr ")" then_body:stmt "else" else_body:stmt -> IfElse @longest(then_body)
+     | "if" "(" cond:expr ")" then_body:stmt                       -> IfOnly @longest(then_body)
+     | "{" body:item* "}"                                          -> Block
+     | expr ";"                                                    -> ExprStmt
+
+expr = name:IDENT                   -> Var
+     | "(" inner:expr ")"           -> Group
+     > prefix
+       "-" operand:expr             -> Neg
+     | "*" operand:expr             -> Deref
+     | "(" ty:IDENT ")" operand:expr -> Cast @avoid
+     > left
+       lhs:expr "*" rhs:expr        -> Mul @prefer
+     > left
+       lhs:expr "-" rhs:expr        -> Sub @prefer
+"#;
+
+    // Formatting idempotency with `@prefer`, `@avoid`, `@longest(field)`
+    let fmt1 = format_source(grammar, 100).expect("format GLR disambig grammar");
+    let fmt2 = format_source(&fmt1, 100).expect("re-format GLR disambig grammar");
+    assert_eq!(fmt1, fmt2, "GLR disambig formatting must be idempotent");
+
+    // Non-GLR engines must reject reachable disambiguation annotations with
+    // E_ENGINE_UNSUPPORTED_FEATURE (council C8 / 8A).
+    for engine in [
+        EngineKind::Ll,
+        EngineKind::Lalr,
+        EngineKind::Ielr,
+        EngineKind::Packrat,
+    ] {
+        let (_, diags) = compile_source("c_mini", "c_mini.ehwaz", grammar, engine, &provider)
+            .expect_err(&format!(
+                "engine {engine:?} must reject GLR disambiguation annotations"
+            ));
+        assert!(
+            diags
+                .errors()
+                .any(|d| d.code == "E_ENGINE_UNSUPPORTED_FEATURE"),
+            "engine {engine:?} missing E_ENGINE_UNSUPPORTED_FEATURE; got: {:?}",
+            diags.errors().map(|d| d.code).collect::<Vec<_>>()
+        );
+    }
+
+    let glr = compile_source(
+        "c_mini",
+        "c_mini.ehwaz",
+        grammar,
+        EngineKind::Glr,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| panic!("GLR compile failed:\n{}", d.render_human(&sm, false)));
+
+    let samples = [
+        // Dangling else: `@longest(then_body)` attaches `else` to INNER `if` (making outer `then_body` longer)!
+        "if (a) if (b) x; else y;",
+        // C declaration vs multiplication: `@prefer` on DeclItem wins for `T * x;`
+        "T * x;",
+        // Cast vs binary subtraction: `(a) - b` chooses Sub (`@prefer`) over Cast (`@avoid`)
+        "(a) - b;",
+        // Unambiguous cast `(T) x;` still parses as Cast (recognition-preserving!)
+        "(T) x;",
+        // Multi-statement sequence exercising hybrid collapse back to DetFrame between ambiguities
+        "T * x; if (a) if (b) (c) - d; else y; { (T) x; if (q) z; }",
+    ];
+
+    let mut expected = Vec::new();
+    for s in &samples {
+        let tree =
+            parse_source(&glr, s).unwrap_or_else(|e| panic!("GLR interp failed on `{s}`: {e}"));
+        expected.push(format_sexpr(&tree, &glr.hir, &glr.schema));
+    }
+    // Verify dangling else attached `else` to inner `if`: outer is `IfOnly`, inner is `IfElse`.
+    assert!(
+        expected[0].starts_with("(Program items=(StmtIfOnly"),
+        "expected outer IfOnly for dangling else, got: {}",
+        expected[0]
+    );
+    assert!(
+        expected[0].contains("(StmtIfElse"),
+        "expected inner IfElse for dangling else, got: {}",
+        expected[0]
+    );
+    // Verify `T * x;` resolved to DeclItem and `(a) - b;` resolved to ExprSub.
+    assert!(expected[1].contains("ItemDeclItem"), "got: {}", expected[1]);
+    assert!(expected[2].contains("ExprSub"), "got: {}", expected[2]);
+    assert!(expected[3].contains("ExprCast"), "got: {}", expected[3]);
+
+    let glr_rs = emit_rust(&glr).expect("emit Rust for c_mini GLR");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (s, exp) in samples.iter().zip(expected.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"gen GLR accepts disambiguated\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(s),
+            e = rust_escape(exp),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&glr_rs, &driver).trim(), "ok");
+
+    // 2. Council 6A non-leakage + strict tie rejection + downstream syntax error precedence (C4):
+    //    `a`'s `@prefer` MUST NOT leak into unannotated parent `root`; tied `"x"` fails with
+    //    E_PARSE_AMBIGUOUS, while `"x !"` fails with E_PARSE_UNEXPECTED (not E_PARSE_AMBIGUOUS)!
+    let non_leak = r#"
+skip /[ \t]+/
+start root = a "y" | b "y"
+a = "x" @prefer | "z"
+b = "x"
+"#;
+    let glr_nl = compile_source("nl", "nl.ehwaz", non_leak, EngineKind::Glr, &provider)
+        .expect("non_leak compiles");
+    let err_tie = parse_source(&glr_nl, "x y").expect_err("equal-rank parent tie must fail");
+    assert_eq!(err_tie.code, "E_PARSE_AMBIGUOUS");
+    let err_syn = parse_source(&glr_nl, "x z").expect_err("downstream syntax error must win");
+    assert_eq!(err_syn.code, "E_PARSE_UNEXPECTED");
+
+    let nl_rs = emit_rust(&glr_nl).expect("emit Rust for non_leak");
+    let nl_driver = r#"
+fn main() {
+    assert_eq!(parser::parse("x y").unwrap_err().code, "E_PARSE_AMBIGUOUS");
+    assert_eq!(parser::parse("x z").unwrap_err().code, "E_PARSE_UNEXPECTED");
+    println!("ok");
+}
+"#;
+    assert_eq!(compile_and_run_rust(&nl_rs, nl_driver).trim(), "ok");
+
+    // 3. Static epsilon disambiguation + cycle rejection in strict mode + finite fallback in recovery!
+    let eps_grammar = r#"
+start s = e "x"
+e = a @prefer | b
+a = ()
+b = ()
+"#;
+    let glr_eps = compile_source("eps", "eps.ehwaz", eps_grammar, EngineKind::Glr, &provider)
+        .expect("eps compiles");
+    let t_eps = parse_source(&glr_eps, "x").expect("resolved epsilon parses strictly");
+    let eps_sexpr = format_sexpr(&t_eps, &glr_eps.hir, &glr_eps.schema);
+    assert!(
+        eps_sexpr.contains("(A)"),
+        "expected preferred A, got {eps_sexpr}"
+    );
+    let eps_rs = emit_rust(&glr_eps).expect("emit Rust for eps");
+    let eps_driver = format!(
+        "fn main() {{ let p = parser::parse(\"x\").unwrap(); assert_eq!(p.tree().format_sexpr(), {}); println!(\"ok\"); }}",
+        rust_escape(&eps_sexpr)
+    );
+    assert_eq!(compile_and_run_rust(&eps_rs, &eps_driver).trim(), "ok");
+
+    // Cyclic preferred branch: strict `parse` rejects with E_PARSE_AMBIGUOUS, recovery picks finite fallback!
+    let cyc_grammar = r#"
+start s = a
+a = a @prefer | "x"
+"#;
+    let glr_cyc = compile_source("cyc", "cyc.ehwaz", cyc_grammar, EngineKind::Glr, &provider)
+        .expect("cyc compiles");
+    assert_eq!(
+        parse_source(&glr_cyc, "x").unwrap_err().code,
+        "E_PARSE_AMBIGUOUS"
+    );
+    let rec_cyc = parse_source_recovering(&glr_cyc, "x", RecoveryOptions::default());
+    assert_eq!(rec_cyc.errors.len(), 1);
+    assert_eq!(rec_cyc.errors[0].code, "E_PARSE_AMBIGUOUS");
+    let cyc_sexpr = format_sexpr(&rec_cyc.tree, &glr_cyc.hir, &glr_cyc.schema);
+    let cyc_rs = emit_rust(&glr_cyc).expect("emit Rust for cyc");
+    let cyc_driver = format!(
+        r#"fn main() {{
+    assert_eq!(parser::parse("x").unwrap_err().code, "E_PARSE_AMBIGUOUS");
+    let rep = parser::parse_recovering("x", parser::RecoveryOptions::default());
+    assert_eq!(rep.errors.len(), 1);
+    assert_eq!(rep.errors[0].code, "E_PARSE_AMBIGUOUS");
+    assert_eq!(rep.tree().format_sexpr(), {});
+    println!("ok");
+}}"#,
+        rust_escape(&cyc_sexpr)
+    );
+    assert_eq!(compile_and_run_rust(&cyc_rs, &cyc_driver).trim(), "ok");
+
+    // 4. Single-arm untagged rule preservation (council C3) & E_DISAMBIG_FIELD compile validation (C7):
+    let single_arm_if = r#"
+skip /[ \t]+/
+start s = "if" cond:"x" then_body:s ("else" else_body:s)? @longest(then_body)
+        | "a"
+"#;
+    let glr_sa = compile_source("sa", "sa.ehwaz", single_arm_if, EngineKind::Glr, &provider)
+        .expect("single-arm @longest compiles");
+    let _ = parse_source(&glr_sa, "if x if x a else a").expect("single-arm dangling else resolves");
+
+    let bad_field = r#"
+start s = "a" @longest(missing_field)
+"#;
+    let (_, bad_diags) = compile_source("bf", "bf.ehwaz", bad_field, EngineKind::Glr, &provider)
+        .expect_err("missing field in @longest must fail");
+    assert!(bad_diags.errors().any(|d| d.code == "E_DISAMBIG_FIELD"));
+
+    let dup_field = r#"
+start s = x:"a" x:"b" @longest(x)
+"#;
+    let (_, dup_diags) = compile_source("df", "df.ehwaz", dup_field, EngineKind::Glr, &provider)
+        .expect_err("multi-slot field in @longest must fail");
+    assert!(dup_diags.errors().any(|d| d.code == "E_DISAMBIG_FIELD"));
+}
+
+#[test]
+fn conformance_c_glr_grammar_and_parity() {
+    let grammar_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/c.ehwaz");
+    let source = fs::read_to_string(&grammar_path).expect("read c.ehwaz");
+
+    // Formatting idempotency at canonical width 100
+    let formatted = format_source(&source, 100).expect("format c.ehwaz");
+    assert_eq!(
+        source, formatted,
+        "c.ehwaz must be canonically formatted at width 100"
+    );
+
+    let provider = FsSourceProvider;
+    let compiled = compile_source("c", "c.ehwaz", &source, EngineKind::Glr, &provider)
+        .unwrap_or_else(|(sm, d)| {
+            panic!(
+                "c.ehwaz GLR compile failed:\n{}",
+                d.render_human(&sm, false)
+            )
+        });
+    assert!(
+        compiled.warnings.is_empty(),
+        "c.ehwaz must compile with zero warnings under GLR:\n{}",
+        compiled.warnings.render_human(&compiled.hir.files, false)
+    );
+
+    let valid_samples = [
+        // 1. Dangling else, typedef decl vs call, binary vs cast, chained binary vs cast
+        r#"
+typedef int T;
+void free(void *);
+int demo(int a, int b, int *p, int (*fn)(int)) {
+    T *ptr;
+    T (*fp)(int);
+    free(*p);
+    if (a)
+        if (b) a = (a) - b;
+        else b = (a) + (b) - 1;
+    return (int) -b + (T) b + *(T *) p + (fn)(a);
+}
+"#,
+        // 2. C11 / C17 / C23 features
+        r#"
+[[nodiscard]] constexpr int N = 4;
+static_assert(N == 4, "size check");
+enum Color : unsigned char { RED = 1, GREEN, BLUE, };
+typeof(int) c23(typeof_unqual(const int) x) {
+    _BitInt(12) b = 1'000 + 0b1010u + 0x1a'2bULL;
+    int *p = nullptr;
+    int arr[4] = {};
+    int sel = _Generic(x, int: 1, default: 2);
+    int tsel = _Generic(int, int: 1, default: 2);
+    _Alignas(16) char buf[16];
+    lbl:
+    int y = sel + tsel + (int)b + (p == nullptr) + arr[0] + (int)sizeof(buf);
+    return y;
+end:
+}
+"#,
+        // 3. GNU C extensions + K&R + inline asm + statement expr + computed goto + preprocessor line markers
+        r#"
+# 1 "gnu_test.c"
+__extension__ typedef unsigned long long u64;
+int __attribute__((unused)) __cdecl kr_fn(a, b)
+    int a;
+    int b;
+{
+    __label__ done;
+    void *addr = &&done;
+    _Complex double z = 3.0 + 1.0iF;
+    double r = __real z + __imag z;
+    int y = __extension__ ({ int t = a ?: b; t; });
+    int arr[8] = { [0 ... 3] = 1, [4] = 2 };
+    switch (y) {
+        case 1 ... 10: goto *addr;
+        default: break;
+    }
+    __asm__ volatile ("" : "+r"(y) : "r"(arr[0]) : "memory");
+done:
+    return y + (int)r;
+}
+"#,
+    ];
+
+    let mut expected_sexprs = Vec::new();
+    for (idx, sample) in valid_samples.iter().enumerate() {
+        let tree = parse_source(&compiled, sample)
+            .unwrap_or_else(|e| panic!("C GLR interp failed on sample {idx}: {e}"));
+        expected_sexprs.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+    }
+
+    // Structural disambiguation assertions on sample 0
+    assert!(
+        expected_sexprs[0].contains("(SelectionStmtIfOnly")
+            && expected_sexprs[0].contains("(SelectionStmtIfElse"),
+        "dangling else must attach to inner if: {}",
+        expected_sexprs[0]
+    );
+    assert!(
+        expected_sexprs[0].contains("(BlockItemBlockTypedefDecl"),
+        "T *ptr; must parse as typedef decl"
+    );
+    assert!(
+        expected_sexprs[0].contains("(BlockItemBlockTypedefParenDecl"),
+        "T (*fp)(int); must parse as parenthesized typedef decl"
+    );
+    assert!(
+        expected_sexprs[0].contains("(BinaryExprSub")
+            && expected_sexprs[0].contains("(BinaryExprAdd"),
+        "(a) - b and (a) + (b) - 1 must parse as binary ops"
+    );
+    assert_eq!(
+        expected_sexprs[0].matches("(CastExprCast").count(),
+        3,
+        "only the 3 unambiguous casts `(int) -b`, `(T) b`, `(T *) p` must parse as Cast"
+    );
+
+    let invalid_samples = [
+        "int f( { return 1; }",
+        "int x = ;",
+        "void f(void) { if (a) }",
+        "struct S { int x };",
+        "while (1) {}",
+    ];
+    for sample in &invalid_samples {
+        assert!(
+            parse_source(&compiled, sample).is_err(),
+            "C GLR interp unexpectedly accepted invalid C: `{sample}`"
+        );
+    }
+
+    // Interpreter == generated Rust CST parity
+    let rust_src = emit_rust(&compiled).expect("emit Rust for c.ehwaz");
+    let mut driver = String::from("fn main() {\n");
+    for (sample, exp) in valid_samples.iter().zip(expected_sexprs.iter()) {
+        driver.push_str(&format!(
+            "    let p = parser::parse({s}).expect(\"gen C GLR accepts valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for sample in &invalid_samples {
+        driver.push_str(&format!(
+            "    assert!(parser::parse({s}).is_err(), \"gen C GLR rejects invalid C\");\n",
+            s = rust_escape(sample),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&rust_src, &driver).trim(), "ok");
+}

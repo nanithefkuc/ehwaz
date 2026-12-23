@@ -4,7 +4,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arena::{FieldId, NodeKindId, RuleId};
 use crate::cst::{Token, Tree, TreeBuilder};
-use crate::plan::{CompiledGrammar, GlrAction, GlrPlan, decode_glr_action};
+use crate::hir::ExtentDir;
+use crate::plan::{CompiledGrammar, GlrAction, GlrEpsResolution, GlrPlan, decode_glr_action};
 use crate::schema::TreeRecipe;
 
 use super::lex::LexOutput;
@@ -60,6 +61,7 @@ struct SppfFamily {
 enum SppfNode {
     Token {
         tok_idx: u32,
+        pos: usize,
     },
     Eps {
         eps_id: u32,
@@ -176,9 +178,9 @@ impl<'a> GlrEngine<'a> {
         id
     }
 
-    fn alloc_token(&mut self, tok_idx: u32) -> u32 {
+    fn alloc_token(&mut self, tok_idx: u32, pos: usize) -> u32 {
         let id = self.sppf.len() as u32;
-        self.sppf.push(SppfNode::Token { tok_idx });
+        self.sppf.push(SppfNode::Token { tok_idx, pos });
         id
     }
 
@@ -408,7 +410,7 @@ impl<'a> GlrEngine<'a> {
     }
 
     fn perform_shifts(&mut self, cur_step: usize, tok_idx: u32, next_col: u16) {
-        let tok_sppf = self.alloc_token(tok_idx);
+        let tok_sppf = self.alloc_token(tok_idx, cur_step);
         for &w in &self.frontier {
             let st = self.gss[w as usize].state as usize;
             self.state_to_gss[st] = u32::MAX;
@@ -540,7 +542,7 @@ fn run_glr<'src>(
     if let Some(root_sppf) = engine.accepted_sppf
         && pos >= non_trivia.len()
     {
-        let ambig_err = find_ambiguity(
+        let strict_res = resolve_strict_sppf(
             compiled,
             plan,
             source,
@@ -550,27 +552,39 @@ fn run_glr<'src>(
             root_sppf,
         );
         if !recovering {
-            if let Some(err) = ambig_err {
-                return Err(err);
-            }
+            let chosen = strict_res?;
             let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
-            materialize_sppf(root_sppf, &engine.sppf, plan, None, &mut builder);
+            materialize_sppf(
+                root_sppf,
+                &engine.sppf,
+                plan,
+                Some(&chosen),
+                None,
+                &mut builder,
+            );
             return Ok((builder.finish_top(), errors));
         }
 
-        if let Some(err) = ambig_err
+        if let Err(err) = strict_res
             && errors.len() < max_errors
         {
             errors.push(err);
         }
-        let best_fam = compute_best_families(&engine.sppf);
+        let best_fam = compute_best_families(plan, &engine.sppf);
         let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
         for &tok_idx in &skipped_tokens {
             let m = builder.mark();
             builder.push_token(tok_idx, FieldId::NONE);
             builder.wrap(m, NodeKindId(0));
         }
-        materialize_sppf(root_sppf, &engine.sppf, plan, Some(&best_fam), &mut builder);
+        materialize_sppf(
+            root_sppf,
+            &engine.sppf,
+            plan,
+            None,
+            Some(&best_fam),
+            &mut builder,
+        );
         return Ok((finalize_recovering_builder(builder), errors));
     }
 
@@ -592,10 +606,17 @@ fn run_glr<'src>(
         errors.push(err);
     }
 
-    let best_fam = compute_best_families(&engine.sppf);
+    let best_fam = compute_best_families(plan, &engine.sppf);
     let mut builder = TreeBuilder::new(source, tokens, trivia_mask);
     for sppf_id in collect_partial_derivations(&engine.gss, &engine.frontier) {
-        materialize_sppf(sppf_id, &engine.sppf, plan, Some(&best_fam), &mut builder);
+        materialize_sppf(
+            sppf_id,
+            &engine.sppf,
+            plan,
+            None,
+            Some(&best_fam),
+            &mut builder,
+        );
     }
     for &tok_idx in &skipped_tokens {
         let m = builder.mark();
@@ -607,7 +628,96 @@ fn run_glr<'src>(
     Ok((builder.finish_top(), errors))
 }
 
-fn find_ambiguity(
+#[inline]
+fn sppf_span(node: &SppfNode) -> (usize, usize) {
+    match node {
+        SppfNode::Token { pos, .. } => (*pos, *pos + 1),
+        SppfNode::Eps { pos, .. } => (*pos, *pos),
+        SppfNode::NonTerm { left, right, .. } => (*left, *right),
+    }
+}
+
+/// Apply node-local rank (`@prefer`/`@avoid`) and shared-field extent tie-break
+/// (`@longest(field)` / `@shortest(field)`) to a packed SPPF node's families.
+fn select_optimal_families(
+    plan: &GlrPlan,
+    sppf: &[SppfNode],
+    families: &[SppfFamily],
+) -> Vec<usize> {
+    if families.len() <= 1 {
+        return (0..families.len()).collect();
+    }
+    if !plan.has_disambig {
+        return (0..families.len()).collect();
+    }
+
+    let mut max_rank = i8::MIN;
+    for fam in families {
+        let r = plan.prod_rank[fam.prod_id as usize];
+        if r > max_rank {
+            max_rank = r;
+        }
+    }
+    let mut winners: Vec<usize> = families
+        .iter()
+        .enumerate()
+        .filter_map(|(i, fam)| (plan.prod_rank[fam.prod_id as usize] == max_rank).then_some(i))
+        .collect();
+    if winners.len() <= 1 {
+        return winners;
+    }
+
+    // Tier 2: shared-field extent tie-break iff EVERY rank-tied family declares the
+    // exact same `(ExtentDir, FieldId)` and shares an aligned `field.left` token boundary.
+    let Some(first_ext) = plan.prod_extent[families[winners[0]].prod_id as usize] else {
+        return winners;
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(winners.len());
+    let mut common_left: Option<usize> = None;
+    for &fi in &winners {
+        let fam = &families[fi];
+        let Some(ext) = plan.prod_extent[fam.prod_id as usize] else {
+            return winners;
+        };
+        if ext.dir != first_ext.dir || ext.field != first_ext.field {
+            return winners;
+        }
+        let Some(&child_id) = fam.children.get(ext.slot as usize) else {
+            return winners;
+        };
+        let (cl, cr) = sppf_span(&sppf[child_id as usize]);
+        match common_left {
+            None => common_left = Some(cl),
+            Some(prev) if prev != cl => return winners,
+            Some(_) => {}
+        }
+        spans.push((cl, cr));
+    }
+
+    let target_len = match first_ext.dir {
+        ExtentDir::Longest => spans
+            .iter()
+            .map(|&(l, r)| r.saturating_sub(l))
+            .max()
+            .unwrap_or(0),
+        ExtentDir::Shortest => spans
+            .iter()
+            .map(|&(l, r)| r.saturating_sub(l))
+            .min()
+            .unwrap_or(0),
+    };
+    let mut kept = Vec::with_capacity(winners.len());
+    for (&fi, &(l, r)) in winners.iter().zip(spans.iter()) {
+        if r.saturating_sub(l) == target_len {
+            kept.push(fi);
+        }
+    }
+    winners = kept;
+    winners
+}
+
+/// Iterative O(V + F + E) strict selected-forest resolution with visiting/visited cycle detection.
+fn resolve_strict_sppf(
     compiled: &CompiledGrammar,
     plan: &GlrPlan,
     source: &str,
@@ -615,195 +725,169 @@ fn find_ambiguity(
     non_trivia: &[u32],
     sppf: &[SppfNode],
     root_sppf: u32,
-) -> Option<ParseError> {
-    let mut visited = vec![false; sppf.len()];
-    let mut visiting = vec![false; sppf.len()];
-    let mut visited_eps = vec![false; plan.eps_nodes.len()];
-    find_ambiguity_sppf(
-        root_sppf,
-        compiled,
-        plan,
-        source,
-        tokens,
-        non_trivia,
-        sppf,
-        &mut visited,
-        &mut visiting,
-        &mut visited_eps,
-    )
+) -> Result<Vec<usize>, ParseError> {
+    // state: 0 = unvisited, 1 = visiting, 2 = resolved_ok
+    let mut state = vec![0u8; sppf.len()];
+    let mut chosen = vec![usize::MAX; sppf.len()];
+    let mut stack: Vec<(u32, usize, usize)> = Vec::with_capacity(64);
+
+    // Push root frame after validating node selection.
+    let push_node = |id: u32,
+                     state: &mut [u8],
+                     chosen: &mut [usize],
+                     stack: &mut Vec<(u32, usize, usize)>|
+     -> Result<(), ParseError> {
+        let idx = id as usize;
+        match state[idx] {
+            2 => return Ok(()),
+            1 => {
+                if let SppfNode::NonTerm {
+                    nt, left, right, ..
+                } = &sppf[idx]
+                {
+                    return Err(make_ambiguous_error(
+                        compiled, plan, source, tokens, non_trivia, *nt, *left, *right,
+                    ));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        match &sppf[idx] {
+            SppfNode::Token { .. } => {
+                state[idx] = 2;
+            }
+            SppfNode::Eps { eps_id, pos } => {
+                let e_idx = *eps_id as usize;
+                if matches!(plan.eps_resolution[e_idx], GlrEpsResolution::Ambiguous) {
+                    let node = &plan.eps_nodes[e_idx];
+                    return Err(make_ambiguous_error(
+                        compiled, plan, source, tokens, non_trivia, node.nt, *pos, *pos,
+                    ));
+                }
+                state[idx] = 2;
+            }
+            SppfNode::NonTerm {
+                nt,
+                left,
+                right,
+                families,
+            } => {
+                let winners = select_optimal_families(plan, sppf, families);
+                if winners.len() != 1 {
+                    return Err(make_ambiguous_error(
+                        compiled, plan, source, tokens, non_trivia, *nt, *left, *right,
+                    ));
+                }
+                let fam_idx = winners[0];
+                chosen[idx] = fam_idx;
+                state[idx] = 1;
+                stack.push((id, fam_idx, 0));
+            }
+        }
+        Ok(())
+    };
+
+    push_node(root_sppf, &mut state, &mut chosen, &mut stack)?;
+    while let Some((nid, fam_idx, child_i)) = stack.pop() {
+        let SppfNode::NonTerm { families, .. } = &sppf[nid as usize] else {
+            continue;
+        };
+        let children = &families[fam_idx].children;
+        if child_i < children.len() {
+            stack.push((nid, fam_idx, child_i + 1));
+            push_node(children[child_i], &mut state, &mut chosen, &mut stack)?;
+        } else {
+            state[nid as usize] = 2;
+        }
+    }
+
+    Ok(chosen)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_ambiguity_sppf(
-    sppf_id: u32,
-    compiled: &CompiledGrammar,
-    plan: &GlrPlan,
-    source: &str,
-    tokens: &[Token],
-    non_trivia: &[u32],
+fn family_better_tiebreak(
     sppf: &[SppfNode],
-    visited: &mut [bool],
-    visiting: &mut [bool],
-    visited_eps: &mut [bool],
-) -> Option<ParseError> {
-    let idx = sppf_id as usize;
-    if visiting[idx] {
-        if let SppfNode::NonTerm {
-            nt, left, right, ..
-        } = &sppf[idx]
-        {
-            return Some(make_ambiguous_error(
-                compiled, plan, source, tokens, non_trivia, *nt, *left, *right,
-            ));
-        }
-        return None;
+    cand_h: u32,
+    cand_fam: &SppfFamily,
+    cur_h: u32,
+    cur_fam: &SppfFamily,
+) -> bool {
+    if cand_h != cur_h {
+        return cand_h < cur_h;
     }
-    if visited[idx] {
-        return None;
+    if cand_fam.prod_id != cur_fam.prod_id {
+        return cand_fam.prod_id < cur_fam.prod_id;
     }
-    visiting[idx] = true;
-
-    match &sppf[idx] {
-        SppfNode::Token { .. } => {}
-        SppfNode::Eps { eps_id, pos } => {
-            if let Some(err) = find_ambiguity_eps(
-                *eps_id,
-                *pos,
-                compiled,
-                plan,
-                source,
-                tokens,
-                non_trivia,
-                visited_eps,
-            ) {
-                return Some(err);
-            }
-        }
-        SppfNode::NonTerm {
-            nt,
-            left,
-            right,
-            families,
-        } => {
-            if families.len() > 1 {
-                return Some(make_ambiguous_error(
-                    compiled, plan, source, tokens, non_trivia, *nt, *left, *right,
-                ));
-            }
-            if let Some(fam) = families.first() {
-                for &child in &fam.children {
-                    if let Some(err) = find_ambiguity_sppf(
-                        child,
-                        compiled,
-                        plan,
-                        source,
-                        tokens,
-                        non_trivia,
-                        sppf,
-                        visited,
-                        visiting,
-                        visited_eps,
-                    ) {
-                        return Some(err);
-                    }
-                }
-            }
+    for (&ca, &cb) in cand_fam.children.iter().zip(cur_fam.children.iter()) {
+        let ra = sppf_span(&sppf[ca as usize]).1;
+        let rb = sppf_span(&sppf[cb as usize]).1;
+        if ra != rb {
+            return ra < rb;
         }
     }
-
-    visiting[idx] = false;
-    visited[idx] = true;
-    None
+    false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_ambiguity_eps(
-    eps_id: u32,
-    pos: usize,
-    compiled: &CompiledGrammar,
-    plan: &GlrPlan,
-    source: &str,
-    tokens: &[Token],
-    non_trivia: &[u32],
-    visited_eps: &mut [bool],
-) -> Option<ParseError> {
-    let idx = eps_id as usize;
-    let node = &plan.eps_nodes[idx];
-    if node.families_len > 1 {
-        return Some(make_ambiguous_error(
-            compiled, plan, source, tokens, non_trivia, node.nt, pos, pos,
-        ));
-    }
-    if visited_eps[idx] {
-        return None;
-    }
-    visited_eps[idx] = true;
-    if node.families_len == 1 {
-        let fam = &plan.eps_families[node.families_start as usize];
-        let start = fam.children_start as usize;
-        let end = start + fam.children_len as usize;
-        for &child_eps in &plan.eps_child_pool[start..end] {
-            if let Some(err) = find_ambiguity_eps(
-                child_eps,
-                pos,
-                compiled,
-                plan,
-                source,
-                tokens,
-                non_trivia,
-                visited_eps,
-            ) {
-                return Some(err);
-            }
-        }
-    }
-    None
-}
-
-fn compute_best_families(sppf: &[SppfNode]) -> Vec<Option<(u32, usize)>> {
+/// Preference-aware finite recovery family selection:
+/// Pass 1 relaxes only families surviving `select_optimal_families`;
+/// Pass 2 falls back to raw families only for nodes lacking a finite preferred proof.
+fn compute_best_families(plan: &GlrPlan, sppf: &[SppfNode]) -> Vec<Option<(u32, usize)>> {
     let mut best: Vec<Option<(u32, usize)>> = vec![None; sppf.len()];
+    let mut opt_winners: Vec<Vec<usize>> = vec![Vec::new(); sppf.len()];
     for (id, node) in sppf.iter().enumerate() {
-        if matches!(node, SppfNode::Token { .. } | SppfNode::Eps { .. }) {
-            best[id] = Some((1, 0));
+        match node {
+            SppfNode::Token { .. } | SppfNode::Eps { .. } => {
+                best[id] = Some((1, 0));
+            }
+            SppfNode::NonTerm { families, .. } => {
+                opt_winners[id] = select_optimal_families(plan, sppf, families);
+            }
         }
     }
 
-    loop {
-        let mut changed = false;
-        for (id, node) in sppf.iter().enumerate() {
-            let SppfNode::NonTerm { families, .. } = node else {
-                continue;
-            };
-            for (fam_idx, fam) in families.iter().enumerate() {
-                let mut max_child_h = 0u32;
-                let mut all_ready = true;
-                for &c in &fam.children {
-                    if let Some((ch, _)) = best[c as usize] {
-                        max_child_h = max_child_h.max(ch);
-                    } else {
-                        all_ready = false;
-                        break;
-                    }
-                }
-                if !all_ready {
+    for pass in 0..2 {
+        loop {
+            let mut changed = false;
+            for (id, node) in sppf.iter().enumerate() {
+                if pass == 1 && best[id].is_some() {
                     continue;
                 }
-                let cand_h = max_child_h.saturating_add(1);
-                let is_better = match best[id] {
-                    None => true,
-                    Some((cur_h, cur_fam)) => {
-                        cand_h < cur_h
-                            || (cand_h == cur_h && fam.prod_id < families[cur_fam].prod_id)
-                    }
+                let SppfNode::NonTerm { families, .. } = node else {
+                    continue;
                 };
-                if is_better {
-                    best[id] = Some((cand_h, fam_idx));
-                    changed = true;
+                for (fam_idx, fam) in families.iter().enumerate() {
+                    if pass == 0 && !opt_winners[id].contains(&fam_idx) {
+                        continue;
+                    }
+                    let mut max_child_h = 0u32;
+                    let mut all_ready = true;
+                    for &c in &fam.children {
+                        if let Some((ch, _)) = best[c as usize] {
+                            max_child_h = max_child_h.max(ch);
+                        } else {
+                            all_ready = false;
+                            break;
+                        }
+                    }
+                    if !all_ready {
+                        continue;
+                    }
+                    let cand_h = max_child_h.saturating_add(1);
+                    let is_better = match best[id] {
+                        None => true,
+                        Some((cur_h, cur_fam)) => {
+                            family_better_tiebreak(sppf, cand_h, fam, cur_h, &families[cur_fam])
+                        }
+                    };
+                    if is_better {
+                        best[id] = Some((cand_h, fam_idx));
+                        changed = true;
+                    }
                 }
             }
-        }
-        if !changed {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -864,56 +948,103 @@ fn materialize_sppf(
     sppf_id: u32,
     sppf: &[SppfNode],
     plan: &GlrPlan,
+    chosen_fam: Option<&[usize]>,
     best_fam: Option<&[Option<(u32, usize)>]>,
     builder: &mut TreeBuilder<'_>,
 ) {
-    match &sppf[sppf_id as usize] {
-        SppfNode::Token { tok_idx } => {
-            builder.push_token(*tok_idx, FieldId::NONE);
-        }
-        SppfNode::Eps { eps_id, .. } => {
-            materialize_eps(*eps_id, plan, builder);
-        }
-        SppfNode::NonTerm { families, .. } => {
-            let fam_idx = match best_fam {
-                Some(best) => match best[sppf_id as usize] {
-                    Some((_, idx)) => idx,
-                    None => return,
-                },
-                None => 0,
-            };
-            let Some(fam) = families.get(fam_idx) else {
-                return;
-            };
-            let prod = &plan.productions[fam.prod_id as usize];
-            let lhs_mark = builder.mark();
-            let mut slot_marks = Vec::with_capacity(fam.children.len());
-            for &child in &fam.children {
-                slot_marks.push(builder.mark());
-                materialize_sppf(child, sppf, plan, best_fam, builder);
+    // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
+    // Frame: (sppf_id, fam_idx, prod_id, lhs_mark, mark_base, next_child)
+    let mut frames: Vec<(u32, usize, u32, u32, usize, usize)> = Vec::new();
+    let mut mark_stack: Vec<u32> = Vec::new();
+    let mut cur = Some(sppf_id);
+    loop {
+        if let Some(id) = cur.take() {
+            match &sppf[id as usize] {
+                SppfNode::Token { tok_idx, .. } => {
+                    builder.push_token(*tok_idx, FieldId::NONE);
+                }
+                SppfNode::Eps { eps_id, .. } => {
+                    materialize_eps(*eps_id, plan, &mut mark_stack, builder);
+                }
+                SppfNode::NonTerm { families, .. } => {
+                    let fam_idx = if let Some(chosen) = chosen_fam {
+                        chosen[id as usize]
+                    } else if let Some(best) = best_fam {
+                        match best[id as usize] {
+                            Some((_, idx)) => idx,
+                            None => usize::MAX,
+                        }
+                    } else {
+                        0
+                    };
+                    if let Some(fam) = families.get(fam_idx) {
+                        let lhs_mark = builder.mark();
+                        let mark_base = mark_stack.len();
+                        frames.push((id, fam_idx, fam.prod_id, lhs_mark, mark_base, 0));
+                    }
+                }
             }
-            apply_recipe(&prod.recipe, lhs_mark, &slot_marks, builder);
+        }
+        let Some(top) = frames.last_mut() else {
+            break;
+        };
+        let child_opt = match &sppf[top.0 as usize] {
+            SppfNode::NonTerm { families, .. } => families[top.1].children.get(top.5).copied(),
+            _ => None,
+        };
+        if let Some(child) = child_opt {
+            top.5 += 1;
+            mark_stack.push(builder.mark());
+            cur = Some(child);
+        } else {
+            let (_, _, prod_id, lhs_mark, mark_base, _) = frames.pop().unwrap();
+            let prod = &plan.productions[prod_id as usize];
+            apply_recipe(&prod.recipe, lhs_mark, &mark_stack[mark_base..], builder);
+            mark_stack.truncate(mark_base);
         }
     }
 }
 
-fn materialize_eps(eps_id: u32, plan: &GlrPlan, builder: &mut TreeBuilder<'_>) {
-    let node = &plan.eps_nodes[eps_id as usize];
-    if node.families_len == 0 {
-        return;
+fn materialize_eps(
+    eps_id: u32,
+    plan: &GlrPlan,
+    mark_stack: &mut Vec<u32>,
+    builder: &mut TreeBuilder<'_>,
+) {
+    let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
+    let mut cur = Some(eps_id);
+    loop {
+        if let Some(id) = cur.take() {
+            let node = &plan.eps_nodes[id as usize];
+            if node.families_len > 0 {
+                let rel = plan
+                    .eps_recovery_choice
+                    .get(id as usize)
+                    .copied()
+                    .unwrap_or(0) as usize;
+                let fam = &plan.eps_families[node.families_start as usize + rel];
+                let lhs_mark = builder.mark();
+                let mark_base = mark_stack.len();
+                let start = fam.children_start as usize;
+                let end = start + fam.children_len as usize;
+                frames.push((fam.prod_id, lhs_mark, mark_base, start, end));
+            }
+        }
+        let Some(top) = frames.last_mut() else {
+            break;
+        };
+        if top.3 < top.4 {
+            let child_eps = plan.eps_child_pool[top.3];
+            top.3 += 1;
+            mark_stack.push(builder.mark());
+            cur = Some(child_eps);
+        } else {
+            let (prod_id, lhs_mark, mark_base, _, _) = frames.pop().unwrap();
+            let prod = &plan.productions[prod_id as usize];
+            apply_recipe(&prod.recipe, lhs_mark, &mark_stack[mark_base..], builder);
+            mark_stack.truncate(mark_base);
+        }
     }
-    let fam = &plan.eps_families[node.families_start as usize];
-    let prod = &plan.productions[fam.prod_id as usize];
-    let lhs_mark = builder.mark();
-    let start = fam.children_start as usize;
-    let end = start + fam.children_len as usize;
-    let children = &plan.eps_child_pool[start..end];
-    let mut slot_marks = Vec::with_capacity(children.len());
-    for &child_eps in children {
-        slot_marks.push(builder.mark());
-        materialize_eps(child_eps, plan, builder);
-    }
-    apply_recipe(&prod.recipe, lhs_mark, &slot_marks, builder);
 }
 
 fn apply_recipe(

@@ -1,10 +1,10 @@
 use crate::arena::{FileId, Idx};
 use crate::diagnostic::Diagnostics;
 use crate::syntax::ast::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, Comment, CommentKind, CountExprAst, EofActionAst,
-    EofDecl, FallbackTargetAst, GrammarFile, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem,
-    ModeTransitionAst, PrecTier, RepeatKind, RuleBody, RuleDecl, SurfaceExpr, TerminalDecl,
-    TerminalValue, TierFixity, UseDecl, UseTarget,
+    Arm, ArmDisambigAst, ChannelDecl, ChannelKind, ChannelTarget, Comment, CommentKind,
+    CountExprAst, EofActionAst, EofDecl, ExtentDir, FallbackTargetAst, GrammarFile, Item,
+    LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier, RepeatKind,
+    RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity, UseDecl, UseTarget,
 };
 use std::fmt::Write;
 
@@ -877,6 +877,15 @@ impl<'a> Formatter<'a> {
                     }
                     self.push_str(&variant.name);
                 }
+                if let Some(disambig) = &arm.disambig {
+                    let dis_str = format_arm_disambig(disambig);
+                    if !dis_str.is_empty() {
+                        if !expr_str.is_empty() || arm.variant.is_some() {
+                            self.push_char(' ');
+                        }
+                        self.push_str(&dis_str);
+                    }
+                }
             } else {
                 self.format_arm_multiline(arm, arm_col, arm_col + 4);
             }
@@ -893,8 +902,17 @@ impl<'a> Formatter<'a> {
         {
             return None;
         }
+        if let Some(disambig) = &arm.disambig {
+            let after = arm
+                .variant
+                .as_ref()
+                .map_or(arm.expr.span().end, |v| v.span.end);
+            if self.has_comments_in(after, disambig.span.end) {
+                return None;
+            }
+        }
         let (expr_str, next_idx) = if matches!(arm.expr, SurfaceExpr::Empty(_))
-            && arm.variant.is_some()
+            && (arm.variant.is_some() || arm.disambig.is_some())
         {
             (
                 String::new(),
@@ -903,12 +921,23 @@ impl<'a> Formatter<'a> {
         } else {
             self.try_single_line_expr(&arm.expr, self.next_comment_after(arm.expr.span().start))?
         };
+        let dis_len = arm.disambig.as_ref().map_or(0, |d| {
+            let s = format_arm_disambig(d);
+            if s.is_empty() {
+                0
+            } else if expr_str.is_empty() && arm.variant.is_none() {
+                s.chars().count()
+            } else {
+                1 + s.chars().count()
+            }
+        });
         let total = arm_col
             + expr_str.chars().count()
             + arm.variant.as_ref().map_or(0, |v| {
                 let prefix_space = if expr_str.is_empty() { 3 } else { 4 };
                 prefix_space + v.name.chars().count()
-            });
+            })
+            + dis_len;
         if total <= self.width {
             Some((expr_str, next_idx))
         } else {
@@ -1144,19 +1173,35 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_arm_multiline(&mut self, arm: &Arm, base_indent: usize, cont_indent: usize) {
-        if matches!(arm.expr, SurfaceExpr::Empty(_)) && arm.variant.is_some() {
+        if matches!(arm.expr, SurfaceExpr::Empty(_))
+            && (arm.variant.is_some() || arm.disambig.is_some())
+        {
             if let Some(variant) = &arm.variant {
                 self.push_str("-> ");
                 self.push_str(&variant.name);
+            }
+            if let Some(disambig) = &arm.disambig {
+                let dis_str = format_arm_disambig(disambig);
+                if !dis_str.is_empty() {
+                    if arm.variant.is_some() {
+                        self.push_char(' ');
+                    }
+                    self.push_str(&dis_str);
+                }
             }
             return;
         }
 
         let start_len = self.out.len();
+        let dis_reserve = arm
+            .disambig
+            .as_ref()
+            .map_or(0, |d| format_arm_disambig(d).chars().count() + 1);
         let reserve = arm
             .variant
             .as_ref()
-            .map_or(0, |v| 4 + v.name.chars().count());
+            .map_or(0, |v| 4 + v.name.chars().count())
+            + dis_reserve;
         self.format_expr_multiline(&arm.expr, base_indent, cont_indent, arm.span.end, reserve);
         let expr_wrapped = self.out[start_len..].contains('\n');
 
@@ -1197,6 +1242,20 @@ impl<'a> Formatter<'a> {
 
             self.emit_inline_comments_before(variant.span.start);
             self.push_str(&variant.name);
+        }
+
+        if let Some(disambig) = &arm.disambig {
+            let dis_str = format_arm_disambig(disambig);
+            if !dis_str.is_empty() {
+                self.emit_inline_comments_before(disambig.span.start);
+                if self.col + 1 + dis_str.chars().count() > self.width {
+                    self.newline();
+                    self.push_spaces(cont_indent);
+                } else {
+                    self.push_char(' ');
+                }
+                self.push_str(&dis_str);
+            }
         }
     }
 
@@ -1589,6 +1648,25 @@ fn item_span(item: &Item) -> crate::span::Span {
         Item::Mode(m) => m.span,
         Item::Rule(r) => r.span,
     }
+}
+
+fn format_arm_disambig(d: &ArmDisambigAst) -> String {
+    let mut parts = Vec::new();
+    if let Some((rank, _)) = d.rank {
+        if rank > 0 {
+            parts.push("@prefer".to_string());
+        } else if rank < 0 {
+            parts.push("@avoid".to_string());
+        }
+    }
+    if let Some((dir, ref field, _)) = d.extent {
+        let kw = match dir {
+            ExtentDir::Longest => "@longest",
+            ExtentDir::Shortest => "@shortest",
+        };
+        parts.push(format!("{kw}({})", field.name));
+    }
+    parts.join(" ")
 }
 
 fn format_count_expr(c: &CountExprAst) -> String {

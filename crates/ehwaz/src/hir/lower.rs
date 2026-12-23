@@ -5,18 +5,19 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::arena::{ExprId, FieldId, FileId, Idx, ModeId, RuleId, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::{
-    AltArm, Associativity, CountExpr, CountGuard, Expr, ExprKind, Fragment, Hir, IndentAction,
-    LexAction, LexMode, LexRule, MatchTrim, ModeEofAction, ModeTransition, OpArm, OpForm, OpRule,
-    OpTier, RegexFlags, Rule, RuleBody, RuleVisibility, Terminal, TerminalKind, TierKind,
-    TokenChannel,
+    AltArm, ArmDisambig, Associativity, CountExpr, CountGuard, Expr, ExprKind, ExtentDir, Fragment,
+    Hir, IndentAction, LexAction, LexMode, LexRule, MatchTrim, ModeEofAction, ModeTransition,
+    OpArm, OpForm, OpRule, OpTier, RegexFlags, Rule, RuleBody, RuleVisibility, Terminal,
+    TerminalKind, TierKind, TokenChannel,
 };
 use crate::span::{SourceMap, SourceProvider, Span};
 use crate::stdlib;
 use crate::syntax::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, EofActionAst, FallbackTargetAst,
-    GrammarFile, Ident, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst,
-    PrecTier, RepeatKind, RuleBody as AstRuleBody, RuleDecl, SurfaceExpr, TerminalDecl,
-    TerminalValue, TierFixity, UseDecl, UseTarget,
+    Arm, ArmDisambigAst, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, EofActionAst,
+    ExtentDir as AstExtentDir, FallbackTargetAst, GrammarFile, Ident, Item, LexActionAst,
+    MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier, RepeatKind,
+    RuleBody as AstRuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity,
+    UseDecl, UseTarget,
 };
 
 /// Lower raw grammar source starting at `root_path` into a resolved `Hir`.
@@ -841,6 +842,7 @@ impl LowerCtx {
             name: decl.name.name.clone(),
             visibility,
             body: RuleBody::Ebnf(placeholder_expr),
+            single_arm_disambig: ArmDisambig::default(),
             span: decl.span,
         });
 
@@ -1496,16 +1498,20 @@ impl LowerCtx {
                 }
                 if arms.len() == 1 && arms[0].variant.is_none() {
                     let expr = self.lower_surface_expr(&arms[0].expr, env);
+                    let disambig = self.lower_arm_disambig(arms[0].disambig.as_ref());
+                    self.hir.rules[self_rule].single_arm_disambig = disambig;
                     return RuleBody::Ebnf(expr);
                 }
                 let mut alt_arms = Vec::with_capacity(arms.len());
                 let mut merged_span = Span::dummy();
                 for arm in arms {
                     let expr = self.lower_surface_expr(&arm.expr, env);
+                    let disambig = self.lower_arm_disambig(arm.disambig.as_ref());
                     merged_span = merged_span.merge(arm.span);
                     alt_arms.push(AltArm {
                         expr,
                         variant: arm.variant.as_ref().map(|v| v.name.clone()),
+                        disambig,
                         span: arm.span,
                     });
                 }
@@ -1585,6 +1591,7 @@ impl LowerCtx {
                     .map(|arm| AltArm {
                         expr: self.lower_surface_expr(arm, env),
                         variant: None,
+                        disambig: ArmDisambig::default(),
                         span: arm.span(),
                     })
                     .collect();
@@ -1818,6 +1825,7 @@ impl LowerCtx {
                     .map(|a| AltArm {
                         expr: self.materialize_canon_expr(a, span),
                         variant: None,
+                        disambig: ArmDisambig::default(),
                         span,
                     })
                     .collect();
@@ -1920,6 +1928,7 @@ impl LowerCtx {
             name: spec_name,
             visibility,
             body: RuleBody::Ebnf(placeholder_expr),
+            single_arm_disambig: ArmDisambig::default(),
             span: tpl.decl.span,
         });
 
@@ -2009,6 +2018,26 @@ impl LowerCtx {
         self.diags.push(diag);
     }
 
+    fn lower_arm_disambig(&mut self, ast: Option<&ArmDisambigAst>) -> ArmDisambig {
+        let Some(ast) = ast else {
+            return ArmDisambig::default();
+        };
+        let rank = ast.rank.map_or(0, |(r, _)| r);
+        let extent = ast.extent.as_ref().map(|(dir, field_ident, _)| {
+            let d = match dir {
+                AstExtentDir::Longest => ExtentDir::Longest,
+                AstExtentDir::Shortest => ExtentDir::Shortest,
+            };
+            let fid = self.hir.intern_field(&field_ident.name);
+            (d, fid)
+        });
+        ArmDisambig {
+            rank,
+            extent,
+            span: ast.span,
+        }
+    }
+
     fn lower_precedence_body(
         &mut self,
         self_rule: RuleId,
@@ -2048,9 +2077,11 @@ impl LowerCtx {
                     .with_label(bad_span, "unguarded self-reference must be wrapped in delimiters or moved to a precedence tier"),
                 );
             }
+            let disambig = self.lower_arm_disambig(arm.disambig.as_ref());
             lowered_atoms.push(AltArm {
                 expr: expr_id,
                 variant: arm.variant.as_ref().map(|v| v.name.clone()),
+                disambig,
                 span: arm.span,
             });
         }
@@ -2069,10 +2100,12 @@ impl LowerCtx {
             for arm in &tier.arms {
                 let raw_expr = self.lower_surface_expr(&arm.expr, env);
                 if let Some(form) = self.recognize_op_form(self_rule, tier, arm, raw_expr) {
+                    let disambig = self.lower_arm_disambig(arm.disambig.as_ref());
                     op_arms.push(OpArm {
                         variant: arm.variant.as_ref().map(|v| v.name.clone()),
                         form,
                         raw_expr,
+                        disambig,
                         span: arm.span,
                     });
                 }
@@ -3275,6 +3308,7 @@ mod tests {
                             138,
                         ),
                         variant: None,
+                        disambig: None,
                         span: sp(f0, 138, 180),
                     }]),
                     span: sp(f0, 130, 180),
@@ -3291,6 +3325,7 @@ mod tests {
                             span: sp(f0, 200, 204),
                         },
                         variant: Some(id(f0, "Num", 206)),
+                        disambig: None,
                         span: sp(f0, 200, 210),
                     }]),
                     span: sp(f0, 190, 210),
@@ -3407,6 +3442,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: ident_expr(f0, "ESCAPE_TEST", 160),
                         variant: None,
+                        disambig: None,
                         span: sp(f0, 160, 171),
                     }]),
                     span: sp(f0, 150, 171),
@@ -3479,6 +3515,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: ident_expr(fe, "TOK", 45),
                         variant: None,
+                        disambig: None,
                         span: sp(fe, 45, 48),
                     }]),
                     span: sp(fe, 40, 48),
@@ -3519,6 +3556,7 @@ mod tests {
                         Arm {
                             expr: ident_expr(f0, "T", 80),
                             variant: Some(id(f0, "Base", 82)),
+                            disambig: None,
                             span: sp(f0, 80, 86),
                         },
                         Arm {
@@ -3532,6 +3570,7 @@ mod tests {
                                 90,
                             ),
                             variant: Some(id(f0, "Wrap", 102)),
+                            disambig: None,
                             span: sp(f0, 90, 106),
                         },
                     ]),
@@ -3579,6 +3618,7 @@ mod tests {
                             115,
                         ),
                         variant: None,
+                        disambig: None,
                         span: sp(f0, 115, 180),
                     }]),
                     span: sp(f0, 110, 180),
@@ -3633,6 +3673,7 @@ mod tests {
                             18,
                         ),
                         variant: None,
+                        disambig: None,
                         span: sp(fc, 18, 28),
                     }]),
                     span: sp(fc, 10, 28),
@@ -3645,6 +3686,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: call_expr(fc, "inf", vec![ident_expr(fc, "UINT", 40)], 36),
                         variant: None,
+                        disambig: None,
                         span: sp(fc, 36, 46),
                     }]),
                     span: sp(fc, 30, 46),
@@ -3676,6 +3718,7 @@ mod tests {
                             Arm {
                                 expr: ident_expr(f0, "UINT", 50),
                                 variant: Some(id(f0, "Lit", 55)),
+                                disambig: None,
                                 span: sp(f0, 50, 58),
                             },
                             Arm {
@@ -3689,6 +3732,7 @@ mod tests {
                                     60,
                                 ),
                                 variant: Some(id(f0, "Group", 70)),
+                                disambig: None,
                                 span: sp(f0, 60, 75),
                             },
                         ],
@@ -3703,6 +3747,7 @@ mod tests {
                                         90,
                                     ),
                                     variant: Some(id(f0, "Fact", 98)),
+                                    disambig: None,
                                     span: sp(f0, 90, 102),
                                 }],
                                 span: sp(f0, 80, 105),
@@ -3720,6 +3765,7 @@ mod tests {
                                         120,
                                     ),
                                     variant: Some(id(f0, "Neg", 130)),
+                                    disambig: None,
                                     span: sp(f0, 120, 134),
                                 }],
                                 span: sp(f0, 110, 136),
@@ -3738,6 +3784,7 @@ mod tests {
                                         146,
                                     ),
                                     variant: Some(id(f0, "Add", 160)),
+                                    disambig: None,
                                     span: sp(f0, 146, 164),
                                 }],
                                 span: sp(f0, 140, 166),
@@ -3758,6 +3805,7 @@ mod tests {
                                         178,
                                     ),
                                     variant: Some(id(f0, "Cond", 206)),
+                                    disambig: None,
                                     span: sp(f0, 178, 210),
                                 }],
                                 span: sp(f0, 170, 212),
@@ -3837,6 +3885,7 @@ mod tests {
                             Arm {
                                 expr: ident_expr(fb, "expr", 20), // bare self-ref alone!
                                 variant: None,
+                                disambig: None,
                                 span: sp(fb, 20, 24),
                             },
                             Arm {
@@ -3846,6 +3895,7 @@ mod tests {
                                     30,
                                 ), // bare self-ref at end!
                                 variant: None,
+                                disambig: None,
                                 span: sp(fb, 30, 38),
                             },
                         ],
@@ -3865,6 +3915,7 @@ mod tests {
                                         50,
                                     ),
                                     variant: None,
+                                    disambig: None,
                                     span: sp(fb, 50, 64),
                                 }],
                                 span: sp(fb, 40, 65),
@@ -3880,6 +3931,7 @@ mod tests {
                                         78,
                                     ),
                                     variant: None,
+                                    disambig: None,
                                     span: sp(fb, 78, 86),
                                 }],
                                 span: sp(fb, 70, 88),
@@ -3931,6 +3983,7 @@ mod tests {
                             50,
                         ),
                         variant: None,
+                        disambig: None,
                         span: sp(f_main, 50, 58),
                     }]),
                     span: sp(f_main, 40, 58),
@@ -3950,6 +4003,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: ident_expr(f_a, "UINT", 25),
                         variant: None,
+                        disambig: None,
                         span: sp(f_a, 25, 29),
                     }]),
                     span: sp(f_a, 20, 29),
@@ -3969,6 +4023,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: ident_expr(f_b, "UINT", 25),
                         variant: None,
+                        disambig: None,
                         span: sp(f_b, 25, 29),
                     }]),
                     span: sp(f_b, 20, 29),
@@ -4067,6 +4122,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: lit(fb, "a", 65),
                         variant: None,
+                        disambig: None,
                         span: sp(fb, 65, 68),
                     }]),
                     span: sp(fb, 60, 68),
@@ -4079,6 +4135,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: lit(fb, "b", 75),
                         variant: None,
+                        disambig: None,
                         span: sp(fb, 75, 78),
                     }]),
                     span: sp(fb, 70, 78),
@@ -4107,6 +4164,7 @@ mod tests {
                 body: AstRuleBody::Arms(vec![Arm {
                     expr: lit(f0, "ok", 10),
                     variant: None,
+                    disambig: None,
                     span: sp(f0, 10, 14),
                 }]),
                 span: sp(f0, 0, 14),
@@ -4137,6 +4195,7 @@ mod tests {
                             Arm {
                                 expr: ident_expr(f0, "UINT", 50),
                                 variant: None,
+                                disambig: None,
                                 span: sp(f0, 50, 54),
                             },
                             // Guarded via std.delim<"(", expr, ")">
@@ -4152,6 +4211,7 @@ mod tests {
                                     58,
                                 ),
                                 variant: None,
+                                disambig: None,
                                 span: sp(f0, 58, 72),
                             },
                         ],
@@ -4172,6 +4232,7 @@ mod tests {
                                         90,
                                     ),
                                     variant: Some(id(f0, "Index", 112)),
+                                    disambig: None,
                                     span: sp(f0, 90, 117),
                                 }],
                                 span: sp(f0, 80, 118),
@@ -4191,6 +4252,7 @@ mod tests {
                                             130,
                                         ),
                                         variant: Some(id(f0, "Eq", 146)),
+                                        disambig: None,
                                         span: sp(f0, 130, 148),
                                     },
                                     Arm {
@@ -4207,6 +4269,7 @@ mod tests {
                                             150,
                                         ),
                                         variant: None,
+                                        disambig: None,
                                         span: sp(f0, 150, 173),
                                     },
                                 ],
@@ -4269,6 +4332,7 @@ mod tests {
                                     25,
                                 ),
                                 variant: None,
+                                disambig: None,
                                 span: sp(fb, 25, 44),
                             },
                             Arm {
@@ -4286,6 +4350,7 @@ mod tests {
                                     50,
                                 ),
                                 variant: None,
+                                disambig: None,
                                 span: sp(fb, 50, 62),
                             },
                         ],
@@ -4349,6 +4414,7 @@ mod tests {
                             75,
                         ),
                         variant: None,
+                        disambig: None,
                         span: sp(f0, 75, 82),
                     }]),
                     span: sp(f0, 65, 82),
@@ -4361,6 +4427,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: ident_expr(f0, "STARS", 90),
                         variant: None,
+                        disambig: None,
                         span: sp(f0, 90, 95),
                     }]),
                     span: sp(f0, 85, 95),
@@ -4393,6 +4460,7 @@ mod tests {
                             107,
                         ),
                         variant: None,
+                        disambig: None,
                         span: sp(f0, 107, 145),
                     }]),
                     span: sp(f0, 100, 145),
@@ -4430,6 +4498,7 @@ mod tests {
                     body: AstRuleBody::Arms(vec![Arm {
                         expr: call_expr(fb, "sep_by", vec![ident_expr(fb, "WHITESPACE", 75)], 68),
                         variant: None,
+                        disambig: None,
                         span: sp(fb, 68, 86),
                     }]),
                     span: sp(fb, 60, 86),
