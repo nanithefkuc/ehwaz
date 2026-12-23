@@ -2,10 +2,10 @@ use crate::arena::FileId;
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::span::Span;
 use crate::syntax::ast::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, CountGuardAst, FallbackTargetAst,
-    GrammarFile, Ident, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst,
-    PrecTier, RepeatKind, RuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue, TierFixity,
-    UseDecl, UseTarget,
+    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, CountGuardAst, EofActionAst,
+    EofDecl, FallbackTargetAst, GrammarFile, Ident, IndentActionAst, Item, LexActionAst,
+    MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier, RepeatKind, RuleBody, RuleDecl,
+    SurfaceExpr, TerminalDecl, TerminalValue, TierFixity, UseDecl, UseTarget,
 };
 use crate::syntax::lexer::{LexOutput, Token, TokenKind};
 
@@ -248,13 +248,23 @@ impl<'a> Parser<'a> {
                         Some(TokenKind::LBrace | TokenKind::Colon)
                     )
             }
+            Some("eof") => matches!(
+                self.peek_ident_at(self.pos + 1),
+                Some("error") | Some("dedent")
+            ),
             Some("fragment") => {
                 self.peek_ident_at(self.pos + 1).is_some()
                     && matches!(self.peek_n(2).map(|t| &t.kind), Some(TokenKind::Eq))
             }
             Some("start") => {
-                (self.peek_ident_at(self.pos + 1) == Some("inline")
-                    && self.starts_ident_eq_decl(self.pos + 2))
+                (self.peek_ident_at(self.pos + 1) == Some("mode")
+                    && self.peek_ident_at(self.pos + 2).is_some_and(is_upper_ident)
+                    && matches!(
+                        self.peek_n(3).map(|t| &t.kind),
+                        Some(TokenKind::LBrace | TokenKind::Colon)
+                    ))
+                    || (self.peek_ident_at(self.pos + 1) == Some("inline")
+                        && self.starts_ident_eq_decl(self.pos + 2))
                     || self.starts_ident_eq_decl(self.pos + 1)
             }
             Some("inline") => {
@@ -323,8 +333,12 @@ impl<'a> Parser<'a> {
             "use" if !next_is_eq_or_lt => self.parse_use_decl(),
             "skip" if !next_is_eq_or_lt => self.parse_channel_decl(ChannelKind::Skip),
             "trivia" if !next_is_eq_or_lt => self.parse_channel_decl(ChannelKind::Trivia),
+            "eof" if !next_is_eq_or_lt => self.parse_eof_decl(),
             "fragment" if !next_is_eq_or_lt => self.parse_fragment_decl(),
-            "mode" if !next_is_eq_or_lt => self.parse_mode_decl(),
+            "mode" if !next_is_eq_or_lt => self.parse_mode_decl(false),
+            "start" if !next_is_eq_or_lt && self.peek_ident_at(self.pos + 1) == Some("mode") => {
+                self.parse_mode_decl(true)
+            }
             "start" | "inline" if !next_is_eq_or_lt => self.parse_modified_rule_decl(),
             name => {
                 let name = name.to_string();
@@ -739,9 +753,71 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_mode_decl(&mut self) -> Option<Item> {
-        let mode_tok = self.advance()?;
-        let start_span = mode_tok.span;
+    fn parse_eof_decl(&mut self) -> Option<Item> {
+        let eof_tok = self.advance()?;
+        let start_span = eof_tok.span;
+        let action = self.parse_eof_action_tail(start_span)?;
+        let end_span = match &action {
+            EofActionAst::None => start_span,
+            EofActionAst::Error(sp) | EofActionAst::Dedent { span: sp, .. } => *sp,
+        };
+        self.eat_optional_semi();
+        Some(Item::Eof(EofDecl {
+            action,
+            span: start_span.merge(end_span),
+        }))
+    }
+
+    fn parse_eof_action_tail(&mut self, eof_span: Span) -> Option<EofActionAst> {
+        match self.peek_ident_at(self.pos) {
+            Some("error") => {
+                let err_span = self.advance()?.span;
+                Some(EofActionAst::Error(eof_span.merge(err_span)))
+            }
+            Some("dedent") => {
+                let ded_span = self.advance()?.span;
+                self.expect_punct(TokenKind::LParen, "`(`")?;
+                let term = self.expect_ident("UPPERCASE DEDENT terminal name")?;
+                if !is_upper_ident(&term.name) {
+                    self.push_error(
+                        "SYN017",
+                        format!(
+                            "`eof dedent(...)` terminal `{}` must be UPPERCASE",
+                            term.name
+                        ),
+                        term.span,
+                        "expected UPPERCASE terminal",
+                    );
+                }
+                let rparen = self
+                    .expect_punct(TokenKind::RParen, "`)`")
+                    .unwrap_or(term.span);
+                Some(EofActionAst::Dedent {
+                    term,
+                    span: eof_span.merge(ded_span).merge(rparen),
+                })
+            }
+            _ => {
+                let sp = self.current_span();
+                self.push_error(
+                    "SYN017",
+                    "expected `error` or `dedent(TERM)` after `eof`",
+                    sp,
+                    "expected `error` or `dedent`",
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_mode_decl(&mut self, is_start: bool) -> Option<Item> {
+        let start_span = if is_start {
+            let start_tok = self.advance()?;
+            let _mode_tok = self.advance()?;
+            start_tok.span
+        } else {
+            self.advance()?.span
+        };
         let Some(name) = self.expect_ident("UPPERCASE lexer mode name") else {
             self.synchronize_to_decl();
             return None;
@@ -778,7 +854,7 @@ impl<'a> Parser<'a> {
             return None;
         }
 
-        let mut eof_error = false;
+        let mut eof_action = EofActionAst::None;
         let mut items = Vec::new();
         while let Some(tok) = self.peek() {
             if matches!(tok.kind, TokenKind::RBrace) {
@@ -794,7 +870,7 @@ impl<'a> Parser<'a> {
                     "SYN017",
                     format!("unexpected {desc} inside `mode {}`", name.name),
                     sp,
-                    "expected terminal rule, `skip`, `trivia`, or `eof error`",
+                    "expected terminal rule, `skip`, `trivia`, `eof error`, or `eof dedent(...)`",
                 );
                 self.pos += 1;
                 continue;
@@ -812,19 +888,19 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "eof" if !next_is_eq => {
-                    self.pos += 1;
-                    if self.peek_ident_at(self.pos) == Some("error") {
-                        self.pos += 1;
-                        eof_error = true;
+                    let eof_span = self.advance()?.span;
+                    if let Some(act) = self.parse_eof_action_tail(eof_span) {
+                        if !matches!(eof_action, EofActionAst::None) {
+                            self.push_error(
+                                "SYN017",
+                                format!("duplicate `eof` directive inside `mode {}`", name.name),
+                                eof_span,
+                                "duplicate `eof` directive",
+                            );
+                        } else {
+                            eof_action = act;
+                        }
                         self.eat_optional_semi();
-                    } else {
-                        let sp = self.current_span();
-                        self.push_error(
-                            "SYN017",
-                            "expected `error` after `eof` in lexer mode",
-                            sp,
-                            "expected `error`",
-                        );
                     }
                 }
                 ident_name if next_is_eq => {
@@ -851,7 +927,7 @@ impl<'a> Parser<'a> {
                     self.push_error(
                         "SYN017",
                         format!(
-                            "unexpected `{other}` inside `mode {}`: expected `TERM = ...`, `skip`, `trivia`, or `eof error`",
+                            "unexpected `{other}` inside `mode {}`: expected `TERM = ...`, `skip`, `trivia`, `eof error`, or `eof dedent(...)`",
                             name.name
                         ),
                         sp,
@@ -868,9 +944,10 @@ impl<'a> Parser<'a> {
         self.eat_optional_semi();
 
         Some(Item::Mode(ModeDecl {
+            is_start,
             name,
             parent,
-            eof_error,
+            eof_action,
             items,
             span: start_span.merge(end_span),
         }))
@@ -1074,6 +1151,87 @@ impl<'a> Parser<'a> {
                     });
                     parsed_any = true;
                 }
+                "indent" => {
+                    let kw_span = self.advance()?.span;
+                    if self.expect_punct(TokenKind::LParen, "`(`").is_none() {
+                        break;
+                    }
+                    let Some(indent_term) = self.expect_ident("UPPERCASE INDENT terminal name")
+                    else {
+                        break;
+                    };
+                    if !is_upper_ident(&indent_term.name) {
+                        self.push_error(
+                            "SYN018",
+                            format!(
+                                "`indent(...)` terminal `{}` must be UPPERCASE",
+                                indent_term.name
+                            ),
+                            indent_term.span,
+                            "expected UPPERCASE terminal",
+                        );
+                    }
+                    if self.expect_punct(TokenKind::Comma, "`,`").is_none() {
+                        break;
+                    }
+                    let Some(dedent_term) = self.expect_ident("UPPERCASE DEDENT terminal name")
+                    else {
+                        break;
+                    };
+                    if !is_upper_ident(&dedent_term.name) {
+                        self.push_error(
+                            "SYN018",
+                            format!(
+                                "`indent(...)` terminal `{}` must be UPPERCASE",
+                                dedent_term.name
+                            ),
+                            dedent_term.span,
+                            "expected UPPERCASE terminal",
+                        );
+                    }
+                    let mut tab_width = 8u8;
+                    if self.eat(TokenKind::Comma) {
+                        if self.peek_ident_at(self.pos) != Some("tab") {
+                            let sp = self.current_span();
+                            self.push_error(
+                                "SYN018",
+                                "expected `tab: <width>` in `indent(...)`",
+                                sp,
+                                "expected `tab`",
+                            );
+                            break;
+                        }
+                        self.pos += 1;
+                        if self.expect_punct(TokenKind::Colon, "`:`").is_none() {
+                            break;
+                        }
+                        let Some(tw) = self.expect_u32("tab width in `indent(..., tab: N)`") else {
+                            break;
+                        };
+                        if !(1..=64).contains(&tw) {
+                            self.push_error(
+                                "SYN018",
+                                format!("tab width `{tw}` must be between 1 and 64"),
+                                kw_span,
+                                "invalid tab width",
+                            );
+                        } else {
+                            tab_width = tw as u8;
+                        }
+                    }
+                    let rparen = self
+                        .expect_punct(TokenKind::RParen, "`)`")
+                        .unwrap_or(dedent_term.span);
+                    let sp = kw_span.merge(rparen);
+                    end_span = end_span.merge(sp);
+                    action.indent = Some(IndentActionAst {
+                        indent_term,
+                        dedent_term,
+                        tab_width,
+                        span: sp,
+                    });
+                    parsed_any = true;
+                }
                 _ => break,
             }
             let _ = self.eat(TokenKind::Comma);
@@ -1082,7 +1240,7 @@ impl<'a> Parser<'a> {
         if !parsed_any {
             self.push_error(
                 "SYN018",
-                "expected lexer action after `->` (`push`, `goto`, `pop`, `as`, `drop`, `keep`, `bof`, `when_count`, or `match_count`)",
+                "expected lexer action after `->` (`push`, `goto`, `pop`, `as`, `drop`, `keep`, `bof`, `when_count`, `match_count`, or `indent`)",
                 start_span,
                 "missing lexer action",
             );

@@ -1,8 +1,8 @@
 use crate::arena::{FileId, Idx};
 use crate::diagnostic::Diagnostics;
 use crate::syntax::ast::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, Comment, CommentKind, CountExprAst,
-    FallbackTargetAst, GrammarFile, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem,
+    Arm, ChannelDecl, ChannelKind, ChannelTarget, Comment, CommentKind, CountExprAst, EofActionAst,
+    EofDecl, FallbackTargetAst, GrammarFile, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem,
     ModeTransitionAst, PrecTier, RepeatKind, RuleBody, RuleDecl, SurfaceExpr, TerminalDecl,
     TerminalValue, TierFixity, UseDecl, UseTarget,
 };
@@ -32,7 +32,7 @@ impl ItemGroup {
     fn of(item: &Item) -> Self {
         match item {
             Item::Use(_) => ItemGroup::Use,
-            Item::Channel(_) => ItemGroup::Channel,
+            Item::Channel(_) | Item::Eof(_) => ItemGroup::Channel,
             Item::Terminal(_) => ItemGroup::Terminal,
             Item::Mode(_) => ItemGroup::Mode,
             Item::Rule(_) => ItemGroup::Rule,
@@ -291,6 +291,7 @@ impl<'a> Formatter<'a> {
             match item {
                 Item::Use(u) => self.format_use(u),
                 Item::Channel(c) => self.format_channel(c),
+                Item::Eof(e) => self.format_eof(e),
                 Item::Mode(m) => self.format_mode(m),
                 Item::Rule(r) => self.format_rule(r),
                 Item::Terminal(_) => unreachable!(),
@@ -446,7 +447,26 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    fn format_eof(&mut self, decl: &EofDecl) {
+        self.format_eof_action(&decl.action);
+    }
+
+    fn format_eof_action(&mut self, action: &EofActionAst) {
+        match action {
+            EofActionAst::None => {}
+            EofActionAst::Error(_) => self.push_str("eof error"),
+            EofActionAst::Dedent { term, .. } => {
+                self.push_str("eof dedent(");
+                self.push_str(&term.name);
+                self.push_char(')');
+            }
+        }
+    }
+
     fn format_mode(&mut self, decl: &ModeDecl) {
+        if decl.is_start {
+            self.push_str("start ");
+        }
         self.push_str("mode ");
         self.push_str(&decl.name.name);
         if let Some(parent) = &decl.parent {
@@ -454,14 +474,14 @@ impl<'a> Formatter<'a> {
             self.push_str(&parent.name);
         }
         self.push_str(" {");
-        if !decl.eof_error && decl.items.is_empty() {
+        if matches!(decl.eof_action, EofActionAst::None) && decl.items.is_empty() {
             self.push_char('}');
             return;
         }
         self.newline();
-        if decl.eof_error {
+        if !matches!(decl.eof_action, EofActionAst::None) {
             self.push_spaces(4);
-            self.push_str("eof error");
+            self.format_eof_action(&decl.eof_action);
             self.newline();
         }
         let max_lhs = decl
@@ -1564,6 +1584,7 @@ fn item_span(item: &Item) -> crate::span::Span {
     match item {
         Item::Use(u) => u.span,
         Item::Channel(c) => c.span,
+        Item::Eof(e) => e.span,
         Item::Terminal(t) => t.span,
         Item::Mode(m) => m.span,
         Item::Rule(r) => r.span,
@@ -1594,6 +1615,19 @@ fn format_lex_action(act: &LexActionAst) -> String {
             MatchTrimAst::Keep(n, _) => parts.push(format!("keep({n})")),
             MatchTrimAst::KeepCount(_) => parts.push("keep(count)".to_string()),
             MatchTrimAst::Drop(n, _) => parts.push(format!("drop({n})")),
+        }
+    }
+    if let Some(ref ind) = act.indent {
+        if ind.tab_width == 8 {
+            parts.push(format!(
+                "indent({}, {})",
+                ind.indent_term.name, ind.dedent_term.name
+            ));
+        } else {
+            parts.push(format!(
+                "indent({}, {}, tab: {})",
+                ind.indent_term.name, ind.dedent_term.name, ind.tab_width
+            ));
         }
     }
     if let Some(ref tr) = act.transition {

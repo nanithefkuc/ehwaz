@@ -2327,3 +2327,253 @@ const selfExt = <T extends/>;
     tsx_driver.push_str("    println!(\"ok\");\n}\n");
     assert_eq!(compile_and_run_rust(&tsx_rs, &tsx_driver).trim(), "ok");
 }
+
+#[test]
+fn conformance_modal_offside_indentation() {
+    let grammar = r#"
+eof dedent(DEDENT)
+
+skip /[ \t\f]+/
+skip /#[^\r\n]*/
+skip /\\(?:\r\n|\r|\n)/
+
+NEWLINE = /\r\n|\r|\n/ -> goto(BOL)
+LPAREN  = "(" -> push(INSIDE)
+RPAREN  = ")" -> pop
+IDENT   = /[a-z_][a-z0-9_]*/
+INT     = /[0-9]+/
+
+start mode BOL {
+    eof dedent(DEDENT)
+    skip "\u{FEFF}" -> bof
+    skip /[ \t\f]*(?:#[^\r\n]*)?(?:\r\n|\r|\n)/
+    skip /[ \t\f]*#[^\r\n]*/
+    skip /[ \t\f]+/ -> indent(INDENT, DEDENT) goto(DEFAULT)
+    skip /[^ \t\f\r\n#]/ -> keep(0) indent(INDENT, DEDENT) goto(DEFAULT)
+}
+
+mode INSIDE : DEFAULT {
+    eof error
+    NEWLINE = /\r\n|\r|\n/
+    skip NEWLINE
+    LPAREN = "(" -> push(INSIDE)
+    RPAREN = ")" -> pop
+}
+
+start program = stmt*
+
+stmt = "if" cond:expr ":" NEWLINE INDENT body:stmt+ DEDENT -> IfStmt
+     | name:IDENT "=" value:expr (NEWLINE | &DEDENT | !stmt_start) -> AssignStmt
+     | "pass" (NEWLINE | &DEDENT | !stmt_start) -> PassStmt
+
+stmt_start = "if" | "pass" | IDENT | INT | LPAREN | NEWLINE | INDENT | DEDENT
+
+expr = INT
+     | IDENT
+     | LPAREN expr ("+" expr)* RPAREN
+"#;
+
+    let fmt1 = format_source(grammar, 100).expect("format offside grammar");
+    let fmt2 = format_source(&fmt1, 100).expect("re-format offside grammar");
+    assert_eq!(fmt1, fmt2, "offside grammar formatting must be idempotent");
+
+    let provider = MemorySourceProvider::new();
+    let compiled = compile_source(
+        "offside",
+        "offside.ehwaz",
+        grammar,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "offside grammar compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+
+    let valid_samples = [
+        // Leading blank/comment lines, BOM, nested 3-level indent + multi-level dedent at EOF
+        "\u{FEFF}# header\n\nif a:\n    if b:\n        if c:\n            pass\nx = 1\n",
+        // Blank/comment lines with arbitrary indentation inside a block + implicit line joining + explicit backslash continuation
+        "if a:\n  # comment at 2 spaces\n\n    x = (\n        1 +\n        2\n    )\n    y = \\\n        3\n  ",
+        // Missing trailing newline at EOF inside nested indented block
+        "if a:\n    if b:\n        pass",
+        // Pure tabs with 8-column stops
+        "if a:\n\tif b:\n\t\tpass\n\tx = 1\n",
+        // Form-feed resets column count
+        "if a:\n    \x0c    x = 1\n",
+        // Trailing comment at EOF without newline
+        "if a:\n    pass\n  # eof comment",
+    ];
+
+    let invalid_samples = [
+        // Leading indentation at top level
+        "  x = 1\n",
+        // Unindent does not match outer level (IndentationError)
+        "if a:\n    x = 1\n  y = 2\n",
+        // Mixed tabs and spaces at same visual column 8 (TabError)
+        "if a:\n\tx = 1\n        y = 2\n",
+        // Mixed spaces (2) then tab (col 8, altcol 1 <= 2) (TabError)
+        "if a:\n  if b:\n\tpass\n",
+        // Unclosed paren at EOF inside INSIDE mode
+        "x = (\n    1 +\n",
+    ];
+
+    let mut expected = Vec::new();
+    for sample in &valid_samples {
+        let tree = parse_source(&compiled, sample)
+            .unwrap_or_else(|e| panic!("interp rejected valid offside sample {sample:?}: {e}"));
+        expected.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+    }
+    for bad in &invalid_samples {
+        parse_source(&compiled, bad).expect_err(&format!(
+            "interp should reject invalid offside sample {bad:?}"
+        ));
+    }
+
+    let gen_rs = emit_rust(&compiled).expect("emit Rust for offside");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in valid_samples.iter().zip(expected.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"gen offside accepts valid\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &invalid_samples {
+        driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"gen offside rejects invalid\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&gen_rs, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_python_3_14_grammar_and_parity() {
+    let py_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python");
+    let provider = FsSourceProvider;
+
+    let py_src = std::fs::read_to_string(py_dir.join("python.ehwaz")).expect("read python.ehwaz");
+    let fmt1 = format_source(&py_src, 100).expect("format python.ehwaz");
+    let fmt2 = format_source(&fmt1, 100).expect("re-format python.ehwaz");
+    assert_eq!(fmt1, fmt2, "python.ehwaz formatting must be idempotent");
+    assert_eq!(
+        py_src, fmt1,
+        "python.ehwaz on disk should match `ehwaz fmt --width 100`"
+    );
+
+    let compiled = compile_source(
+        "python",
+        py_dir.join("python.ehwaz").to_string_lossy().as_ref(),
+        &py_src,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "python.ehwaz Packrat compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+
+    let valid_samples = [
+        // PEP 695 type statement & generic defaults, PEP 634 match/case, soft keywords as identifiers, PEP 758 except A, B:
+        r#"#!/usr/bin/env python3
+from __future__ import annotations
+
+type Pair[T: int = int, *Ts = *tuple[str], **P = ...] = tuple[T, *Ts]
+
+@decorator(key=1)
+async def handle[T](a: T, /, b: int = -2 ** -3, *, match: int = 0) -> Pair[int]:
+    type = match + 1
+    try:
+        async with ctx() as (x, *rest):
+            match x, rest:
+                case [1, *tail] as whole if (n := len(tail)) > 0:
+                    return (type, n)
+                case {"k": Point(0, y=v), **extra}:
+                    yield from (v, extra)
+                case _:
+                    pass
+    except ValueError, TypeError:
+        raise
+    try:
+        pass
+    except* KeyError, IndexError:
+        return (0, 0)
+"#,
+        // PEP 701 arbitrarily nested f-strings, raw f-strings with `\{`, `:=` format spec, `\N{...}`, PEP 750 t-strings
+        r###"
+def formatting(x: float, tag: str) -> tuple[str, object]:
+    nested = f"outer {f"inner {x = !r:>10.{2}f}"}"
+    raw_esc = fr"Software\Python\{tag}\{x:03d}"
+    padded = f'{x:=10f}'
+    named = f"\N{GREEK SMALL LETTER ALPHA}={x}"
+    tmpl = t"hello {tag!s} " t"world {x:.2f}"
+    multiline = (
+        f"""line 1
+        { {1: 2, 3: 4}[1] }"""
+        + """a""""""b"""
+    )
+    return (nested + raw_esc + padded + named + multiline, tmpl)
+"###,
+        // Implicit line joining, backslash continuation, trailing blank/comment at EOF, missing trailing newline
+        "def f(a):\n    x = [\n        i * 2\n        for i in range(10)\n        if i % 2 == 0\n    ]\n    y = \\\n        a.b.c[1:5:2]\n    del a.b[0], x\n    return y",
+    ];
+
+    let invalid_samples = [
+        // Leading indentation at top level
+        "  x = 1\n",
+        // Unindent mismatch (IndentationError)
+        "if True:\n    x = 1\n  y = 2\n",
+        // Mixed tabs and spaces (TabError)
+        "if True:\n\tx = 1\n        y = 2\n",
+        // Cannot assign to function call
+        "f(1) = 2\n",
+        // Cannot mix t-string and normal string literal concatenation
+        "x = t\"a\" \"b\"\n",
+        // Unparenthesized lambda inside f-string
+        "x = f\"{lambda a: a}\"\n",
+        // Unmatched `}` inside f-string
+        "x = f\"}\"\n",
+        // Leading zero decimal integer literal
+        "x = 01\n",
+        // Unparenthesized `except A, B as e:` is forbidden in PEP 758
+        "try:\n    pass\nexcept ValueError, TypeError as e:\n    pass\n",
+        // Cannot mix `except` and `except*` on the same `try`
+        "try:\n    pass\nexcept ValueError:\n    pass\nexcept* KeyError:\n    pass\n",
+    ];
+
+    let mut expected = Vec::new();
+    for sample in &valid_samples {
+        let tree = parse_source(&compiled, sample).unwrap_or_else(|e| {
+            panic!("python.ehwaz interp rejected valid sample:\n{sample}\nerr: {e}")
+        });
+        expected.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+    }
+    for bad in &invalid_samples {
+        parse_source(&compiled, bad)
+            .expect_err(&format!("python.ehwaz interp should reject `{bad:?}`"));
+    }
+
+    let py_rs = emit_rust(&compiled).expect("emit Rust for python.ehwaz");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in valid_samples.iter().zip(expected.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"gen Python accepts valid\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &invalid_samples {
+        driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"gen Python rejects invalid\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&py_rs, &driver).trim(), "ok");
+}

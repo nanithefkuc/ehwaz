@@ -637,7 +637,7 @@ start entry = ("a" "b") | ("a" "c") | "d"?
         classes[0xF0] = 1;
         let dfa = ModeDfa {
             name: "DEFAULT".to_string(),
-            eof_error: false,
+            eof_action: crate::plan::LexEofAction::None,
             classes,
             class_count: 2,
             start: 1,
@@ -650,6 +650,7 @@ start entry = ("a" "b") | ("a" "c") | "d"?
         };
         let lex_plan = LexPlan {
             modes: vec![dfa],
+            start_mode: 0,
             terminals: vec![LexTerminalInfo {
                 id: tid,
                 name: "BYTE".to_string(),

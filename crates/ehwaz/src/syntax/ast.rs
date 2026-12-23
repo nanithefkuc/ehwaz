@@ -31,16 +31,35 @@ pub struct GrammarFile {
 pub enum Item {
     Use(UseDecl),
     Channel(ChannelDecl),
+    Eof(EofDecl),
     Terminal(TerminalDecl),
     Mode(ModeDecl),
     Rule(RuleDecl),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EofActionAst {
+    #[default]
+    None,
+    Error(Span),
+    Dedent {
+        term: Ident,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct EofDecl {
+    pub action: EofActionAst,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModeDecl {
+    pub is_start: bool,
     pub name: Ident,
     pub parent: Option<Ident>,
-    pub eof_error: bool,
+    pub eof_action: EofActionAst,
     pub items: Vec<ModeItem>,
     pub span: Span,
 }
@@ -94,6 +113,14 @@ pub struct CountGuardAst {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndentActionAst {
+    pub indent_term: Ident,
+    pub dedent_term: Ident,
+    pub tab_width: u8,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LexActionAst {
     pub alias: Option<Ident>,
@@ -101,6 +128,7 @@ pub struct LexActionAst {
     pub trim: Option<MatchTrimAst>,
     pub bof_only: bool,
     pub count_guard: Option<CountGuardAst>,
+    pub indent: Option<IndentActionAst>,
     pub span: Span,
 }
 

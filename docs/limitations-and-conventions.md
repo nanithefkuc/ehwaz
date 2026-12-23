@@ -26,7 +26,7 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 
 ### Lexer Limitations
 
-- **Modal lexing**: Stateful `mode NAME [: PARENT] { ... }` blocks, mode stack actions (`push`/`goto`/`pop`), delimiter counters (`count("c")`, `len_sub(N)`, `when_count`, `match_count`), match trimming (`drop`/`keep`), token remapping (`as`), and `bof` guards are supported across all five parser engines. Grammars without modes/actions keep the single-mode DFA fast path.
+- **Modal lexing**: Stateful `[start] mode NAME [: PARENT] { ... }` blocks, mode stack actions (`push`/`goto`/`pop`), delimiter counters (`count("c")`, `len_sub(N)`, `when_count`, `match_count`), declarative off-side indentation (`indent(INDENT, DEDENT [, tab: N])` and `eof dedent(DEDENT)`), match trimming (`drop`/`keep`), token remapping (`as`), and `bof` guards are supported across all five parser engines. Grammars without modes/actions keep the single-mode DFA fast path, and non-indent modal lexers incur zero indentation overhead.
 - **No empty-matching terminals**: Any terminal whose pattern matches the empty string is rejected (`E_LEX_EMPTY_MATCH`).
 - **No word-boundary assertions**: `\b` and `\B` are rejected (`E_LEX_WORD_BOUNDARY`) because dense byte DFAs cannot reliably track Unicode word boundaries across lookbehind/lookahead.
 - **Regular languages only**: Backreferences and arbitrary lookahead/lookbehind assertions are unsupported by `regex-automata` dense DFAs.
@@ -44,7 +44,7 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 - **Strict label targets**: Labels cannot directly capture sequences, empty expressions, nested labels, or heterogeneous alternations (`E_SCHEMA_COMPLEX_LABEL`). Captures of the same field name in one struct/variant must agree on `FieldType` (`E_SCHEMA_HETEROGENEOUS_FIELD`).
 - **All-or-none variant tagging**: Either every top-level arm (and every atom + tier arm in a precedence rule) has `-> Variant`, or none of them do (`E_SCHEMA_MIXED_VARIANTS`). Duplicate delegating targets within the same enum are disallowed (`E_SCHEMA_DUP_DELEGATE`).
 - **No embedded semantic actions**: Grammars declare syntax and AST structure only; custom host-language action code blocks are intentionally excluded to preserve engine and backend independence.
-- **Context-free scope**: Context-sensitive constructs (such as indentation-sensitive off-side blocks, C `typedef` disambiguation, or JavaScript automatic semicolon insertion) cannot be expressed directly in `.ehwaz` without external pre/post-processing.
+- **Context-free scope**: Semantic symbol-table disambiguation (such as resolving whether a C identifier was previously declared via `typedef`) cannot be expressed directly in `.ehwaz` without external type resolution (whereas off-side indentation, newline-sensitive ASI, and modal string/regex lexing *are* natively expressible via modal lexer actions and Packrat/LL predicates).
 - **Monomorphization restriction**: Parameterized rule templates cannot be `start` (`E2009`) and cannot recurse with diverging type arguments (`E2019`).
 
 ### Parser Strategy Limitations

@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::hir::TokenChannel;
-use crate::plan::{CompiledGrammar, LexCountExpr, LexTransition, LexTrim, ModeDfa};
+use crate::plan::{CompiledGrammar, LexCountExpr, LexEofAction, LexTransition, LexTrim, ModeDfa};
 
 use super::names::RustNames;
 
@@ -1088,7 +1088,17 @@ fn emit_modal_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNa
     let mut all_trans: Vec<u32> = Vec::new();
     let mut all_accept: Vec<u16> = Vec::new();
     let mut all_outcomes = Vec::new();
-    let mut meta: Vec<(usize, usize, usize, u32, u32, u16, bool)> = Vec::with_capacity(num_modes);
+    struct ModeMetaEntry {
+        trans_off: usize,
+        accept_off: usize,
+        outcome_off: usize,
+        start: u32,
+        start_bof: u32,
+        class_count: u16,
+        eof_kind: u8,
+        eof_dedent_term: u16,
+    }
+    let mut meta: Vec<ModeMetaEntry> = Vec::with_capacity(num_modes);
     let mut max_state = 0u32;
 
     for (idx, m) in compiled.lex.modes.iter().enumerate() {
@@ -1101,7 +1111,7 @@ fn emit_modal_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNa
             .iter()
             .enumerate()
             .find(|(_, prev)| prev.transitions == m.transitions && prev.accept == m.accept)
-            .map(|(pi, _)| (meta[pi].0, meta[pi].1));
+            .map(|(pi, _)| (meta[pi].trans_off, meta[pi].accept_off));
 
         let (trans_off, acc_off) = if let Some((to, ao)) = reused {
             (to, ao)
@@ -1118,18 +1128,26 @@ fn emit_modal_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNa
             (to, ao)
         };
 
-        meta.push((
+        let (eof_kind, eof_dedent_term) = match m.eof_action {
+            LexEofAction::None => (0u8, u16::MAX),
+            LexEofAction::Error => (1u8, u16::MAX),
+            LexEofAction::Dedent(tid) => (2u8, tid),
+        };
+        meta.push(ModeMetaEntry {
             trans_off,
-            acc_off,
-            out_off,
-            m.start,
-            m.start_bof,
-            m.class_count,
-            m.eof_error,
-        ));
+            accept_off: acc_off,
+            outcome_off: out_off,
+            start: m.start,
+            start_bof: m.start_bof,
+            class_count: m.class_count,
+            eof_kind,
+            eof_dedent_term,
+        });
     }
 
     let use_u16_trans = max_state <= u16::MAX as u32;
+    let uses_indent = compiled.lex.uses_indent();
+    let start_mode = compiled.lex.start_mode as usize;
 
     write_term_channel_and_eof(out, compiled);
     writeln!(
@@ -1137,6 +1155,13 @@ fn emit_modal_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNa
         "#[allow(dead_code)]\npub const LEX_HAS_TRIVIA: bool = {has_trivia};"
     )
     .ok();
+    if start_mode != 0 {
+        writeln!(
+            out,
+            "#[allow(dead_code)]\nconst LEX_START_MODE: usize = {start_mode};"
+        )
+        .ok();
+    }
 
     writeln!(
         out,
@@ -1160,9 +1185,46 @@ fn emit_modal_lexer(out: &mut String, compiled: &CompiledGrammar, names: &RustNa
     }
     writeln!(out, "];").ok();
 
-    writeln!(
-        out,
-        "#[allow(dead_code)]
+    if uses_indent {
+        writeln!(
+            out,
+            "#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct LexModeMeta {{
+    trans_off: usize,
+    accept_off: usize,
+    outcome_off: usize,
+    start: u32,
+    start_bof: u32,
+    class_count: usize,
+    eof_kind: u8,
+    eof_dedent_term: u16,
+}}
+
+#[allow(dead_code)]
+const LEX_MODE_META: [LexModeMeta; {num_modes}] = ["
+        )
+        .ok();
+        for e in meta {
+            writeln!(
+                out,
+                "    LexModeMeta {{ trans_off: {}, accept_off: {}, outcome_off: {}, start: {}, start_bof: {}, class_count: {}, eof_kind: {}, eof_dedent_term: {} }},",
+                e.trans_off,
+                e.accept_off,
+                e.outcome_off,
+                e.start,
+                e.start_bof,
+                e.class_count,
+                e.eof_kind,
+                e.eof_dedent_term,
+            )
+            .ok();
+        }
+        writeln!(out, "];").ok();
+    } else {
+        writeln!(
+            out,
+            "#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct LexModeMeta {{
     trans_off: usize,
@@ -1176,16 +1238,25 @@ struct LexModeMeta {{
 
 #[allow(dead_code)]
 const LEX_MODE_META: [LexModeMeta; {num_modes}] = ["
-    )
-    .ok();
-    for (trans_off, accept_off, outcome_off, start, start_bof, cc, eof_error) in meta {
-        writeln!(
-            out,
-            "    LexModeMeta {{ trans_off: {trans_off}, accept_off: {accept_off}, outcome_off: {outcome_off}, start: {start}, start_bof: {start_bof}, class_count: {cc}, eof_error: {eof_error} }},"
         )
         .ok();
+        for e in meta {
+            let eof_error = e.eof_kind == 1;
+            writeln!(
+                out,
+                "    LexModeMeta {{ trans_off: {}, accept_off: {}, outcome_off: {}, start: {}, start_bof: {}, class_count: {}, eof_error: {} }},",
+                e.trans_off,
+                e.accept_off,
+                e.outcome_off,
+                e.start,
+                e.start_bof,
+                e.class_count,
+                eof_error,
+            )
+            .ok();
+        }
+        writeln!(out, "];").ok();
     }
-    writeln!(out, "];").ok();
 
     if use_u16_trans {
         write_wrapped_array(
@@ -1209,6 +1280,11 @@ const LEX_MODE_META: [LexModeMeta; {num_modes}] = ["
         |v| *v,
     );
 
+    let indent_outcome_fields = if uses_indent {
+        "    indent_term: u16,\n    dedent_term: u16,\n    indent_tab: u8,\n"
+    } else {
+        ""
+    };
     writeln!(
         out,
         "#[allow(dead_code)]
@@ -1227,7 +1303,7 @@ struct LexOutcome {{
     guard_byte: u8,
     guard_fb_term: u16,
     guard_fb_channel: u8,
-}}
+{indent_outcome_fields}}}
 
 #[allow(dead_code)]
 const LEX_OUTCOMES: &[LexOutcome] = &["
@@ -1275,13 +1351,36 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
                 },
             ),
         };
-        writeln!(
-            out,
-            "    LexOutcome {{ term: {term}, channel: {channel}, tr_kind: {tr_kind}, tr_mode: {tr_mode}, tr_count_kind: {tr_count_kind}, tr_count_arg: {tr_count_arg}, tr_count_min: {tr_count_min}, trim_kind: {trim_kind}, trim_arg: {trim_arg}, guard_kind: {guard_kind}, guard_byte: {guard_byte}, guard_fb_term: {guard_fb_term}, guard_fb_channel: {guard_fb_channel} }},"
-        )
-        .ok();
+        if uses_indent {
+            let (indent_term, dedent_term, indent_tab) = match oc.indent {
+                None => (u16::MAX, u16::MAX, 0u8),
+                Some(ind) => (ind.indent_term, ind.dedent_term, ind.tab_width),
+            };
+            writeln!(
+                out,
+                "    LexOutcome {{ term: {term}, channel: {channel}, tr_kind: {tr_kind}, tr_mode: {tr_mode}, tr_count_kind: {tr_count_kind}, tr_count_arg: {tr_count_arg}, tr_count_min: {tr_count_min}, trim_kind: {trim_kind}, trim_arg: {trim_arg}, guard_kind: {guard_kind}, guard_byte: {guard_byte}, guard_fb_term: {guard_fb_term}, guard_fb_channel: {guard_fb_channel}, indent_term: {indent_term}, dedent_term: {dedent_term}, indent_tab: {indent_tab} }},"
+            )
+            .ok();
+        } else {
+            writeln!(
+                out,
+                "    LexOutcome {{ term: {term}, channel: {channel}, tr_kind: {tr_kind}, tr_mode: {tr_mode}, tr_count_kind: {tr_count_kind}, tr_count_arg: {tr_count_arg}, tr_count_min: {tr_count_min}, trim_kind: {trim_kind}, trim_arg: {trim_arg}, guard_kind: {guard_kind}, guard_byte: {guard_byte}, guard_fb_term: {guard_fb_term}, guard_fb_channel: {guard_fb_channel} }},"
+            )
+            .ok();
+        }
     }
     writeln!(out, "];").ok();
+
+    let indent_err_arm_strict = if uses_indent {
+        "\n                ScanStep::IndentError(s, e, msg) => return Err(Self::build_indent_error(source, s, e, msg)),"
+    } else {
+        ""
+    };
+    let indent_err_arm_recover = if uses_indent {
+        "\n                ScanStep::IndentError(s, e, msg) => {\n                    if errors.len() < max_errors {\n                        errors.push(Self::build_indent_error(source, s, e, msg));\n                    } else {\n                        break;\n                    }\n                }"
+    } else {
+        ""
+    };
 
     let tokenize_body = if has_trivia {
         format!(
@@ -1297,7 +1396,7 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
                 }}
                 ScanStep::Eof => break,
                 ScanStep::Error(bad_pos) => return Err(Self::build_lex_error(source, bad_pos)),
-                ScanStep::EofError => return Err(Self::build_eof_error(source)),
+                ScanStep::EofError => return Err(Self::build_eof_error(source)),{indent_err_arm_strict}
             }}
         }}
         if SENTINELS > 0 {{
@@ -1320,7 +1419,7 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
                 }}
                 ScanStep::Eof => break,
                 ScanStep::Error(bad_pos) => return Err(Self::build_lex_error(source, bad_pos)),
-                ScanStep::EofError => return Err(Self::build_eof_error(source)),
+                ScanStep::EofError => return Err(Self::build_eof_error(source)),{indent_err_arm_strict}
             }}
         }}
         if SENTINELS > 0 {{
@@ -1361,7 +1460,7 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
                         errors.push(Self::build_eof_error(source));
                     }}
                     break;
-                }}
+                }}{indent_err_arm_recover}
             }}
         }}
         if SENTINELS > 0 {{
@@ -1398,7 +1497,7 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
                         errors.push(Self::build_eof_error(source));
                     }}
                     break;
-                }}
+                }}{indent_err_arm_recover}
             }}
         }}
         if SENTINELS > 0 {{
@@ -1411,6 +1510,221 @@ const LEX_OUTCOMES: &[LexOutcome] = &["
         )
     };
 
+    let init_mode_expr = if start_mode != 0 {
+        "LEX_START_MODE"
+    } else {
+        "0"
+    };
+    let scan_step_variant = if uses_indent {
+        "\n    IndentError(usize, usize, &'static str),"
+    } else {
+        ""
+    };
+    let lexer_indent_fields = if uses_indent {
+        "\n    indent_stack: Vec<(u32, u32)>,\n    pending_indent: Option<(u16, u32, u32)>,\n    pending_dedents: u32,\n    pending_dedent_term: u16,\n    pending_dedent_pos: u32,\n    pending_indent_err: Option<(usize, usize, &'static str)>,"
+    } else {
+        ""
+    };
+    let lexer_indent_init = if uses_indent {
+        "\n            indent_stack: vec![(0, 0)],\n            pending_indent: None,\n            pending_dedents: 0,\n            pending_dedent_term: 0,\n            pending_dedent_pos: 0,\n            pending_indent_err: None,"
+    } else {
+        ""
+    };
+    let drain_pending_code = if uses_indent {
+        "        if let Some((tid, s, e)) = self.pending_indent.take() {
+            return ScanStep::Token(Token::new(TokenKind::from_u16_lossy(tid), s, e), false);
+        }
+        if self.pending_dedents > 0 {
+            self.pending_dedents -= 1;
+            let p = self.pending_dedent_pos;
+            return ScanStep::Token(
+                Token::new(TokenKind::from_u16_lossy(self.pending_dedent_term), p, p),
+                false,
+            );
+        }
+        if let Some((s, e, msg)) = self.pending_indent_err.take() {
+            return ScanStep::IndentError(s, e, msg);
+        }\n"
+    } else {
+        ""
+    };
+    let indent_emit_code = if uses_indent {
+        "            self.pos = tok_end;
+            let emits_self = oc.channel != 1 && oc.term != u16::MAX;
+            if oc.indent_tab != 0 && !(tok_end == len && tok_end > p) {
+                let tab = oc.indent_tab as u32;
+                let mut col = 0u32;
+                let mut altcol = 0u32;
+                let mut k = p;
+                while k < tok_end {
+                    match bytes[k] {
+                        b' ' => {
+                            col += 1;
+                            altcol += 1;
+                        }
+                        b'\\t' => {
+                            col = (col / tab + 1) * tab;
+                            altcol += 1;
+                        }
+                        b'\\x0c' => {
+                            col = 0;
+                            altcol = 0;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let &(top_col, top_alt) = self.indent_stack.last().unwrap_or(&(0, 0));
+                if col == top_col {
+                    if altcol != top_alt {
+                        let msg = \"inconsistent use of tabs and spaces in indentation\";
+                        if emits_self {
+                            self.pending_indent_err = Some((p, tok_end, msg));
+                        } else {
+                            return ScanStep::IndentError(p, tok_end, msg);
+                        }
+                    }
+                } else if col > top_col {
+                    if altcol <= top_alt {
+                        let msg = \"inconsistent use of tabs and spaces in indentation\";
+                        if emits_self {
+                            self.pending_indent_err = Some((p, tok_end, msg));
+                        } else {
+                            return ScanStep::IndentError(p, tok_end, msg);
+                        }
+                    } else {
+                        self.indent_stack.push((col, altcol));
+                        if emits_self {
+                            self.pending_indent = Some((oc.indent_term, p as u32, tok_end as u32));
+                        } else {
+                            return ScanStep::Token(
+                                Token::new(
+                                    TokenKind::from_u16_lossy(oc.indent_term),
+                                    p as u32,
+                                    tok_end as u32,
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                } else {
+                    let mut dedents = 0u32;
+                    while self.indent_stack.len() > 1
+                        && self.indent_stack.last().is_some_and(|&(c, _)| c > col)
+                    {
+                        self.indent_stack.pop();
+                        dedents += 1;
+                    }
+                    let &(matched_col, matched_alt) = self.indent_stack.last().unwrap_or(&(0, 0));
+                    if matched_col != col {
+                        let msg = \"unindent does not match any outer indentation level\";
+                        if emits_self {
+                            self.pending_indent_err = Some((p, tok_end, msg));
+                        } else {
+                            return ScanStep::IndentError(p, tok_end, msg);
+                        }
+                    } else if matched_alt != altcol {
+                        let msg = \"inconsistent use of tabs and spaces in indentation\";
+                        if emits_self {
+                            self.pending_indent_err = Some((p, tok_end, msg));
+                        } else {
+                            return ScanStep::IndentError(p, tok_end, msg);
+                        }
+                    } else if dedents > 0 {
+                        if emits_self {
+                            self.pending_dedents = dedents;
+                            self.pending_dedent_term = oc.dedent_term;
+                            self.pending_dedent_pos = tok_end as u32;
+                        } else {
+                            if dedents > 1 {
+                                self.pending_dedents = dedents - 1;
+                                self.pending_dedent_term = oc.dedent_term;
+                                self.pending_dedent_pos = tok_end as u32;
+                            }
+                            return ScanStep::Token(
+                                Token::new(
+                                    TokenKind::from_u16_lossy(oc.dedent_term),
+                                    tok_end as u32,
+                                    tok_end as u32,
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            if !emits_self {
+                continue;
+            }
+            return ScanStep::Token(
+                Token::new(
+                    TokenKind::from_u16_lossy(oc.term),
+                    p as u32,
+                    tok_end as u32,
+                ),
+                oc.channel == 2,
+            );"
+    } else {
+        "            self.pos = tok_end;
+            if oc.channel == 1 || oc.term == u16::MAX {
+                continue;
+            }
+            return ScanStep::Token(
+                Token::new(
+                    TokenKind::from_u16_lossy(oc.term),
+                    p as u32,
+                    tok_end as u32,
+                ),
+                oc.channel == 2,
+            );"
+    };
+    let eof_code = if uses_indent {
+        "        let eof_meta = LEX_MODE_META[self.mode];
+        if eof_meta.eof_kind == 2 && self.indent_stack.len() > 1 {
+            self.indent_stack.pop();
+            let eof = len as u32;
+            return ScanStep::Token(
+                Token::new(TokenKind::from_u16_lossy(eof_meta.eof_dedent_term), eof, eof),
+                false,
+            );
+        }
+        if !self.eof_reported && eof_meta.eof_kind == 1 {
+            self.eof_reported = true;
+            return ScanStep::EofError;
+        }
+        ScanStep::Eof"
+    } else {
+        "        if !self.eof_reported && LEX_MODE_META[self.mode].eof_error {
+            self.eof_reported = true;
+            return ScanStep::EofError;
+        }
+        ScanStep::Eof"
+    };
+    let indent_error_helper = if uses_indent {
+        "
+    #[cold]
+    #[inline(never)]
+    fn build_indent_error(source: &str, start: usize, end: usize, msg: &'static str) -> ParseError {
+        ParseError {
+            code: \"E_LEX_UNEXPECTED\",
+            message: msg.to_string(),
+            start: start as u32,
+            end: end as u32,
+            found: Some(source[start..end].to_string()),
+            expected: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+"
+    } else {
+        ""
+    };
+    let next_tok_indent_arm = if uses_indent {
+        "\n            ScanStep::IndentError(s, e, msg) => Some(Err(Self::build_indent_error(self.source, s, e, msg))),"
+    } else {
+        ""
+    };
+
     writeln!(
         out,
         "#[derive(Debug, Clone, Copy)]
@@ -1418,7 +1732,7 @@ enum ScanStep {{
     Token(Token, bool),
     Eof,
     Error(usize),
-    EofError,
+    EofError,{scan_step_variant}
 }}
 
 #[allow(dead_code)]
@@ -1430,7 +1744,7 @@ pub struct Lexer<'src> {{
     frame_count: u32,
     stack: Vec<(u16, u32)>,
     eof_reported: bool,
-    zero_advance: u32,
+    zero_advance: u32,{lexer_indent_fields}
 }}
 
 #[allow(dead_code)]
@@ -1440,11 +1754,11 @@ impl<'src> Lexer<'src> {{
         Self {{
             source,
             pos: 0,
-            mode: 0,
+            mode: {init_mode_expr},
             frame_count: 0,
             stack: Vec::new(),
             eof_reported: false,
-            zero_advance: 0,
+            zero_advance: 0,{lexer_indent_init}
         }}
     }}
 
@@ -1476,7 +1790,7 @@ impl<'src> Lexer<'src> {{
 
     #[inline]
     fn scan_step(&mut self) -> ScanStep {{
-        let bytes = self.source.as_bytes();
+{drain_pending_code}        let bytes = self.source.as_bytes();
         let len = bytes.len();
         while self.pos < len {{
             let p = self.pos;
@@ -1624,25 +1938,10 @@ impl<'src> Lexer<'src> {{
                 _ => {{}}
             }}
 
-            self.pos = tok_end;
-            if oc.channel == 1 || oc.term == u16::MAX {{
-                continue;
-            }}
-            return ScanStep::Token(
-                Token::new(
-                    TokenKind::from_u16_lossy(oc.term),
-                    p as u32,
-                    tok_end as u32,
-                ),
-                oc.channel == 2,
-            );
+{indent_emit_code}
         }}
 
-        if !self.eof_reported && LEX_MODE_META[self.mode].eof_error {{
-            self.eof_reported = true;
-            return ScanStep::EofError;
-        }}
-        ScanStep::Eof
+{eof_code}
     }}
 
     #[cold]
@@ -1674,7 +1973,7 @@ impl<'src> Lexer<'src> {{
             expected: Vec::new(),
             rules: Vec::new(),
         }}
-    }}
+    }}{indent_error_helper}
 
     #[inline]
     pub fn next_token(&mut self) -> Option<Result<(Token, bool), ParseError>> {{
@@ -1686,7 +1985,7 @@ impl<'src> Lexer<'src> {{
                 self.pos = err.end as usize;
                 Some(Err(err))
             }}
-            ScanStep::EofError => Some(Err(Self::build_eof_error(self.source))),
+            ScanStep::EofError => Some(Err(Self::build_eof_error(self.source))),{next_tok_indent_arm}
         }}
     }}
 

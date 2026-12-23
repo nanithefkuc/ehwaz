@@ -61,6 +61,21 @@ pub struct LexCountGuard {
     pub fallback_channel: TokenChannel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexEofAction {
+    #[default]
+    None,
+    Error,
+    Dedent(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexIndentAction {
+    pub indent_term: u16,
+    pub dedent_term: u16,
+    pub tab_width: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LexRuleOutcome {
     pub term: Option<u16>,
@@ -68,12 +83,13 @@ pub struct LexRuleOutcome {
     pub transition: LexTransition,
     pub trim: LexTrim,
     pub count_guard: Option<LexCountGuard>,
+    pub indent: Option<LexIndentAction>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ModeDfa {
     pub name: String,
-    pub eof_error: bool,
+    pub eof_action: LexEofAction,
     pub classes: [u8; 256],
     pub class_count: u16,
     pub start: u32,
@@ -100,6 +116,7 @@ pub struct LexTerminalInfo {
 #[derive(Debug, Clone)]
 pub struct LexPlan {
     pub modes: Vec<ModeDfa>,
+    pub start_mode: u16,
     pub terminals: Vec<LexTerminalInfo>,
     pub eof_kind: u16,
 }
@@ -110,10 +127,18 @@ impl LexPlan {
     }
 
     pub fn is_simple(&self) -> bool {
-        self.modes.len() == 1
+        self.start_mode == 0
+            && self.modes.len() == 1
             && self.modes[0].outcomes.is_empty()
-            && !self.modes[0].eof_error
+            && self.modes[0].eof_action == LexEofAction::None
             && self.modes[0].start_bof == self.modes[0].start
+    }
+
+    pub fn uses_indent(&self) -> bool {
+        self.modes.iter().any(|m| {
+            matches!(m.eof_action, LexEofAction::Dedent(_))
+                || m.outcomes.iter().any(|o| o.indent.is_some())
+        })
     }
 }
 

@@ -94,11 +94,27 @@ pub struct CountGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModeEofAction {
+    #[default]
+    None,
+    Error,
+    Dedent(TermId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndentAction {
+    pub indent_term: TermId,
+    pub dedent_term: TermId,
+    pub tab_width: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LexAction {
     pub transition: ModeTransition,
     pub trim: MatchTrim,
     pub bof_only: bool,
     pub count_guard: Option<CountGuard>,
+    pub indent: Option<IndentAction>,
 }
 
 impl LexAction {
@@ -107,6 +123,7 @@ impl LexAction {
             && self.trim == MatchTrim::None
             && !self.bof_only
             && self.count_guard.is_none()
+            && self.indent.is_none()
     }
 }
 
@@ -126,7 +143,7 @@ pub struct LexRule {
 pub struct LexMode {
     pub id: ModeId,
     pub name: String,
-    pub eof_error: bool,
+    pub eof_action: ModeEofAction,
     pub rules: Vec<LexRule>,
     pub span: Span,
 }
@@ -270,6 +287,7 @@ pub struct Hir {
     pub skip_terms: Vec<TermId>,
     pub trivia_terms: Vec<TermId>,
     pub modes: Arena<ModeId, LexMode>,
+    pub start_mode: ModeId,
 }
 
 impl Hir {
@@ -287,6 +305,7 @@ impl Hir {
             skip_terms: Vec::new(),
             trivia_terms: Vec::new(),
             modes: Arena::new(),
+            start_mode: ModeId(0),
         }
     }
 

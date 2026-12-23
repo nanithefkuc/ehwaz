@@ -12,11 +12,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::arena::{Idx, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::{
-    CountExpr, Hir, LexMode, LexRule, MatchTrim, ModeTransition, RegexFlags, Terminal, TerminalKind,
+    CountExpr, Hir, LexMode, LexRule, MatchTrim, ModeEofAction, ModeTransition, RegexFlags,
+    Terminal, TerminalKind,
 };
 use crate::plan::{
-    LexCountExpr, LexCountGuard, LexPlan, LexRuleOutcome, LexTerminalInfo, LexTransition, LexTrim,
-    ModeDfa,
+    LexCountExpr, LexCountGuard, LexEofAction, LexIndentAction, LexPlan, LexRuleOutcome,
+    LexTerminalInfo, LexTransition, LexTrim, ModeDfa,
 };
 use crate::span::Span;
 
@@ -48,12 +49,12 @@ pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
     let eof_kind = hir.terminals.len() as u16;
 
     // Fast simple path: either `hir.modes` wasn't populated (direct HIR unit tests)
-    // or there is only DEFAULT with no actions, no bof rules, no eof_error, and 1:1 terminal mapping.
+    // or there is only DEFAULT with no actions, no bof rules, no eof action, and 1:1 terminal mapping.
     let use_simple = if hir.modes.is_empty() {
         true
-    } else if hir.modes.len() == 1 {
+    } else if hir.modes.len() == 1 && hir.start_mode.index() == 0 {
         let m = &hir.modes[crate::arena::ModeId::from_index(0)];
-        !m.eof_error
+        m.eof_action == ModeEofAction::None
             && m.rules.len() == hir.terminals.len()
             && m.rules.iter().enumerate().all(|(i, r)| {
                 r.action.is_noop()
@@ -67,7 +68,8 @@ pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
     if use_simple {
         if hir.terminals.is_empty() {
             return Ok(LexPlan {
-                modes: vec![empty_mode_dfa("DEFAULT".to_string(), false)],
+                modes: vec![empty_mode_dfa("DEFAULT".to_string(), LexEofAction::None)],
+                start_mode: 0,
                 terminals,
                 eof_kind,
             });
@@ -91,6 +93,7 @@ pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
 
         return Ok(LexPlan {
             modes: vec![mode],
+            start_mode: 0,
             terminals,
             eof_kind,
         });
@@ -110,15 +113,24 @@ pub fn compile(hir: &Hir) -> Result<LexPlan, Diagnostics> {
 
     Ok(LexPlan {
         modes: compiled_modes,
+        start_mode: hir.start_mode.index() as u16,
         terminals,
         eof_kind,
     })
 }
 
-fn empty_mode_dfa(name: String, eof_error: bool) -> ModeDfa {
+fn lower_eof_action_plan(a: ModeEofAction) -> LexEofAction {
+    match a {
+        ModeEofAction::None => LexEofAction::None,
+        ModeEofAction::Error => LexEofAction::Error,
+        ModeEofAction::Dedent(tid) => LexEofAction::Dedent(tid.index() as u16),
+    }
+}
+
+fn empty_mode_dfa(name: String, eof_action: LexEofAction) -> ModeDfa {
     ModeDfa {
         name,
-        eof_error,
+        eof_action,
         classes: [0; 256],
         class_count: 1,
         start: 0,
@@ -163,12 +175,18 @@ fn rule_to_outcome(rule: &LexRule) -> LexRuleOutcome {
         fallback_term: g.fallback_term.map(|t| t.index() as u16),
         fallback_channel: g.fallback_channel,
     });
+    let indent = rule.action.indent.map(|ind| LexIndentAction {
+        indent_term: ind.indent_term.index() as u16,
+        dedent_term: ind.dedent_term.index() as u16,
+        tab_width: ind.tab_width,
+    });
     LexRuleOutcome {
         term: rule.emit_term.map(|t| t.index() as u16),
         channel: rule.channel,
         transition,
         trim,
         count_guard,
+        indent,
     }
 }
 
@@ -182,8 +200,9 @@ fn lower_count_expr_plan(c: CountExpr) -> LexCountExpr {
 }
 
 fn compile_lex_mode(mode: &LexMode) -> Result<ModeDfa, Diagnostics> {
+    let eof_action = lower_eof_action_plan(mode.eof_action);
     if mode.rules.is_empty() {
-        return Ok(empty_mode_dfa(mode.name.clone(), mode.eof_error));
+        return Ok(empty_mode_dfa(mode.name.clone(), eof_action));
     }
     if mode.rules.len() > u16::MAX as usize {
         let mut diags = Diagnostics::new();
@@ -207,13 +226,8 @@ fn compile_lex_mode(mode: &LexMode) -> Result<ModeDfa, Diagnostics> {
         let dfa = build_anchored_dfa(&patterns)?;
         let start_sid = get_anchored_start(&dfa)?;
         check_empty_matches_rules(&dfa, start_sid, &mode.rules, None)?;
-        let mut mdfa = lower_rules_mode_dfa(
-            &dfa,
-            start_sid,
-            &mode.rules,
-            mode.name.clone(),
-            mode.eof_error,
-        )?;
+        let mut mdfa =
+            lower_rules_mode_dfa(&dfa, start_sid, &mode.rules, mode.name.clone(), eof_action)?;
         mdfa.outcomes = outcomes;
         return Ok(mdfa);
     }
@@ -302,7 +316,7 @@ fn compile_lex_mode(mode: &LexMode) -> Result<ModeDfa, Diagnostics> {
 
     let raw = ModeDfa {
         name: mode.name.clone(),
-        eof_error: mode.eof_error,
+        eof_action,
         classes,
         class_count: u16::try_from(class_count).expect("at most 256 byte classes"),
         start: start_normal,
@@ -384,7 +398,7 @@ fn lower_rules_mode_dfa(
     start_sid: StateID,
     rules: &[LexRule],
     name: String,
-    eof_error: bool,
+    eof_action: LexEofAction,
 ) -> Result<ModeDfa, Diagnostics> {
     let byte_classes = dfa.byte_classes();
     let class_count_usize = byte_classes
@@ -409,7 +423,7 @@ fn lower_rules_mode_dfa(
     if dfa.is_dead_state(start_sid) {
         return Ok(ModeDfa {
             name,
-            eof_error,
+            eof_action,
             classes,
             class_count,
             start: 0,
@@ -444,7 +458,7 @@ fn lower_rules_mode_dfa(
 
     Ok(optimize_mode_dfa(ModeDfa {
         name,
-        eof_error,
+        eof_action,
         classes,
         class_count,
         start: start_logical,
@@ -829,7 +843,7 @@ fn lower_mode_dfa(
     if dfa.is_dead_state(start_sid) {
         return Ok(ModeDfa {
             name: "DEFAULT".to_string(),
-            eof_error: false,
+            eof_action: LexEofAction::None,
             classes,
             class_count,
             start: 0,
@@ -905,7 +919,7 @@ fn lower_mode_dfa(
 
     Ok(optimize_mode_dfa(ModeDfa {
         name: "DEFAULT".to_string(),
-        eof_error: false,
+        eof_action: LexEofAction::None,
         classes,
         class_count,
         start: start_logical,
@@ -958,7 +972,7 @@ fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
     let start_live = dfa.start != 0 && live[dfa.start as usize];
     let bof_live = dfa.start_bof != 0 && live[dfa.start_bof as usize];
     if !start_live && !bof_live {
-        return empty_mode_dfa(dfa.name, dfa.eof_error);
+        return empty_mode_dfa(dfa.name, dfa.eof_action);
     }
 
     // Collect dead (0) + all live states in ascending order.
@@ -1162,7 +1176,7 @@ fn optimize_mode_dfa(dfa: ModeDfa) -> ModeDfa {
 
     ModeDfa {
         name: dfa.name,
-        eof_error: dfa.eof_error,
+        eof_action: dfa.eof_action,
         classes: new_classes,
         class_count: u16::try_from(new_cc).expect("at most 256 byte classes"),
         start: final_start,

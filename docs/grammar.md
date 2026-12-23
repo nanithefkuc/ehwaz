@@ -174,7 +174,7 @@ HEX_LIT        = /0[xX]{HEX}+/
 
 - Fragment declarations require a `/regex/` RHS (`SYN006`) and an `UPPERCASE` name.
 - Reference fragments inside other fragments or terminal regexes with `{NAME}`.
-- Expansion respects regex escapes (`\Q...\E`, `\p{...}`, `\P{...}`), character classes `[...]` (including nested classes), and `#` comments under the `x` flag—none of those are mistakenly expanded.
+- Expansion respects regex escapes (`\Q...\E`, `\p{...}`, `\P{...}`, `\u{...}`, `\U{...}`, `\x{...}`), character classes `[...]` (including nested classes), and `#` comments under the `x` flag—none of those are mistakenly expanded.
 - When a fragment's flags differ from the enclosing regex's flags, Ehwaz wraps the expanded fragment in an inline flag group such as `(?i-s:...)`; otherwise it wraps it in `(?:...)`.
 - Cyclic fragments fail with `E2012`; undefined fragments fail with `E2013`.
 - Referencing a fragment in a parser rule (`E2011`) or channel (`E2014`) is an error.
@@ -205,16 +205,25 @@ trivia C_BLOCK
 - **`trivia`**: Preserved in `Tree::tokens` with `trivia_mask[i] == true`, skipped by the parser during lookahead and consumption, and omitted by `format_sexpr()`.
 - A terminal cannot belong to both `skip` and `trivia` (`E2015`).
 
-### Stateful Lexer Modes, Actions & Counted Delimiters
+### Stateful Lexer Modes, Actions, Counted Delimiters & Off-Side Indentation
 
-Grammars with nested comments, string interpolation, newline suppression inside delimiters, or counted delimiters (such as Kotlin multi-dollar strings) can declare lexer modes and per-rule actions (`-> <actions>`):
+Grammars with nested comments, string interpolation, newline suppression inside delimiters, counted delimiters (such as Kotlin multi-dollar strings or Rust raw strings), or off-side indentation (such as Python) can declare lexer modes and per-rule actions (`-> <actions>`):
 
 ```ehwaz
+eof dedent(DEDENT)
 skip /#![^\r\n]*/ -> bof
 skip "/*" -> push(BLOCK_COMMENT)
+NEWLINE = /\r\n|\r|\n/ -> goto(BOL)
 LPAREN = "(" -> push(INSIDE)
 RPAREN = ")" -> pop
 INTERP_PREFIX = /\$+"/ -> drop(1) push(STRING_PREFIX, count("$"))
+
+start mode BOL {
+    eof dedent(DEDENT)
+    skip /[ \t\f]*(?:#[^\r\n]*)?(?:\r\n|\r|\n)/
+    skip /[ \t\f]+/ -> indent(INDENT, DEDENT) goto(DEFAULT)
+    skip /[^ \t\f\r\n#]/ -> keep(0) indent(INDENT, DEDENT) goto(DEFAULT)
+}
 
 mode BLOCK_COMMENT {
     eof error
@@ -224,18 +233,22 @@ mode BLOCK_COMMENT {
 }
 
 mode INSIDE : DEFAULT {
-    skip NL
+    eof error
+    NEWLINE = /\r\n|\r|\n/
+    skip NEWLINE
 }
 ```
 
-- **`mode NAME [: PARENT] { ... }`**: Declares a lexer mode. Inheriting from `: PARENT` (or `: DEFAULT`) copies parent rules unless overridden by name/pattern. `eof error` makes reaching EOF in that mode a lex error (e.g., unclosed block comments or strings). Cycles (`E2027`) and undefined parent modes (`E2028`) are rejected.
+- **`[start] mode NAME [: PARENT] { ... }`**: Declares a lexer mode. Marking at most one mode `start mode` starts lexing in that mode while keeping `DEFAULT` as mode `0` for top-level terminals and inline string literals (duplicate `start mode` emits `E2029`). Inheriting from `: PARENT` (or `: DEFAULT`) copies parent rules unless overridden by name/pattern. Cycles (`E2027`) and undefined parent modes (`E2028`) are rejected.
+- **EOF directives (`eof error` / `eof dedent(DEDENT)`)**: Allowed at top level (for `DEFAULT`) and inside any `mode { ... }`. `eof error` makes reaching EOF in that mode a lex error; `eof dedent(DEDENT)` flushes every open indentation level on the stack as zero-width `DEDENT` tokens before returning EOF.
 - **Mode transitions**: `push(MODE [, count_expr])`, `goto(MODE [, count_expr])`, `pop`. Each stack frame carries an optional `u32` delimiter count (`INT`, `count("c")`, or `len_sub(N)`).
-- **Match rewriting & guards**:
+- **Match rewriting, guards & indentation**:
   - `as TERM`: Emit matched text under another terminal's token kind.
   - `drop(N)` / `keep(N | count)`: Trim the matched span before advancing (unmatched suffix is re-lexed in the target mode).
-  - `bof`: Restrict the rule to byte offset `0` (beginning of file, e.g. shebang lines).
+  - `bof`: Restrict the rule to byte offset `0` (beginning of file, e.g. shebang lines or UTF-8 BOM).
   - `when_count("c", else: TERM | skip)` / `match_count("c", else: TERM | skip)`: Guard a rule against the active mode frame's delimiter count (split-excess prefix vs. exact count).
-- Single-mode grammars without mode blocks or actions continue to compile to Ehwaz's zero-overhead single-mode DFA fast path.
+  - `indent(INDENT, DEDENT [, tab: N])`: Measures leading whitespace columns (default `tab: 8`, `\f` form-feed reset, Python 3 dual-column `(col, altcol)` mixed-tab/space `TabError` and unindent `IndentationError` checks, and trailing-whitespace-at-EOF handling), emitting `INDENT` on deeper levels or one or more zero-width `DEDENT` tokens on dedent. Undeclared `INDENT` / `DEDENT` names are auto-registered as synthetic parser-visible terminals.
+- Single-mode grammars without mode blocks or actions continue to compile to Ehwaz's zero-overhead single-mode DFA fast path; modal grammars without `indent(...)` / `eof dedent(...)` emit zero indentation state or branches.
 
 ---
 

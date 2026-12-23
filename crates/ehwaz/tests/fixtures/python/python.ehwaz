@@ -1,0 +1,1037 @@
+// Python 3.14 Grammar for Ehwaz v2 (Packrat + Pratt + Modal Off-Side Indentation Lexer)
+//
+// Derived directly from CPython 3.14 `Grammar/python.gram`:
+// - Declarative off-side indentation via `start mode BOL`, `indent(INDENT, DEDENT)` (with
+//   8-column tab stops, form-feed reset, `IndentationError`, and Python 3 `TabError` checks),
+//   and `eof dedent(DEDENT)`.
+// - Implicit line joining inside `(...)`, `[...]`, `{...}` via `mode INSIDE : DEFAULT`,
+//   and explicit line continuation via `skip /\\(?:\r\n|\r|\n)/`.
+// - Full PEP 701 arbitrarily nested f-strings and PEP 750 t-strings (`f"..."`, `rf"""..."""`,
+//   `t"..."`, `rt'''...'''`) including format specs and `=` debug expressions.
+// - Full PEP 634 structural pattern matching (`match` / `case`), PEP 695 `type` statements
+//   and type parameter lists (`[T, *Ts, **P]`), PEP 758 unparenthesized `except A, B:`,
+//   walrus `:=`, decorators, comprehensions, async/await, and soft keywords.
+
+// === EOF Flush & Default-Mode Whitespace / Comments / Line Continuations ===
+
+eof dedent(DEDENT)
+
+skip /[ \t\f]+/
+skip /#[^\r\n]*/
+skip /\\(?:\r\n|\r|\n)/
+
+NEWLINE = /\r\n|\r|\n/ -> goto(BOL)
+
+// === Off-Side Line-Start Mode & Implicit Line-Joining Mode ===
+
+start mode BOL {
+    eof dedent(DEDENT)
+    skip "﻿" -> bof
+    skip /[ \t\f]*(?:#[^\r\n]*)?(?:\r\n|\r|\n)/
+    skip /[ \t\f]*#[^\r\n]*/
+    skip /[ \t\f]+/ -> indent(INDENT, DEDENT) goto(DEFAULT)
+    skip /[^ \t\f\r\n#]/ -> keep(0) indent(INDENT, DEDENT) goto(DEFAULT)
+}
+
+mode INSIDE : DEFAULT {
+    eof error
+    NEWLINE  = /\r\n|\r|\n/
+    skip NEWLINE
+    LPAREN   = "(" -> push(INSIDE)
+    LBRACKET = "[" -> push(INSIDE)
+    LBRACE   = "{" -> push(INSIDE)
+    RPAREN   = ")" -> pop
+    RBRACKET = "]" -> pop
+    RBRACE   = "}" -> pop
+}
+
+// === Delimiters & Operators ===
+
+LPAREN   = "(" -> push(INSIDE)
+LBRACKET = "[" -> push(INSIDE)
+LBRACE   = "{" -> push(INSIDE)
+RPAREN   = ")"
+RBRACKET = "]"
+RBRACE   = "}"
+
+ELLIPSIS   = "..."
+POWEQ      = "**="
+FLOORDIVEQ = "//="
+SHLEQ      = "<<="
+SHREQ      = ">>="
+POW        = "**"
+FLOORDIV   = "//"
+SHL        = "<<"
+SHR        = ">>"
+ARROW      = "->"
+COLONEQ    = ":="
+EQ2        = "=="
+NEQ        = "!="
+LE         = "<="
+GE         = ">="
+PLUSEQ     = "+="
+MINUSEQ    = "-="
+STAREQ     = "*="
+DIVEQ      = "/="
+PERCENTEQ  = "%="
+ATEQ       = "@="
+ANDEQ      = "&="
+OREQ       = "|="
+CARETEQ    = "^="
+PLUS       = "+"
+MINUS      = "-"
+STAR       = "*"
+SLASH      = "/"
+PERCENT    = "%"
+AT         = "@"
+AMP        = "&"
+PIPE       = "|"
+CARET      = "^"
+TILDE      = "~"
+LT         = "<"
+GT         = ">"
+EQ         = "="
+DOT        = "."
+COMMA      = ","
+COLON      = ":"
+SEMI       = ";"
+
+// === Numbers, Strings, F-Strings (PEP 701), T-Strings (PEP 750) & Identifiers ===
+
+fragment DEC_PART  = /[0-9](?:_?[0-9])*/
+fragment EXP_PART  = /[eE][+-]?{DEC_PART}/
+fragment STR_PFX   = /(?:[bBuU]|[rR][bB]?|[bB][rR])?/
+fragment FSTR_PFX  = /[fF]/
+fragment RFSTR_PFX = /(?:[fF][rR]|[rR][fF])/
+fragment TSTR_PFX  = /[tT]/
+fragment RTSTR_PFX = /(?:[tT][rR]|[rR][tT])/
+
+NUMBER = /(?:0[xX](?:_?[0-9a-fA-F])+|0[oO](?:_?[0-7])+|0[bB](?:_?[01])+|{DEC_PART}\.(?:{DEC_PART})?(?:{EXP_PART})?[jJ]?|\.{DEC_PART}(?:{EXP_PART})?[jJ]?|{DEC_PART}{EXP_PART}[jJ]?|{DEC_PART}[jJ]|0(?:_?0)*|[1-9](?:_?[0-9])*)/
+
+STRING = /{STR_PFX}(?:"""(?:[^"\\]|\\[\s\S]|""?(?:[^"\\]|\\[\s\S]))*"""|'''(?:[^'\\]|\\[\s\S]|''?(?:[^'\\]|\\[\s\S]))*'''|"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*')/
+
+FSTRING_START      = /{FSTR_PFX}"/ -> push(FS_DQ)
+FSTRING_START_SQ   = /{FSTR_PFX}'/ -> as FSTRING_START push(FS_SQ)
+FSTRING_START_TDQ  = /{FSTR_PFX}"""/ -> as FSTRING_START push(FS_TDQ)
+FSTRING_START_TSQ  = /{FSTR_PFX}'''/ -> as FSTRING_START push(FS_TSQ)
+RFSTRING_START_DQ  = /{RFSTR_PFX}"/ -> as FSTRING_START push(FS_RDQ)
+RFSTRING_START_SQ  = /{RFSTR_PFX}'/ -> as FSTRING_START push(FS_RSQ)
+RFSTRING_START_TDQ = /{RFSTR_PFX}"""/ -> as FSTRING_START push(FS_RTDQ)
+RFSTRING_START_TSQ = /{RFSTR_PFX}'''/ -> as FSTRING_START push(FS_RTSQ)
+
+TSTRING_START      = /{TSTR_PFX}"/ -> push(TS_DQ)
+TSTRING_START_SQ   = /{TSTR_PFX}'/ -> as TSTRING_START push(TS_SQ)
+TSTRING_START_TDQ  = /{TSTR_PFX}"""/ -> as TSTRING_START push(TS_TDQ)
+TSTRING_START_TSQ  = /{TSTR_PFX}'''/ -> as TSTRING_START push(TS_TSQ)
+RTSTRING_START_DQ  = /{RTSTR_PFX}"/ -> as TSTRING_START push(TS_RDQ)
+RTSTRING_START_SQ  = /{RTSTR_PFX}'/ -> as TSTRING_START push(TS_RSQ)
+RTSTRING_START_TDQ = /{RTSTR_PFX}"""/ -> as TSTRING_START push(TS_RTDQ)
+RTSTRING_START_TSQ = /{RTSTR_PFX}'''/ -> as TSTRING_START push(TS_RTSQ)
+
+IDENT = /[\p{ID_Start}_][\p{ID_Continue}]*/
+
+// --- F-String & T-String Content Modes (Non-Raw vs. Raw) ---
+
+mode FS_DQ {
+    eof error
+    FSTRING_END    = "\"" -> pop
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_DQ)
+    FS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as FSTRING_MIDDLE
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^"\\{}\r\n]+/
+}
+
+mode FS_SQ {
+    eof error
+    FSTRING_END    = "'" -> pop
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_SQ)
+    FS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as FSTRING_MIDDLE
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^'\\{}\r\n]+/
+}
+
+mode FS_TDQ {
+    eof error
+    FSTRING_END    = "\"\"\"" -> pop
+    FS_Q2          = "\"\"" -> as FSTRING_MIDDLE
+    FS_Q1          = "\"" -> as FSTRING_MIDDLE
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TDQ)
+    FS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as FSTRING_MIDDLE
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^"\\{}]+/
+}
+
+mode FS_TSQ {
+    eof error
+    FSTRING_END    = "'''" -> pop
+    FS_Q2          = "''" -> as FSTRING_MIDDLE
+    FS_Q1          = "'" -> as FSTRING_MIDDLE
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TSQ)
+    FS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as FSTRING_MIDDLE
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^'\\{}]+/
+}
+
+mode FS_RDQ {
+    eof error
+    FSTRING_END    = "\"" -> pop
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_DQ)
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^"\\{}\r\n]+/
+}
+
+mode FS_RSQ {
+    eof error
+    FSTRING_END    = "'" -> pop
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_SQ)
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^'\\{}\r\n]+/
+}
+
+mode FS_RTDQ {
+    eof error
+    FSTRING_END    = "\"\"\"" -> pop
+    FS_Q2          = "\"\"" -> as FSTRING_MIDDLE
+    FS_Q1          = "\"" -> as FSTRING_MIDDLE
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TDQ)
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^"\\{}]+/
+}
+
+mode FS_RTSQ {
+    eof error
+    FSTRING_END    = "'''" -> pop
+    FS_Q2          = "''" -> as FSTRING_MIDDLE
+    FS_Q1          = "'" -> as FSTRING_MIDDLE
+    FS_ESC_LB      = "{{" -> as FSTRING_MIDDLE
+    FS_ESC_RB      = "}}" -> as FSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TSQ)
+    FS_ESC         = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_BS          = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^'\\{}]+/
+}
+
+mode TS_DQ {
+    eof error
+    TSTRING_END    = "\"" -> pop
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_DQ)
+    TS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as TSTRING_MIDDLE
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^"\\{}\r\n]+/
+}
+
+mode TS_SQ {
+    eof error
+    TSTRING_END    = "'" -> pop
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_SQ)
+    TS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as TSTRING_MIDDLE
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^'\\{}\r\n]+/
+}
+
+mode TS_TDQ {
+    eof error
+    TSTRING_END    = "\"\"\"" -> pop
+    TS_Q2          = "\"\"" -> as TSTRING_MIDDLE
+    TS_Q1          = "\"" -> as TSTRING_MIDDLE
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TDQ)
+    TS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as TSTRING_MIDDLE
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^"\\{}]+/
+}
+
+mode TS_TSQ {
+    eof error
+    TSTRING_END    = "'''" -> pop
+    TS_Q2          = "''" -> as TSTRING_MIDDLE
+    TS_Q1          = "'" -> as TSTRING_MIDDLE
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TSQ)
+    TS_UNAME       = /\\N\{[^}\r\n]+\}/ -> as TSTRING_MIDDLE
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^'\\{}]+/
+}
+
+mode TS_RDQ {
+    eof error
+    TSTRING_END    = "\"" -> pop
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_DQ)
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^"\\{}\r\n]+/
+}
+
+mode TS_RSQ {
+    eof error
+    TSTRING_END    = "'" -> pop
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_SQ)
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^'\\{}\r\n]+/
+}
+
+mode TS_RTDQ {
+    eof error
+    TSTRING_END    = "\"\"\"" -> pop
+    TS_Q2          = "\"\"" -> as TSTRING_MIDDLE
+    TS_Q1          = "\"" -> as TSTRING_MIDDLE
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TDQ)
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^"\\{}]+/
+}
+
+mode TS_RTSQ {
+    eof error
+    TSTRING_END    = "'''" -> pop
+    TS_Q2          = "''" -> as TSTRING_MIDDLE
+    TS_Q1          = "'" -> as TSTRING_MIDDLE
+    TS_ESC_LB      = "{{" -> as TSTRING_MIDDLE
+    TS_ESC_RB      = "}}" -> as TSTRING_MIDDLE
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TSQ)
+    TS_ESC         = /\\(?:\r\n|[^{}])/ -> as TSTRING_MIDDLE
+    TS_BS          = "\\" -> as TSTRING_MIDDLE
+    TSTRING_MIDDLE = /[^'\\{}]+/
+}
+
+// --- F-String / T-String Replacement Field Expressions & Format Specs ---
+
+mode FS_EXPR_DQ : INSIDE {
+    eof error
+    BANG           = "!"
+    COLONEQ        = ":=" -> as COLON keep(1) goto(FS_FMT_DQ)
+    COLON          = ":" -> goto(FS_FMT_DQ)
+    FSTRING_RBRACE = "}" -> pop
+}
+
+mode FS_EXPR_SQ : INSIDE {
+    eof error
+    BANG           = "!"
+    COLONEQ        = ":=" -> as COLON keep(1) goto(FS_FMT_SQ)
+    COLON          = ":" -> goto(FS_FMT_SQ)
+    FSTRING_RBRACE = "}" -> pop
+}
+
+mode FS_EXPR_TDQ : INSIDE {
+    eof error
+    BANG           = "!"
+    COLONEQ        = ":=" -> as COLON keep(1) goto(FS_FMT_TDQ)
+    COLON          = ":" -> goto(FS_FMT_TDQ)
+    FSTRING_RBRACE = "}" -> pop
+}
+
+mode FS_EXPR_TSQ : INSIDE {
+    eof error
+    BANG           = "!"
+    COLONEQ        = ":=" -> as COLON keep(1) goto(FS_FMT_TSQ)
+    COLON          = ":" -> goto(FS_FMT_TSQ)
+    FSTRING_RBRACE = "}" -> pop
+}
+
+mode FS_FMT_DQ {
+    eof error
+    FSTRING_RBRACE = "}" -> pop
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_DQ)
+    FS_FMT_ESC     = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_FMT_BS      = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^"\\{}\r\n]+/
+}
+
+mode FS_FMT_SQ {
+    eof error
+    FSTRING_RBRACE = "}" -> pop
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_SQ)
+    FS_FMT_ESC     = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_FMT_BS      = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^'\\{}\r\n]+/
+}
+
+mode FS_FMT_TDQ {
+    eof error
+    FSTRING_RBRACE = "}" -> pop
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TDQ)
+    FS_FMT_Q2      = "\"\"" -> as FSTRING_MIDDLE
+    FS_FMT_Q1      = "\"" -> as FSTRING_MIDDLE
+    FS_FMT_ESC     = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_FMT_BS      = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^"\\{}]+/
+}
+
+mode FS_FMT_TSQ {
+    eof error
+    FSTRING_RBRACE = "}" -> pop
+    FSTRING_LBRACE = "{" -> push(FS_EXPR_TSQ)
+    FS_FMT_Q2      = "''" -> as FSTRING_MIDDLE
+    FS_FMT_Q1      = "'" -> as FSTRING_MIDDLE
+    FS_FMT_ESC     = /\\(?:\r\n|[^{}])/ -> as FSTRING_MIDDLE
+    FS_FMT_BS      = "\\" -> as FSTRING_MIDDLE
+    FSTRING_MIDDLE = /[^'\\{}]+/
+}
+
+// === Soft Keywords & Identifiers ===
+
+// Only `match`, `case`, `type`, and `_` are soft keywords in Python 3.14.
+name = IDENT
+     | "match"
+     | "case"
+     | "type"
+     | "_"
+
+// === Module & Statements ===
+
+start file = statements?
+
+statements = statement+
+
+statement = compound_stmt
+          | simple_stmts
+
+simple_stmts = simple_stmt (SEMI simple_stmt)* SEMI? (NEWLINE | &DEDENT | !any_token)
+
+any_token = IDENT
+          | NUMBER
+          | STRING
+          | FSTRING_START
+          | TSTRING_START
+          | NEWLINE
+          | INDENT
+          | DEDENT
+          | LPAREN
+          | RPAREN
+          | LBRACKET
+          | RBRACKET
+          | LBRACE
+          | RBRACE
+          | PLUS
+          | MINUS
+          | STAR
+          | SLASH
+          | PERCENT
+          | AT
+          | AMP
+          | PIPE
+          | CARET
+          | TILDE
+          | LT
+          | GT
+          | EQ
+          | DOT
+          | COMMA
+          | COLON
+          | SEMI
+          | ELLIPSIS
+          | POW
+          | FLOORDIV
+          | SHL
+          | SHR
+          | ARROW
+          | COLONEQ
+          | EQ2
+          | NEQ
+          | LE
+          | GE
+          | PLUSEQ
+          | MINUSEQ
+          | STAREQ
+          | DIVEQ
+          | PERCENTEQ
+          | ATEQ
+          | ANDEQ
+          | OREQ
+          | CARETEQ
+          | POWEQ
+          | FLOORDIVEQ
+          | SHLEQ
+          | SHREQ
+          | "False"
+          | "None"
+          | "True"
+          | "and"
+          | "as"
+          | "assert"
+          | "async"
+          | "await"
+          | "break"
+          | "class"
+          | "continue"
+          | "def"
+          | "del"
+          | "elif"
+          | "else"
+          | "except"
+          | "finally"
+          | "for"
+          | "from"
+          | "global"
+          | "if"
+          | "import"
+          | "in"
+          | "is"
+          | "lambda"
+          | "nonlocal"
+          | "not"
+          | "or"
+          | "pass"
+          | "raise"
+          | "return"
+          | "try"
+          | "while"
+          | "with"
+          | "yield"
+          | "match"
+          | "case"
+          | "type"
+          | "_"
+
+simple_stmt = assignment
+            | &"type" type_alias
+            | star_expressions
+            | &"return" return_stmt
+            | &("import" | "from") import_stmt
+            | &"raise" raise_stmt
+            | &"pass" pass_stmt
+            | &"del" del_stmt
+            | &"yield" yield_stmt
+            | &"assert" assert_stmt
+            | &"break" break_stmt
+            | &"continue" continue_stmt
+            | &"global" global_stmt
+            | &"nonlocal" nonlocal_stmt
+
+compound_stmt = &("def" | AT | "async") function_def
+              | &"if" if_stmt
+              | &("class" | AT) class_def
+              | &("with" | "async") with_stmt
+              | &("for" | "async") for_stmt
+              | &"try" try_stmt
+              | &"while" while_stmt
+              | match_stmt
+
+// === Simple Statements ===
+
+assignment = name COLON expression (EQ annotated_rhs)?
+           | (LPAREN single_target RPAREN | single_subscript_attribute_target) COLON expression
+                 (EQ annotated_rhs)?
+           | (star_targets EQ)+ annotated_rhs !EQ
+           | single_target augassign annotated_rhs
+
+annotated_rhs = yield_expr
+              | star_expressions
+
+inline augassign = PLUSEQ
+                 | MINUSEQ
+                 | STAREQ
+                 | ATEQ
+                 | DIVEQ
+                 | PERCENTEQ
+                 | ANDEQ
+                 | OREQ
+                 | CARETEQ
+                 | SHLEQ
+                 | SHREQ
+                 | POWEQ
+                 | FLOORDIVEQ
+
+type_alias = "type" name type_params? EQ expression
+
+return_stmt = "return" star_expressions?
+
+raise_stmt = "raise" (expression ("from" expression)?)?
+
+pass_stmt = "pass"
+
+break_stmt = "break"
+
+continue_stmt = "continue"
+
+global_stmt = "global" name (COMMA name)*
+
+nonlocal_stmt = "nonlocal" name (COMMA name)*
+
+del_stmt = "del" del_targets &(SEMI | NEWLINE | DEDENT | !any_token)
+
+yield_stmt = yield_expr
+
+assert_stmt = "assert" expression (COMMA expression)?
+
+import_stmt = import_name
+            | import_from
+
+import_name = "import" dotted_as_names
+
+import_from = "from" (DOT | ELLIPSIS)* dotted_name "import" import_from_targets
+            | "from" (DOT | ELLIPSIS)+ "import" import_from_targets
+
+import_from_targets = LPAREN import_from_as_names COMMA? RPAREN
+                    | import_from_as_names !COMMA
+                    | STAR
+
+import_from_as_names = import_from_as_name (COMMA import_from_as_name)*
+
+import_from_as_name = name ("as" name)?
+
+dotted_as_names = dotted_as_name (COMMA dotted_as_name)*
+
+dotted_as_name = dotted_name ("as" name)?
+
+dotted_name = name (DOT name)*
+
+// === Compound Statements ===
+
+block = NEWLINE INDENT statements DEDENT
+      | simple_stmts
+
+decorators = (AT named_expression NEWLINE)+
+
+class_def = decorators? "class" name type_params? (LPAREN arguments? RPAREN)? COLON block
+
+function_def = decorators? ("async"? "def") name type_params? LPAREN params? RPAREN
+                   (ARROW expression)? COLON block
+
+// PEP 695 Type Parameters (Python 3.12+ / 3.13+ defaults)
+type_params = LBRACKET type_param (COMMA type_param)* COMMA? RBRACKET
+
+type_param = name (COLON expression)? (EQ expression)?
+           | STAR name (EQ star_expression)?
+           | POW name (EQ expression)?
+
+// Function Parameters (positional-only `/`, standard, `*args`, keyword-only, `**kwargs`)
+params = slash_no_default param_no_default* param_with_default* star_etc?
+       | slash_with_default param_with_default* star_etc?
+       | param_no_default+ param_with_default* star_etc?
+       | param_with_default+ star_etc?
+       | star_etc
+
+slash_no_default = param_no_default+ SLASH (COMMA | &RPAREN)
+
+slash_with_default = param_no_default* param_with_default+ SLASH (COMMA | &RPAREN)
+
+star_etc = STAR param_no_default param_maybe_default* kwds?
+         | STAR param_no_default_star_ann param_maybe_default* kwds?
+         | STAR COMMA param_maybe_default+ kwds?
+         | kwds
+
+kwds = POW param_no_default
+
+param_no_default = param (COMMA | &RPAREN)
+
+param_no_default_star_ann = name COLON star_expression (COMMA | &RPAREN)
+
+param_with_default = param EQ expression (COMMA | &RPAREN)
+
+param_maybe_default = param (EQ expression)? (COMMA | &RPAREN)
+
+param = name (COLON expression)?
+
+if_stmt = "if" named_expression COLON block (elif_stmt | else_block?)
+
+elif_stmt = "elif" named_expression COLON block (elif_stmt | else_block?)
+
+else_block = "else" COLON block
+
+while_stmt = "while" named_expression COLON block else_block?
+
+for_stmt = "async"? "for" star_targets "in" star_expressions COLON block else_block?
+
+with_stmt = "async"? "with" LPAREN with_item (COMMA with_item)* COMMA? RPAREN COLON block
+          | "async"? "with" with_item (COMMA with_item)* COLON block
+
+with_item = expression "as" star_target &(COMMA | RPAREN | COLON)
+          | expression
+
+try_stmt = "try" COLON block finally_block
+         | "try" COLON block except_block+ else_block? finally_block?
+         | "try" COLON block except_star_block+ else_block? finally_block?
+
+// PEP 758 (Python 3.14): unparenthesized `except A, B:` and `except* A, B:`
+except_block = "except" expression "as" name COLON block
+             | "except" expressions COLON block
+             | "except" COLON block
+
+except_star_block = "except" STAR expression "as" name COLON block
+                  | "except" STAR expressions COLON block
+
+finally_block = "finally" COLON block
+
+// === PEP 634 Structural Pattern Matching ===
+
+match_stmt = "match" subject_expr COLON NEWLINE INDENT case_block+ DEDENT
+
+subject_expr = star_named_expression COMMA star_named_expressions?
+             | named_expression
+
+case_block = "case" patterns guard? COLON block
+
+guard = "if" named_expression
+
+patterns = open_sequence_pattern
+         | pattern
+
+pattern = as_pattern
+        | or_pattern
+
+as_pattern = or_pattern "as" pattern_capture_target
+
+or_pattern = closed_pattern (PIPE closed_pattern)*
+
+closed_pattern = literal_pattern
+               | capture_pattern
+               | wildcard_pattern
+               | value_pattern
+               | group_pattern
+               | sequence_pattern
+               | mapping_pattern
+               | class_pattern
+
+literal_pattern = signed_number !(PLUS | MINUS)
+                | complex_number
+                | strings
+                | "None"
+                | "True"
+                | "False"
+
+literal_expr = signed_number !(PLUS | MINUS)
+             | complex_number
+             | &(STRING | FSTRING_START | TSTRING_START) strings
+             | "None"
+             | "True"
+             | "False"
+
+complex_number = signed_number (PLUS | MINUS) NUMBER
+
+signed_number = MINUS? NUMBER
+
+capture_pattern = pattern_capture_target
+
+pattern_capture_target = !"_" name !(DOT | LPAREN | EQ)
+
+wildcard_pattern = "_" !EQ
+
+value_pattern = attr !(DOT | LPAREN | EQ)
+
+attr = name (DOT name)+
+
+name_or_attr = name (DOT name)*
+
+group_pattern = LPAREN pattern RPAREN
+
+sequence_pattern = LBRACKET maybe_sequence_pattern? RBRACKET
+                 | LPAREN open_sequence_pattern? RPAREN
+
+open_sequence_pattern = maybe_star_pattern COMMA maybe_sequence_pattern?
+
+maybe_sequence_pattern = maybe_star_pattern (COMMA maybe_star_pattern)* COMMA?
+
+maybe_star_pattern = star_pattern
+                   | pattern
+
+star_pattern = STAR (pattern_capture_target | wildcard_pattern)
+
+mapping_pattern = LBRACE RBRACE
+                | LBRACE double_star_pattern COMMA? RBRACE
+                | LBRACE items_pattern COMMA double_star_pattern COMMA? RBRACE
+                | LBRACE items_pattern COMMA? RBRACE
+
+items_pattern = key_value_pattern (COMMA key_value_pattern)*
+
+key_value_pattern = (literal_expr | attr) COLON pattern
+
+double_star_pattern = POW pattern_capture_target
+
+class_pattern = name_or_attr LPAREN RPAREN
+              | name_or_attr LPAREN positional_patterns COMMA keyword_patterns COMMA? RPAREN
+              | name_or_attr LPAREN positional_patterns COMMA? RPAREN
+              | name_or_attr LPAREN keyword_patterns COMMA? RPAREN
+
+positional_patterns = pattern (COMMA pattern)*
+
+keyword_patterns = keyword_pattern (COMMA keyword_pattern)*
+
+keyword_pattern = name EQ pattern
+
+// === Expressions (Pratt Precedence + Exact Python Precedence Hierarchy) ===
+
+expressions = expression (COMMA expression)* COMMA?
+
+expression = disjunction "if" disjunction "else" expression
+           | disjunction
+           | lambdef
+
+yield_expr = "yield" "from" expression
+           | "yield" star_expressions?
+
+star_expressions = star_expression (COMMA star_expression)* COMMA?
+
+star_expression = STAR bitwise_expr
+                | expression
+
+star_named_expressions = star_named_expression (COMMA star_named_expression)* COMMA?
+
+star_named_expression = STAR bitwise_expr
+                      | named_expression
+
+assignment_expression = name COLONEQ expression
+
+named_expression = assignment_expression
+                 | expression !COLONEQ
+
+disjunction = conjunction ("or" conjunction)*
+
+conjunction = inversion ("and" inversion)*
+
+inversion = "not" inversion
+          | comparison
+
+comparison = bitwise_expr compare_op_pair*
+
+compare_op_pair = (EQ2 | NEQ | LE | LT | GE | GT | "not" "in" | "in" | "is" "not" | "is")
+                      bitwise_expr
+
+// Pratt operator precedence for Python's 6 binary arithmetic/bitwise tiers:
+// `*`, `/`, `//`, `%`, `@`  >  `+`, `-`  >  `<<`, `>>`  >  `&`  >  `^`  >  `|`
+bitwise_expr = factor -> Factor
+             > left
+               lhs:bitwise_expr STAR rhs:bitwise_expr     -> Mul
+             | lhs:bitwise_expr SLASH rhs:bitwise_expr    -> Div
+             | lhs:bitwise_expr FLOORDIV rhs:bitwise_expr -> FloorDiv
+             | lhs:bitwise_expr PERCENT rhs:bitwise_expr  -> Mod
+             | lhs:bitwise_expr AT rhs:bitwise_expr       -> MatMul
+             > left
+               lhs:bitwise_expr PLUS rhs:bitwise_expr  -> Add
+             | lhs:bitwise_expr MINUS rhs:bitwise_expr -> Sub
+             > left
+               lhs:bitwise_expr SHL rhs:bitwise_expr -> LShift
+             | lhs:bitwise_expr SHR rhs:bitwise_expr -> RShift
+             > left
+               lhs:bitwise_expr AMP rhs:bitwise_expr -> BitAnd
+             > left
+               lhs:bitwise_expr CARET rhs:bitwise_expr -> BitXor
+             > left
+               lhs:bitwise_expr PIPE rhs:bitwise_expr -> BitOr
+
+// Exact Python precedence: `-2 ** 2 == -(2 ** 2)` and `2 ** -2 == 2 ** (-2)`
+factor = (PLUS | MINUS | TILDE) factor
+       | power
+
+power = await_primary (POW factor)?
+
+await_primary = "await" primary
+              | primary
+
+primary = atom primary_tail*
+
+primary_tail = DOT name
+             | genexp
+             | LPAREN arguments? RPAREN
+             | LBRACKET slices RBRACKET
+
+slices = slice !COMMA
+       | (slice | starred_expression) (COMMA (slice | starred_expression))* COMMA?
+
+slice = expression? COLON expression? (COLON expression?)?
+      | named_expression
+
+atom = name
+     | "True"
+     | "False"
+     | "None"
+     | &(STRING | FSTRING_START | TSTRING_START) strings
+     | NUMBER
+     | &LPAREN (tuple | group | genexp)
+     | &LBRACKET (list | listcomp)
+     | &LBRACE (dict | set | dictcomp | setcomp)
+     | ELLIPSIS
+
+group = LPAREN (yield_expr | named_expression) RPAREN
+
+// === Lambdas ===
+
+lambdef = "lambda" lambda_params? COLON expression
+
+lambda_params = lambda_slash_no_default lambda_param_no_default* lambda_param_with_default*
+                    lambda_star_etc?
+              | lambda_slash_with_default lambda_param_with_default* lambda_star_etc?
+              | lambda_param_no_default+ lambda_param_with_default* lambda_star_etc?
+              | lambda_param_with_default+ lambda_star_etc?
+              | lambda_star_etc
+
+lambda_slash_no_default = lambda_param_no_default+ SLASH (COMMA | &COLON)
+
+lambda_slash_with_default = lambda_param_no_default* lambda_param_with_default+ SLASH
+                                (COMMA | &COLON)
+
+lambda_star_etc = STAR lambda_param_no_default lambda_param_maybe_default* lambda_kwds?
+                | STAR COMMA lambda_param_maybe_default+ lambda_kwds?
+                | lambda_kwds
+
+lambda_kwds = POW lambda_param_no_default
+
+lambda_param_no_default = name (COMMA | &COLON)
+
+lambda_param_with_default = name EQ expression (COMMA | &COLON)
+
+lambda_param_maybe_default = name (EQ expression)? (COMMA | &COLON)
+
+// === Strings, F-Strings (PEP 701) & T-Strings (PEP 750) ===
+
+strings = (fstring | STRING)+
+        | tstring+
+
+fstring = FSTRING_START fstring_middle* FSTRING_END
+
+fstring_middle = fstring_replacement_field
+               | FSTRING_MIDDLE
+
+fstring_replacement_field = FSTRING_LBRACE annotated_rhs EQ? fstring_conversion?
+                                fstring_full_format_spec? FSTRING_RBRACE
+
+fstring_conversion = BANG name
+
+fstring_full_format_spec = COLON fstring_format_spec*
+
+fstring_format_spec = FSTRING_MIDDLE
+                    | fstring_replacement_field
+
+tstring = TSTRING_START tstring_middle* TSTRING_END
+
+tstring_middle = fstring_replacement_field
+               | TSTRING_MIDDLE
+
+// === Literals, Comprehensions & Call Arguments ===
+
+list = LBRACKET star_named_expressions? RBRACKET
+
+tuple = LPAREN (star_named_expression COMMA star_named_expressions?)? RPAREN
+
+set = LBRACE star_named_expressions RBRACE
+
+dict = LBRACE double_starred_kvpairs? RBRACE
+
+double_starred_kvpairs = double_starred_kvpair (COMMA double_starred_kvpair)* COMMA?
+
+double_starred_kvpair = POW bitwise_expr
+                      | kvpair
+
+kvpair = expression COLON expression
+
+for_if_clauses = for_if_clause+
+
+for_if_clause = "async"? "for" star_targets "in" disjunction ("if" disjunction)*
+
+listcomp = LBRACKET named_expression for_if_clauses RBRACKET
+
+setcomp = LBRACE named_expression for_if_clauses RBRACE
+
+genexp = LPAREN (assignment_expression | expression !COLONEQ) for_if_clauses RPAREN
+
+dictcomp = LBRACE kvpair for_if_clauses RBRACE
+
+arguments = args COMMA? &RPAREN
+
+args = pos_arg (COMMA pos_arg)* (COMMA kwargs)?
+     | kwargs
+
+pos_arg = starred_expression
+        | (assignment_expression | expression !COLONEQ) !EQ
+
+kwargs = kwarg_or_starred (COMMA kwarg_or_starred)* COMMA kwarg_or_double_starred
+             (COMMA kwarg_or_double_starred)*
+       | kwarg_or_starred (COMMA kwarg_or_starred)*
+       | kwarg_or_double_starred (COMMA kwarg_or_double_starred)*
+
+starred_expression = STAR expression
+
+kwarg_or_starred = name EQ expression
+                 | starred_expression
+
+kwarg_or_double_starred = name EQ expression
+                        | POW expression
+
+// === Assignment & `del` Targets ===
+
+star_targets = star_target !COMMA
+             | star_target (COMMA star_target)* COMMA?
+
+star_targets_list_seq = star_target (COMMA star_target)* COMMA?
+
+star_targets_tuple_seq = star_target (COMMA star_target)+ COMMA?
+                       | star_target COMMA
+
+star_target = STAR (!STAR star_target)
+            | target_with_star_atom
+
+target_with_star_atom = t_primary DOT name !t_lookahead
+                      | t_primary LBRACKET slices RBRACKET !t_lookahead
+                      | star_atom
+
+star_atom = name
+          | LPAREN target_with_star_atom RPAREN
+          | LPAREN star_targets_tuple_seq? RPAREN
+          | LBRACKET star_targets_list_seq? RBRACKET
+
+single_target = single_subscript_attribute_target
+              | name
+              | LPAREN single_target RPAREN
+
+single_subscript_attribute_target = t_primary DOT name !t_lookahead
+                                  | t_primary LBRACKET slices RBRACKET !t_lookahead
+
+t_primary = atom (t_primary_step &t_lookahead)*
+
+t_primary_step = DOT name
+               | LBRACKET slices RBRACKET
+               | genexp
+               | LPAREN arguments? RPAREN
+
+t_lookahead = LPAREN
+            | LBRACKET
+            | DOT
+
+del_targets = del_target (COMMA del_target)* COMMA?
+
+del_target = t_primary DOT name !t_lookahead
+           | t_primary LBRACKET slices RBRACKET !t_lookahead
+           | del_t_atom
+
+del_t_atom = name
+           | LPAREN del_target RPAREN
+           | LPAREN del_targets? RPAREN
+           | LBRACKET del_targets? RBRACKET

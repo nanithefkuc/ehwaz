@@ -1,6 +1,8 @@
 use crate::cst::Token;
 use crate::hir::TokenChannel;
-use crate::plan::{CompiledGrammar, LexCountExpr, LexTransition, LexTrim};
+use crate::plan::{
+    CompiledGrammar, LexCountExpr, LexEofAction, LexIndentAction, LexTransition, LexTrim,
+};
 
 use super::types::ParseError;
 
@@ -143,9 +145,14 @@ fn scan_modal(
 ) -> Result<(), ParseError> {
     let bytes = source.as_bytes();
     let mut pos = 0usize;
-    let mut cur_mode = 0usize;
+    let mut cur_mode = compiled.lex.start_mode as usize;
     let mut frame_count = 0u32;
     let mut stack: Vec<(u16, u32)> = Vec::new();
+    let mut indent_stack: Vec<(u32, u32)> = if compiled.lex.uses_indent() {
+        vec![(0, 0)]
+    } else {
+        Vec::new()
+    };
     let mut zero_advance_steps = 0u32;
 
     while pos < bytes.len() {
@@ -281,31 +288,164 @@ fn scan_modal(
         }
 
         emit_token(out, outcome.term, outcome.channel, pos, tok_end);
+
+        if let Some(ind) = outcome.indent
+            && let Err(err) =
+                apply_indent_step(ind, source, bytes, pos, tok_end, &mut indent_stack, out)
+        {
+            if !recovering {
+                return Err(err);
+            }
+            if out.errors.len() >= max_errors {
+                break;
+            }
+            out.errors.push(err);
+        }
+
         pos = tok_end;
     }
 
-    if compiled.lex.modes[cur_mode].eof_error {
-        let eof = bytes.len() as u32;
-        let err = ParseError {
-            code: "E_LEX_UNEXPECTED",
-            message: format!(
-                "unexpected end of input in lexer mode `{}`",
-                compiled.lex.modes[cur_mode].name
-            ),
-            start: eof,
-            end: eof,
-            found: None,
-            expected: Vec::new(),
-            rules: Vec::new(),
-        };
-        if !recovering {
-            return Err(err);
+    match compiled.lex.modes[cur_mode].eof_action {
+        LexEofAction::None => {}
+        LexEofAction::Error => {
+            let eof = bytes.len() as u32;
+            let err = ParseError {
+                code: "E_LEX_UNEXPECTED",
+                message: format!(
+                    "unexpected end of input in lexer mode `{}`",
+                    compiled.lex.modes[cur_mode].name
+                ),
+                start: eof,
+                end: eof,
+                found: None,
+                expected: Vec::new(),
+                rules: Vec::new(),
+            };
+            if !recovering {
+                return Err(err);
+            }
+            if out.errors.len() < max_errors {
+                out.errors.push(err);
+            }
         }
-        if out.errors.len() < max_errors {
-            out.errors.push(err);
+        LexEofAction::Dedent(dedent_term) => {
+            let eof = bytes.len();
+            while indent_stack.len() > 1 {
+                indent_stack.pop();
+                emit_token(out, Some(dedent_term), TokenChannel::Normal, eof, eof);
+            }
         }
     }
 
+    Ok(())
+}
+
+fn apply_indent_step(
+    ind: LexIndentAction,
+    source: &str,
+    bytes: &[u8],
+    pos: usize,
+    tok_end: usize,
+    indent_stack: &mut Vec<(u32, u32)>,
+    out: &mut LexOutput,
+) -> Result<(), ParseError> {
+    // Trailing whitespace-only line at EOF does not alter the indentation stack;
+    // EOF `dedent(...)` handles flushing open blocks.
+    if tok_end == bytes.len() && tok_end > pos {
+        return Ok(());
+    }
+    let tab = ind.tab_width as u32;
+    let mut col = 0u32;
+    let mut altcol = 0u32;
+    for &b in &bytes[pos..tok_end] {
+        match b {
+            b' ' => {
+                col += 1;
+                altcol += 1;
+            }
+            b'\t' => {
+                col = (col / tab + 1) * tab;
+                altcol += 1;
+            }
+            b'\x0c' => {
+                col = 0;
+                altcol = 0;
+            }
+            _ => {}
+        }
+    }
+    let &(top_col, top_alt) = indent_stack.last().unwrap_or(&(0, 0));
+    if col == top_col {
+        if altcol != top_alt {
+            return Err(ParseError {
+                code: "E_LEX_UNEXPECTED",
+                message: "inconsistent use of tabs and spaces in indentation".to_string(),
+                start: pos as u32,
+                end: tok_end as u32,
+                found: Some(source[pos..tok_end].to_string()),
+                expected: Vec::new(),
+                rules: Vec::new(),
+            });
+        }
+    } else if col > top_col {
+        if altcol <= top_alt {
+            return Err(ParseError {
+                code: "E_LEX_UNEXPECTED",
+                message: "inconsistent use of tabs and spaces in indentation".to_string(),
+                start: pos as u32,
+                end: tok_end as u32,
+                found: Some(source[pos..tok_end].to_string()),
+                expected: Vec::new(),
+                rules: Vec::new(),
+            });
+        }
+        indent_stack.push((col, altcol));
+        emit_token(
+            out,
+            Some(ind.indent_term),
+            TokenChannel::Normal,
+            pos,
+            tok_end,
+        );
+    } else {
+        let mut dedents = 0u32;
+        while indent_stack.len() > 1 && indent_stack.last().is_some_and(|&(c, _)| c > col) {
+            indent_stack.pop();
+            dedents += 1;
+        }
+        let &(matched_col, matched_alt) = indent_stack.last().unwrap_or(&(0, 0));
+        if matched_col != col {
+            return Err(ParseError {
+                code: "E_LEX_UNEXPECTED",
+                message: "unindent does not match any outer indentation level".to_string(),
+                start: pos as u32,
+                end: tok_end as u32,
+                found: Some(source[pos..tok_end].to_string()),
+                expected: Vec::new(),
+                rules: Vec::new(),
+            });
+        }
+        if matched_alt != altcol {
+            return Err(ParseError {
+                code: "E_LEX_UNEXPECTED",
+                message: "inconsistent use of tabs and spaces in indentation".to_string(),
+                start: pos as u32,
+                end: tok_end as u32,
+                found: Some(source[pos..tok_end].to_string()),
+                expected: Vec::new(),
+                rules: Vec::new(),
+            });
+        }
+        for _ in 0..dedents {
+            emit_token(
+                out,
+                Some(ind.dedent_term),
+                TokenChannel::Normal,
+                tok_end,
+                tok_end,
+            );
+        }
+    }
     Ok(())
 }
 

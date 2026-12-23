@@ -5,17 +5,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::arena::{ExprId, FieldId, FileId, Idx, ModeId, RuleId, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics};
 use crate::hir::{
-    AltArm, Associativity, CountExpr, CountGuard, Expr, ExprKind, Fragment, Hir, LexAction,
-    LexMode, LexRule, MatchTrim, ModeTransition, OpArm, OpForm, OpRule, OpTier, RegexFlags, Rule,
-    RuleBody, RuleVisibility, Terminal, TerminalKind, TierKind, TokenChannel,
+    AltArm, Associativity, CountExpr, CountGuard, Expr, ExprKind, Fragment, Hir, IndentAction,
+    LexAction, LexMode, LexRule, MatchTrim, ModeEofAction, ModeTransition, OpArm, OpForm, OpRule,
+    OpTier, RegexFlags, Rule, RuleBody, RuleVisibility, Terminal, TerminalKind, TierKind,
+    TokenChannel,
 };
 use crate::span::{SourceMap, SourceProvider, Span};
 use crate::stdlib;
 use crate::syntax::{
-    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, FallbackTargetAst, GrammarFile,
-    Ident, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst, PrecTier,
-    RepeatKind, RuleBody as AstRuleBody, RuleDecl, SurfaceExpr, TerminalDecl, TerminalValue,
-    TierFixity, UseDecl, UseTarget,
+    Arm, ChannelDecl, ChannelKind, ChannelTarget, CountExprAst, EofActionAst, FallbackTargetAst,
+    GrammarFile, Ident, Item, LexActionAst, MatchTrimAst, ModeDecl, ModeItem, ModeTransitionAst,
+    PrecTier, RepeatKind, RuleBody as AstRuleBody, RuleDecl, SurfaceExpr, TerminalDecl,
+    TerminalValue, TierFixity, UseDecl, UseTarget,
 };
 
 /// Lower raw grammar source starting at `root_path` into a resolved `Hir`.
@@ -341,6 +342,9 @@ struct LowerCtx {
     // Modal lexer bookkeeping
     modes_by_name: FxHashMap<String, ModeId>,
     mode_only_terms: FxHashSet<TermId>,
+    default_eof_action: EofActionAst,
+    default_eof_span: Option<Span>,
+    start_mode_span: Option<Span>,
     default_term_actions: FxHashMap<TermId, LexActionAst>,
     default_extra_terminals: Vec<TerminalDecl>,
     default_extra_channels: Vec<ChannelDecl>,
@@ -384,6 +388,9 @@ impl LowerCtx {
             mode_decls: Vec::new(),
             modes_by_name: FxHashMap::default(),
             mode_only_terms: FxHashSet::default(),
+            default_eof_action: EofActionAst::None,
+            default_eof_span: None,
+            start_mode_span: None,
             default_term_actions: FxHashMap::default(),
             default_extra_terminals: Vec::new(),
             default_extra_channels: Vec::new(),
@@ -456,6 +463,18 @@ impl LowerCtx {
                 }
                 Item::Channel(ch) => {
                     self.channel_decls.push(ch.clone());
+                }
+                Item::Eof(eof_decl) => {
+                    if let Some(prev) = self.default_eof_span {
+                        self.diags.push(
+                            Diagnostic::error("E2029", "duplicate top-level `eof` directive")
+                                .with_label(eof_decl.span, "duplicate `eof` directive here")
+                                .with_secondary(prev, "first defined here"),
+                        );
+                    } else {
+                        self.default_eof_action = eof_decl.action.clone();
+                        self.default_eof_span = Some(eof_decl.span);
+                    }
                 }
                 Item::Terminal(term) => {
                     self.collect_terminal_decl(term);
@@ -1005,7 +1024,11 @@ impl LowerCtx {
                     }
                     continue;
                 }
-                if (bytes[i + 1] == b'p' || bytes[i + 1] == b'P')
+                if (bytes[i + 1] == b'p'
+                    || bytes[i + 1] == b'P'
+                    || bytes[i + 1] == b'u'
+                    || bytes[i + 1] == b'U'
+                    || bytes[i + 1] == b'x')
                     && bytes.get(i + 2) == Some(&b'{')
                     && let Some(close_rel) = pattern[i + 3..].find('}')
                 {
@@ -1155,57 +1178,129 @@ impl LowerCtx {
                 continue;
             }
             seen_mode_spans.insert(m.name.name.clone(), m.name.span);
-            self.modes_by_name
-                .insert(m.name.name.clone(), ModeId::from_index(next_idx));
+            let mode_id = ModeId::from_index(next_idx);
+            self.modes_by_name.insert(m.name.name.clone(), mode_id);
             next_idx += 1;
+            if m.is_start {
+                if let Some(prev) = self.start_mode_span {
+                    self.diags.push(
+                        Diagnostic::error("E2029", "duplicate `start mode` declaration")
+                            .with_label(m.name.span, "second `start mode` here")
+                            .with_secondary(prev, "first `start mode` declared here"),
+                    );
+                } else {
+                    self.hir.start_mode = mode_id;
+                    self.start_mode_span = Some(m.name.span);
+                }
+            }
+
+            if let EofActionAst::Dedent { term, .. } = &m.eof_action {
+                self.register_synthetic_terminal(term);
+            }
 
             for item in &m.items {
-                let ModeItem::Terminal(t) = item else {
-                    continue;
-                };
-                if t.action.as_ref().is_some_and(|a| a.alias.is_some()) {
-                    continue;
-                }
-                if self.terminals_by_name.contains_key(&t.name.name) {
-                    continue;
-                }
-                let (kind, display, priority) = match &t.value {
-                    TerminalValue::Literal { value, .. } => (
-                        TerminalKind::Literal(value.clone()),
-                        format!("{value:?}"),
-                        200,
-                    ),
-                    TerminalValue::Regex {
-                        pattern,
-                        flags,
-                        span,
-                    } => {
-                        let parsed_flags = parse_regex_flags(flags, *span, &mut self.diags);
-                        let expanded = self.expand_pattern_fragments(pattern, parsed_flags, *span);
-                        (
-                            TerminalKind::Regex {
-                                pattern: expanded,
-                                flags: parsed_flags,
-                            },
-                            t.name.name.clone(),
-                            100,
-                        )
+                match item {
+                    ModeItem::Channel(c) => {
+                        if let Some(ref act) = c.action
+                            && let Some(ref ind) = act.indent
+                        {
+                            self.register_synthetic_terminal(&ind.indent_term);
+                            self.register_synthetic_terminal(&ind.dedent_term);
+                        }
                     }
-                };
-                let id = self.hir.terminals.alloc_with(|id| Terminal {
-                    id,
-                    name: t.name.name.clone(),
-                    display,
-                    kind,
-                    priority,
-                    channel: TokenChannel::Normal,
-                    anonymous: false,
-                    span: t.span,
-                });
-                self.terminals_by_name.insert(t.name.name.clone(), id);
-                self.mode_only_terms.insert(id);
+                    ModeItem::Terminal(t) => {
+                        if let Some(ref act) = t.action
+                            && let Some(ref ind) = act.indent
+                        {
+                            self.register_synthetic_terminal(&ind.indent_term);
+                            self.register_synthetic_terminal(&ind.dedent_term);
+                        }
+                        if t.action.as_ref().is_some_and(|a| a.alias.is_some()) {
+                            continue;
+                        }
+                        if self.terminals_by_name.contains_key(&t.name.name) {
+                            continue;
+                        }
+                        let (kind, display, priority) = match &t.value {
+                            TerminalValue::Literal { value, .. } => (
+                                TerminalKind::Literal(value.clone()),
+                                format!("{value:?}"),
+                                200,
+                            ),
+                            TerminalValue::Regex {
+                                pattern,
+                                flags,
+                                span,
+                            } => {
+                                let parsed_flags = parse_regex_flags(flags, *span, &mut self.diags);
+                                let expanded =
+                                    self.expand_pattern_fragments(pattern, parsed_flags, *span);
+                                (
+                                    TerminalKind::Regex {
+                                        pattern: expanded,
+                                        flags: parsed_flags,
+                                    },
+                                    t.name.name.clone(),
+                                    100,
+                                )
+                            }
+                        };
+                        let id = self.hir.terminals.alloc_with(|id| Terminal {
+                            id,
+                            name: t.name.name.clone(),
+                            display,
+                            kind,
+                            priority,
+                            channel: TokenChannel::Normal,
+                            anonymous: false,
+                            span: t.span,
+                        });
+                        self.terminals_by_name.insert(t.name.name.clone(), id);
+                        self.mode_only_terms.insert(id);
+                    }
+                }
             }
         }
+
+        // Also register synthetic INDENT/DEDENT terminals referenced in top-level rules/channels/eof.
+        if let EofActionAst::Dedent { term, .. } = self.default_eof_action.clone() {
+            self.register_synthetic_terminal(&term);
+        }
+        let top_acts: Vec<LexActionAst> = self
+            .default_term_actions
+            .values()
+            .cloned()
+            .chain(
+                self.default_extra_terminals
+                    .iter()
+                    .filter_map(|t| t.action.clone()),
+            )
+            .chain(self.channel_decls.iter().filter_map(|c| c.action.clone()))
+            .collect();
+        for act in top_acts {
+            if let Some(ref ind) = act.indent {
+                self.register_synthetic_terminal(&ind.indent_term);
+                self.register_synthetic_terminal(&ind.dedent_term);
+            }
+        }
+    }
+
+    fn register_synthetic_terminal(&mut self, ident: &Ident) {
+        if self.terminals_by_name.contains_key(&ident.name) {
+            return;
+        }
+        let id = self.hir.terminals.alloc_with(|id| Terminal {
+            id,
+            name: ident.name.clone(),
+            display: ident.name.clone(),
+            kind: TerminalKind::Literal(String::new()),
+            priority: 100,
+            channel: TokenChannel::Normal,
+            anonymous: false,
+            span: ident.span,
+        });
+        self.terminals_by_name.insert(ident.name.clone(), id);
+        self.mode_only_terms.insert(id);
     }
 
     fn apply_channel_decl(&mut self, decl: &ChannelDecl) {
@@ -2386,12 +2481,14 @@ impl LowerCtx {
 
         // 2. Resolve declared modes in order, handling `: PARENT` inheritance with cycle detection.
         let mode_decls = std::mem::take(&mut self.mode_decls);
+        let default_eof_ast = std::mem::take(&mut self.default_eof_action);
+        let default_eof = self.lower_eof_action(&default_eof_ast);
         let mut decl_by_id: FxHashMap<ModeId, ModeDecl> = FxHashMap::default();
-        let mut ordered_ids: Vec<(ModeId, String, bool, Span)> = Vec::new();
+        let mut ordered_ids: Vec<(ModeId, String, ModeEofAction, Span)> = Vec::new();
         ordered_ids.push((
             ModeId::from_index(0),
             "DEFAULT".to_string(),
-            false,
+            default_eof,
             Span::dummy(),
         ));
 
@@ -2400,7 +2497,8 @@ impl LowerCtx {
                 && mid.index() != 0
                 && !decl_by_id.contains_key(&mid)
             {
-                ordered_ids.push((mid, m.name.name.clone(), m.eof_error, m.span));
+                let eof_act = self.lower_eof_action(&m.eof_action);
+                ordered_ids.push((mid, m.name.name.clone(), eof_act, m.span));
                 decl_by_id.insert(mid, m);
             }
         }
@@ -2413,7 +2511,7 @@ impl LowerCtx {
             self.resolve_mode_rules(mid, &decl_by_id, &mut resolved_rules, &mut visiting);
         }
 
-        for (mid, name, eof_error, span) in ordered_ids {
+        for (mid, name, eof_action, span) in ordered_ids {
             let rules = resolved_rules.remove(&mid).unwrap_or_default();
             // Ensure `hir.trivia_terms` knows about any trivia terminals emitted in any mode.
             for r in &rules {
@@ -2427,11 +2525,32 @@ impl LowerCtx {
             let alloc_id = self.hir.modes.alloc_with(|id| LexMode {
                 id,
                 name,
-                eof_error,
+                eof_action,
                 rules,
                 span,
             });
             debug_assert_eq!(alloc_id, mid);
+        }
+    }
+
+    fn lower_eof_action(&mut self, ast: &EofActionAst) -> ModeEofAction {
+        match ast {
+            EofActionAst::None => ModeEofAction::None,
+            EofActionAst::Error(_) => ModeEofAction::Error,
+            EofActionAst::Dedent { term, .. } => {
+                if let Some(&tid) = self.terminals_by_name.get(&term.name) {
+                    ModeEofAction::Dedent(tid)
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E2014",
+                            format!("undefined terminal `{}` in `eof dedent(...)`", term.name),
+                        )
+                        .with_label(term.span, "undefined terminal"),
+                    );
+                    ModeEofAction::None
+                }
+            }
         }
     }
 
@@ -2749,6 +2868,18 @@ impl LowerCtx {
                 fallback_term,
                 fallback_channel,
             });
+        }
+
+        if let Some(ref ind) = ast.indent {
+            let ind_tid = self.terminals_by_name.get(&ind.indent_term.name).copied();
+            let ded_tid = self.terminals_by_name.get(&ind.dedent_term.name).copied();
+            if let (Some(indent_term), Some(dedent_term)) = (ind_tid, ded_tid) {
+                out.indent = Some(IndentAction {
+                    indent_term,
+                    dedent_term,
+                    tab_width: ind.tab_width,
+                });
+            }
         }
 
         (out, alias_term)
