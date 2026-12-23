@@ -172,6 +172,9 @@ pub enum LlOp {
         body: Vec<LlOp>,
     },
     Pratt(OpRuleId),
+    Adjacent,
+    AndTerms(Vec<TermId>),
+    NotTerms(Vec<TermId>),
 }
 
 #[derive(Debug, Clone)]

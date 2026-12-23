@@ -277,18 +277,42 @@ impl<'a> LlBuilder<'a> {
                     body: body_ops,
                 });
             }
-            ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => {
-                self.diags.push(
-                    Diagnostic::error(
-                        "E_ENGINE_UNSUPPORTED_FEATURE",
-                        "PEG lookahead predicates (`&`, `!`) and token adjacency (`~`) are only supported by the `packrat` engine",
-                    )
-                    .with_label(
-                        expr.span,
-                        "unsupported in LL engine; use `--engine packrat`",
-                    ),
-                );
-                return None;
+            ExprKind::Adjacent => {
+                out.push(LlOp::Adjacent);
+            }
+            ExprKind::And(body) => {
+                if let Some(terms) = crate::analysis::ll_k::extract_ll_pred_terms(self.hir, *body) {
+                    out.push(LlOp::AndTerms(terms));
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_ENGINE_UNSUPPORTED_FEATURE",
+                            "general PEG lookahead predicates (`&`, `!`) are only supported by the `packrat` engine",
+                        )
+                        .with_label(
+                            expr.span,
+                            "unsupported in LL engine; use `--engine packrat`",
+                        ),
+                    );
+                    return None;
+                }
+            }
+            ExprKind::Not(body) => {
+                if let Some(terms) = crate::analysis::ll_k::extract_ll_pred_terms(self.hir, *body) {
+                    out.push(LlOp::NotTerms(terms));
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_ENGINE_UNSUPPORTED_FEATURE",
+                            "general PEG lookahead predicates (`&`, `!`) are only supported by the `packrat` engine",
+                        )
+                        .with_label(
+                            expr.span,
+                            "unsupported in LL engine; use `--engine packrat`",
+                        ),
+                    );
+                    return None;
+                }
             }
         }
         Some(())

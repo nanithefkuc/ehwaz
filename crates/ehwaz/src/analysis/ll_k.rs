@@ -1,18 +1,20 @@
 use std::collections::BTreeSet;
 
 use fixedbitset::FixedBitSet;
+use rustc_hash::FxHashSet;
 
 use crate::analysis::facts::{
     collect_expr_first1, expr_nullable, propagate_follow1_expr, union_changed,
 };
 use crate::analysis::{DecisionAnalysis, GrammarFacts, LlAnalysis, OpArmLookahead, OpRuleAnalysis};
-use crate::arena::{ExprId, Idx, OpRuleId, RuleId};
+use crate::arena::{ExprId, Idx, OpRuleId, RuleId, TermId};
 use crate::diagnostic::{Diagnostic, Diagnostics, Severity};
 use crate::hir::{ExprKind, Hir, OpForm, RuleBody};
 use crate::plan::{DecisionKind, LookaheadSym};
 use crate::span::Span;
 
 type FirstKSet = BTreeSet<Vec<LookaheadSym>>;
+type ResolveConflict = (usize, usize, Vec<LookaheadSym>);
 
 #[derive(Debug, Clone, Copy)]
 enum ContItem {
@@ -21,6 +23,67 @@ enum ContItem {
     Opt(ExprId),
     Rule(RuleId),
 }
+
+/// A single continuation frame in a bottom-to-top suffix stack (`last()` is top).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StepItem {
+    Expr(ExprId),
+    Rule(RuleId),
+    Star(ExprId),
+    RepeatRem {
+        body: ExprId,
+        rem_min: u32,
+        rem_max: Option<u32>,
+    },
+    OpLedLoop(OpRuleId),
+    ExitRule(RuleId),
+    ExitOpExternal(OpRuleId),
+}
+
+/// Extract a sorted, deduplicated non-empty terminal set from a single-terminal
+/// or flat terminal-alternation predicate expression (`&T`, `!T`, `&(A | B)`, `!(A | B)`).
+/// Returns `None` for general multi-token or non-terminal PEG predicates.
+pub(crate) fn extract_ll_pred_terms(hir: &Hir, expr: ExprId) -> Option<Vec<TermId>> {
+    fn collect(hir: &Hir, expr: ExprId, out: &mut Vec<TermId>) -> bool {
+        match &hir.exprs[expr].kind {
+            ExprKind::Term(tid) => {
+                out.push(*tid);
+                true
+            }
+            ExprKind::Alt(arms) if !arms.is_empty() => {
+                for arm in arms {
+                    if !collect(hir, arm.expr, out) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut terms = Vec::new();
+    if !collect(hir, expr, &mut terms) || terms.is_empty() {
+        return None;
+    }
+    terms.sort_unstable();
+    terms.dedup();
+    Some(terms)
+}
+
+fn expr_contains_pred(hir: &Hir, expr: ExprId) -> bool {
+    match &hir.exprs[expr].kind {
+        ExprKind::And(_) | ExprKind::Not(_) => true,
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) | ExprKind::Adjacent => false,
+        ExprKind::Label { body, .. } | ExprKind::Repeat { body, .. } => {
+            expr_contains_pred(hir, *body)
+        }
+        ExprKind::Seq(items) => items.iter().any(|&e| expr_contains_pred(hir, e)),
+        ExprKind::Alt(arms) => arms.iter().any(|a| expr_contains_pred(hir, a.expr)),
+    }
+}
+
+type StepState = Vec<StepItem>;
 
 /// Perform LL(k) lookahead analysis (with per-decision auto-`k` up to `max_k`)
 /// and Pratt operator `nud`/`led`/external-FOLLOW checks over `hir`.
@@ -159,18 +222,67 @@ struct LlCtx<'a> {
     hir: &'a Hir,
     facts: &'a GrammarFacts,
     max_k: u8,
-    tables: Vec<Option<(Vec<FirstKSet>, Vec<FirstKSet>)>>,
+    expr_first1: Vec<FixedBitSet>,
+    expr_nullable: Vec<bool>,
+    expr_has_pred: Vec<bool>,
+    op_led_first1: Vec<FixedBitSet>,
+    op_ext_follow1: Vec<FixedBitSet>,
+    /// Inverted caller graph: for each `callee` rule, every unique bottom-to-top
+    /// continuation stack (ending with `ExitRule(caller)` at index 0) that follows
+    /// a call to `callee`.
+    callers: Vec<Vec<StepState>>,
+    /// External callers for each `OpRule` (excludes `op_id`'s own `lhs` transitions).
+    op_ext_callers: Vec<Vec<StepState>>,
     analysis: LlAnalysis,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> LlCtx<'a> {
     fn new(hir: &'a Hir, facts: &'a GrammarFacts, max_k: u8) -> Self {
+        let term_bits = facts.eof_bit + 1;
+        let mut expr_first1 = Vec::with_capacity(hir.exprs.len());
+        let mut expr_nullable_vec = Vec::with_capacity(hir.exprs.len());
+        let mut expr_has_pred = Vec::with_capacity(hir.exprs.len());
+        for (eid, _) in hir.exprs.iter() {
+            let mut bs = FixedBitSet::with_capacity(term_bits);
+            collect_expr_first1(hir, eid, &facts.nullable, &facts.first1, &mut bs);
+            expr_first1.push(bs);
+            expr_nullable_vec.push(expr_nullable(hir, eid, &facts.nullable));
+            expr_has_pred.push(expr_contains_pred(hir, eid));
+        }
+
+        let mut op_led_first1 = Vec::with_capacity(hir.op_rules.len());
+        let mut op_ext_follow1 = Vec::with_capacity(hir.op_rules.len());
+        for (op_id, op_rule) in hir.op_rules.iter() {
+            let mut bs = FixedBitSet::with_capacity(term_bits);
+            for tier in &op_rule.tiers {
+                for arm in &tier.arms {
+                    let head = match arm.form {
+                        OpForm::Prefix { .. } => continue,
+                        OpForm::Postfix { suffix, .. } => suffix,
+                        OpForm::Binary { op, .. } => op,
+                        OpForm::Ternary { first, .. } => first,
+                    };
+                    bs.union_with(&expr_first1[head.index()]);
+                }
+            }
+            op_led_first1.push(bs);
+            op_ext_follow1.push(compute_op_ext_follow1(hir, facts, op_id));
+        }
+
+        let (callers, op_ext_callers) = build_caller_graph(hir, facts);
+
         Self {
             hir,
             facts,
             max_k,
-            tables: vec![None; max_k as usize + 1],
+            expr_first1,
+            expr_nullable: expr_nullable_vec,
+            expr_has_pred,
+            op_led_first1,
+            op_ext_follow1,
+            callers,
+            op_ext_callers,
             analysis: LlAnalysis {
                 max_k,
                 decisions: Default::default(),
@@ -182,8 +294,562 @@ impl<'a> LlCtx<'a> {
         }
     }
 
-    fn ensure_tables(&mut self, k: usize) {
-        ensure_tables_in(self.hir, self.facts, &mut self.tables, k);
+    fn tail_to_stack(owner: RuleId, tail: &[ContItem]) -> StepState {
+        let mut stack = Vec::with_capacity(tail.len() + 1);
+        stack.push(StepItem::ExitRule(owner));
+        for &item in tail.iter().rev() {
+            stack.push(cont_to_step(item));
+        }
+        stack
+    }
+
+    fn first1_of_pred_expr(&self, eid: ExprId, below: &[StepItem], out: &mut FixedBitSet) {
+        let term_bits = self.facts.eof_bit + 1;
+        match &self.hir.exprs[eid].kind {
+            ExprKind::And(body) => {
+                let mut sub = FixedBitSet::with_capacity(term_bits);
+                self.first1_of_state(below, &mut sub);
+                if let Some(terms) = extract_ll_pred_terms(self.hir, *body) {
+                    let mut mask = FixedBitSet::with_capacity(term_bits);
+                    for t in terms {
+                        mask.insert(t.index());
+                    }
+                    sub.intersect_with(&mask);
+                }
+                out.union_with(&sub);
+            }
+            ExprKind::Not(body) => {
+                let mut sub = FixedBitSet::with_capacity(term_bits);
+                self.first1_of_state(below, &mut sub);
+                if let Some(terms) = extract_ll_pred_terms(self.hir, *body) {
+                    for t in terms {
+                        sub.set(t.index(), false);
+                    }
+                }
+                out.union_with(&sub);
+            }
+            ExprKind::Label { body, .. } => self.first1_of_pred_expr(*body, below, out),
+            ExprKind::Seq(items) => {
+                let mut tmp = below.to_vec();
+                for &item in items.iter().rev() {
+                    tmp.push(StepItem::Expr(item));
+                }
+                self.first1_of_state(&tmp, out);
+            }
+            ExprKind::Alt(arms) => {
+                for arm in arms {
+                    let mut tmp = below.to_vec();
+                    tmp.push(StepItem::Expr(arm.expr));
+                    self.first1_of_state(&tmp, out);
+                }
+            }
+            ExprKind::Repeat { body, min, max } => {
+                if *min == 0 {
+                    self.first1_of_state(below, out);
+                }
+                if *max != Some(0) {
+                    let mut tmp = below.to_vec();
+                    let next_min = min.saturating_sub(1);
+                    let next_max = max.map(|m| m - 1);
+                    match next_max {
+                        None => tmp.push(StepItem::Star(*body)),
+                        Some(0) => {}
+                        Some(_) => tmp.push(StepItem::RepeatRem {
+                            body: *body,
+                            rem_min: next_min,
+                            rem_max: next_max,
+                        }),
+                    }
+                    tmp.push(StepItem::Expr(*body));
+                    self.first1_of_state(&tmp, out);
+                }
+            }
+            _ => {
+                out.union_with(&self.expr_first1[eid.index()]);
+                if self.expr_nullable[eid.index()] {
+                    self.first1_of_state(below, out);
+                }
+            }
+        }
+    }
+
+    fn first1_of_state(&self, stack: &[StepItem], out: &mut FixedBitSet) {
+        for idx in (0..stack.len()).rev() {
+            match stack[idx] {
+                StepItem::Expr(e) => {
+                    if self.expr_has_pred[e.index()] {
+                        self.first1_of_pred_expr(e, &stack[..idx], out);
+                        return;
+                    }
+                    out.union_with(&self.expr_first1[e.index()]);
+                    if !self.expr_nullable[e.index()] {
+                        return;
+                    }
+                }
+                StepItem::Rule(r) => {
+                    out.union_with(&self.facts.first1[r.index()]);
+                    if !self.facts.is_nullable(r) {
+                        return;
+                    }
+                }
+                StepItem::Star(b) => {
+                    if self.expr_has_pred[b.index()] {
+                        self.first1_of_pred_expr(b, &stack[..=idx], out);
+                    } else {
+                        out.union_with(&self.expr_first1[b.index()]);
+                    }
+                }
+                StepItem::RepeatRem { body, rem_min, .. } => {
+                    if self.expr_has_pred[body.index()] {
+                        self.first1_of_pred_expr(body, &stack[..idx], out);
+                    } else {
+                        out.union_with(&self.expr_first1[body.index()]);
+                    }
+                    if rem_min > 0 && !self.expr_nullable[body.index()] {
+                        return;
+                    }
+                }
+                StepItem::OpLedLoop(op_id) => {
+                    out.union_with(&self.op_led_first1[op_id.index()]);
+                }
+                StepItem::ExitRule(rid) => {
+                    out.union_with(&self.facts.follow1[rid.index()]);
+                    return;
+                }
+                StepItem::ExitOpExternal(op_id) => {
+                    out.union_with(&self.op_ext_follow1[op_id.index()]);
+                    return;
+                }
+            }
+        }
+        out.insert(self.facts.eof_bit);
+    }
+
+    fn first1_of_states(&self, states: &[StepState]) -> FixedBitSet {
+        let mut out = FixedBitSet::with_capacity(self.facts.eof_bit + 1);
+        for st in states {
+            self.first1_of_state(st, &mut out);
+        }
+        out
+    }
+
+    fn step_states_by_term(&self, states: &[StepState], tok: TermId) -> Vec<StepState> {
+        let tok_idx = tok.index();
+        let mut worklist: Vec<StepState> = states.to_vec();
+        let mut visited: FxHashSet<StepState> = worklist.iter().cloned().collect();
+        let mut visited_exits: FxHashSet<RuleId> = FxHashSet::default();
+        let mut visited_ext_exits: FxHashSet<OpRuleId> = FxHashSet::default();
+        let mut next_set: FxHashSet<StepState> = FxHashSet::default();
+        let mut next_vec: Vec<StepState> = Vec::new();
+
+        while let Some(mut cur) = worklist.pop() {
+            let Some(top) = cur.pop() else {
+                continue;
+            };
+            match top {
+                StepItem::Expr(eid) => match &self.hir.exprs[eid].kind {
+                    ExprKind::Empty | ExprKind::Adjacent => {
+                        if visited.insert(cur.clone()) {
+                            worklist.push(cur);
+                        }
+                    }
+                    ExprKind::And(body) => {
+                        let allowed = extract_ll_pred_terms(self.hir, *body)
+                            .is_none_or(|terms| terms.binary_search(&tok).is_ok());
+                        if allowed && visited.insert(cur.clone()) {
+                            worklist.push(cur);
+                        }
+                    }
+                    ExprKind::Not(body) => {
+                        let allowed = extract_ll_pred_terms(self.hir, *body)
+                            .is_none_or(|terms| terms.binary_search(&tok).is_err());
+                        if allowed && visited.insert(cur.clone()) {
+                            worklist.push(cur);
+                        }
+                    }
+                    ExprKind::Term(t) => {
+                        if *t == tok && next_set.insert(cur.clone()) {
+                            next_vec.push(cur);
+                        }
+                    }
+                    ExprKind::Rule(rid) => {
+                        self.expand_rule_step(*rid, &cur, tok_idx, &mut visited, &mut worklist);
+                    }
+                    ExprKind::Label { body, .. } => {
+                        cur.push(StepItem::Expr(*body));
+                        if visited.insert(cur.clone()) {
+                            worklist.push(cur);
+                        }
+                    }
+                    ExprKind::Seq(items) => {
+                        for &item in items.iter().rev() {
+                            cur.push(StepItem::Expr(item));
+                        }
+                        if visited.insert(cur.clone()) {
+                            worklist.push(cur);
+                        }
+                    }
+                    ExprKind::Alt(arms) => {
+                        for arm in arms {
+                            let idx = arm.expr.index();
+                            if !self.expr_first1[idx].contains(tok_idx) && !self.expr_nullable[idx]
+                            {
+                                continue;
+                            }
+                            let mut cand = cur.clone();
+                            cand.push(StepItem::Expr(arm.expr));
+                            if visited.insert(cand.clone()) {
+                                worklist.push(cand);
+                            }
+                        }
+                    }
+                    ExprKind::Repeat { body, min, max } => {
+                        self.expand_repeat_step(
+                            *body,
+                            *min,
+                            *max,
+                            &cur,
+                            tok_idx,
+                            &mut visited,
+                            &mut worklist,
+                        );
+                    }
+                },
+                StepItem::Rule(rid) => {
+                    self.expand_rule_step(rid, &cur, tok_idx, &mut visited, &mut worklist);
+                }
+                StepItem::Star(body) => {
+                    self.expand_repeat_step(
+                        body,
+                        0,
+                        None,
+                        &cur,
+                        tok_idx,
+                        &mut visited,
+                        &mut worklist,
+                    );
+                }
+                StepItem::RepeatRem {
+                    body,
+                    rem_min,
+                    rem_max,
+                } => {
+                    self.expand_repeat_step(
+                        body,
+                        rem_min,
+                        rem_max,
+                        &cur,
+                        tok_idx,
+                        &mut visited,
+                        &mut worklist,
+                    );
+                }
+                StepItem::OpLedLoop(op_id) => {
+                    // Option 1: exit led loop.
+                    if visited.insert(cur.clone()) {
+                        worklist.push(cur.clone());
+                    }
+                    // Option 2: take any led arm whose FIRST_1 can match `tok`.
+                    if self.op_led_first1[op_id.index()].contains(tok_idx) {
+                        let op_rule = &self.hir.op_rules[op_id];
+                        let self_rule = op_rule.rule;
+                        for tier in &op_rule.tiers {
+                            for arm in &tier.arms {
+                                match arm.form {
+                                    OpForm::Prefix { .. } => {}
+                                    OpForm::Postfix { suffix, .. } => {
+                                        let idx = suffix.index();
+                                        if self.expr_first1[idx].contains(tok_idx)
+                                            || self.expr_nullable[idx]
+                                        {
+                                            let mut cand = cur.clone();
+                                            cand.push(StepItem::OpLedLoop(op_id));
+                                            cand.push(StepItem::Expr(suffix));
+                                            if visited.insert(cand.clone()) {
+                                                worklist.push(cand);
+                                            }
+                                        }
+                                    }
+                                    OpForm::Binary { op, .. } => {
+                                        let idx = op.index();
+                                        if self.expr_first1[idx].contains(tok_idx)
+                                            || self.expr_nullable[idx]
+                                        {
+                                            let mut cand = cur.clone();
+                                            cand.push(StepItem::OpLedLoop(op_id));
+                                            cand.push(StepItem::Rule(self_rule));
+                                            cand.push(StepItem::Expr(op));
+                                            if visited.insert(cand.clone()) {
+                                                worklist.push(cand);
+                                            }
+                                        }
+                                    }
+                                    OpForm::Ternary { first, second, .. } => {
+                                        let idx = first.index();
+                                        if self.expr_first1[idx].contains(tok_idx)
+                                            || self.expr_nullable[idx]
+                                        {
+                                            let mut cand = cur.clone();
+                                            cand.push(StepItem::OpLedLoop(op_id));
+                                            cand.push(StepItem::Rule(self_rule));
+                                            cand.push(StepItem::Expr(second));
+                                            cand.push(StepItem::Rule(self_rule));
+                                            cand.push(StepItem::Expr(first));
+                                            if visited.insert(cand.clone()) {
+                                                worklist.push(cand);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                StepItem::ExitRule(rid) => {
+                    if !self.facts.follow1[rid.index()].contains(tok_idx) {
+                        continue;
+                    }
+                    if !visited_exits.insert(rid) {
+                        continue;
+                    }
+                    for caller_stack in &self.callers[rid.index()] {
+                        if visited.insert(caller_stack.clone()) {
+                            worklist.push(caller_stack.clone());
+                        }
+                    }
+                }
+                StepItem::ExitOpExternal(op_id) => {
+                    if !self.op_ext_follow1[op_id.index()].contains(tok_idx) {
+                        continue;
+                    }
+                    if !visited_ext_exits.insert(op_id) {
+                        continue;
+                    }
+                    for caller_stack in &self.op_ext_callers[op_id.index()] {
+                        if visited.insert(caller_stack.clone()) {
+                            worklist.push(caller_stack.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        next_vec
+    }
+
+    fn expand_rule_step(
+        &self,
+        rid: RuleId,
+        rest: &StepState,
+        tok_idx: usize,
+        visited: &mut FxHashSet<StepState>,
+        worklist: &mut Vec<StepState>,
+    ) {
+        if self.facts.is_nullable(rid) && visited.insert(rest.clone()) {
+            worklist.push(rest.clone());
+        }
+        if !self.facts.first1[rid.index()].contains(tok_idx) {
+            return;
+        }
+        match self.hir.rules[rid].body {
+            RuleBody::Ebnf(body) => {
+                let mut cand = rest.clone();
+                cand.push(StepItem::Expr(body));
+                if visited.insert(cand.clone()) {
+                    worklist.push(cand);
+                }
+            }
+            RuleBody::Operators(op_id) => {
+                let op_rule = &self.hir.op_rules[op_id];
+                for atom in &op_rule.atoms {
+                    let idx = atom.expr.index();
+                    if self.expr_first1[idx].contains(tok_idx) || self.expr_nullable[idx] {
+                        let mut cand = rest.clone();
+                        cand.push(StepItem::OpLedLoop(op_id));
+                        cand.push(StepItem::Expr(atom.expr));
+                        if visited.insert(cand.clone()) {
+                            worklist.push(cand);
+                        }
+                    }
+                }
+                for tier in &op_rule.tiers {
+                    for arm in &tier.arms {
+                        if let OpForm::Prefix { head, .. } = arm.form {
+                            let idx = head.index();
+                            if self.expr_first1[idx].contains(tok_idx) || self.expr_nullable[idx] {
+                                let mut cand = rest.clone();
+                                cand.push(StepItem::OpLedLoop(op_id));
+                                cand.push(StepItem::Rule(rid));
+                                cand.push(StepItem::Expr(head));
+                                if visited.insert(cand.clone()) {
+                                    worklist.push(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_repeat_step(
+        &self,
+        body: ExprId,
+        min: u32,
+        max: Option<u32>,
+        rest: &StepState,
+        tok_idx: usize,
+        visited: &mut FxHashSet<StepState>,
+        worklist: &mut Vec<StepState>,
+    ) {
+        if min == 0 && visited.insert(rest.clone()) {
+            worklist.push(rest.clone());
+        }
+        if max == Some(0) {
+            return;
+        }
+        let bidx = body.index();
+        if !self.expr_first1[bidx].contains(tok_idx) && !self.expr_nullable[bidx] {
+            return;
+        }
+        let next_min = min.saturating_sub(1);
+        let next_max = max.map(|m| m - 1);
+        let mut cand = rest.clone();
+        match next_max {
+            None => cand.push(StepItem::Star(body)),
+            Some(0) => {}
+            Some(_) => cand.push(StepItem::RepeatRem {
+                body,
+                rem_min: next_min,
+                rem_max: next_max,
+            }),
+        }
+        cand.push(StepItem::Expr(body));
+        if visited.insert(cand.clone()) {
+            worklist.push(cand);
+        }
+    }
+
+    /// Resolve a multi-arm LL(k) decision by stepping only along colliding prefixes.
+    /// Returns `Ok((chosen_k, arm_tuples))` or `Err((arm_i, arm_j, witness))`.
+    fn resolve_decision(
+        &self,
+        init_arms: Vec<Vec<StepState>>,
+    ) -> Result<(u8, Vec<FirstKSet>), ResolveConflict> {
+        let mut out_arms: Vec<FirstKSet> = vec![BTreeSet::new(); init_arms.len()];
+        let active: Vec<(usize, Vec<StepState>)> = init_arms.into_iter().enumerate().collect();
+        let mut prefix = Vec::with_capacity(self.max_k as usize);
+        let mut conflict = None;
+        self.resolve_at_depth(&mut prefix, &active, &mut out_arms, &mut conflict);
+        if let Some(c) = conflict {
+            return Err(c);
+        }
+        let chosen_k = out_arms
+            .iter()
+            .flat_map(|set| set.iter().map(Vec::len))
+            .max()
+            .unwrap_or(1)
+            .max(1) as u8;
+        Ok((chosen_k, out_arms))
+    }
+
+    fn resolve_at_depth(
+        &self,
+        prefix: &mut Vec<LookaheadSym>,
+        active: &[(usize, Vec<StepState>)],
+        out_arms: &mut [FirstKSet],
+        conflict: &mut Option<(usize, usize, Vec<LookaheadSym>)>,
+    ) {
+        if conflict.is_some() {
+            return;
+        }
+        let term_bits = self.facts.eof_bit + 1;
+        let arm_bits: Vec<FixedBitSet> = active
+            .iter()
+            .map(|(_, states)| self.first1_of_states(states))
+            .collect();
+
+        let mut any_bits = FixedBitSet::with_capacity(term_bits);
+        for bs in &arm_bits {
+            any_bits.union_with(bs);
+        }
+
+        let mut owners: Vec<usize> = Vec::new();
+        for bit in any_bits.ones() {
+            owners.clear();
+            for (pos, bs) in arm_bits.iter().enumerate() {
+                if bs.contains(bit) {
+                    owners.push(pos);
+                }
+            }
+            let sym = if bit == self.facts.eof_bit {
+                LookaheadSym::Eof
+            } else {
+                LookaheadSym::Term(Idx::from_index(bit))
+            };
+
+            if owners.len() == 1 {
+                let arm_idx = active[owners[0]].0;
+                let mut tup = prefix.clone();
+                tup.push(sym);
+                out_arms[arm_idx].insert(tup);
+                continue;
+            }
+
+            let next_depth = prefix.len() + 1;
+            let LookaheadSym::Term(tid) = sym else {
+                let mut witness = prefix.clone();
+                witness.push(LookaheadSym::Eof);
+                *conflict = Some((active[owners[0]].0, active[owners[1]].0, witness));
+                return;
+            };
+            if next_depth >= self.max_k as usize {
+                let mut witness = prefix.clone();
+                witness.push(sym);
+                *conflict = Some((active[owners[0]].0, active[owners[1]].0, witness));
+                return;
+            }
+
+            let mut next_active = Vec::with_capacity(owners.len());
+            for &pos in &owners {
+                let (arm_idx, ref states) = active[pos];
+                let stepped = self.step_states_by_term(states, tid);
+                if !stepped.is_empty() {
+                    next_active.push((arm_idx, stepped));
+                }
+            }
+
+            if next_active.len() <= 1 {
+                if let Some((arm_idx, _)) = next_active.first() {
+                    let mut tup = prefix.clone();
+                    tup.push(sym);
+                    out_arms[*arm_idx].insert(tup);
+                }
+                continue;
+            }
+
+            prefix.push(sym);
+            self.resolve_at_depth(prefix, &next_active, out_arms, conflict);
+            prefix.pop();
+            if conflict.is_some() {
+                return;
+            }
+        }
+    }
+
+    fn first1_as_tuples(&self, states: &[StepState]) -> Vec<Vec<LookaheadSym>> {
+        let bs = self.first1_of_states(states);
+        let mut out = Vec::new();
+        for bit in bs.ones() {
+            let sym = if bit == self.facts.eof_bit {
+                LookaheadSym::Eof
+            } else {
+                LookaheadSym::Term(Idx::from_index(bit))
+            };
+            out.push(vec![sym]);
+        }
+        out
     }
 
     fn collect_op_inner_decisions(&mut self, op_id: OpRuleId) {
@@ -223,18 +889,20 @@ impl<'a> LlCtx<'a> {
 
     fn collect_decisions(&mut self, owner: RuleId, expr: ExprId, tail: &[ContItem]) {
         match &self.hir.exprs[expr].kind {
-            ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) => {}
-            ExprKind::And(_) | ExprKind::Not(_) | ExprKind::Adjacent => {
-                self.errors.push(
-                    Diagnostic::error(
-                        "E_ENGINE_UNSUPPORTED_FEATURE",
-                        "PEG lookahead predicates (`&`, `!`) and token adjacency (`~`) are only supported by the `packrat` engine",
-                    )
-                    .with_label(
-                        self.hir.exprs[expr].span,
-                        "unsupported in LL engine; use `--engine packrat`",
-                    ),
-                );
+            ExprKind::Empty | ExprKind::Term(_) | ExprKind::Rule(_) | ExprKind::Adjacent => {}
+            ExprKind::And(body) | ExprKind::Not(body) => {
+                if extract_ll_pred_terms(self.hir, *body).is_none() {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E_ENGINE_UNSUPPORTED_FEATURE",
+                            "general PEG lookahead predicates (`&`, `!`) are only supported by the `packrat` engine (LL supports single-terminal or flat terminal-alternation predicates only)",
+                        )
+                        .with_label(
+                            self.hir.exprs[expr].span,
+                            "unsupported in LL engine; use `--engine packrat`",
+                        ),
+                    );
+                }
             }
             ExprKind::Label { body, .. } => {
                 self.collect_decisions(owner, *body, tail);
@@ -295,14 +963,9 @@ impl<'a> LlCtx<'a> {
         if arms.len() <= 1 {
             let mut chosen_arms = Vec::with_capacity(arms.len());
             if let Some(arm) = arms.first() {
-                let cont = self.eval_tail(owner, tail, 1);
-                self.ensure_tables(1);
-                let first = {
-                    let (first_k, _) = self.tables[1].as_ref().expect("populated");
-                    eval_expr_first_k(self.hir, arm.expr, 1, first_k)
-                };
-                let set = concat_k(&first, &cont, 1);
-                chosen_arms.push(set.into_iter().collect::<Vec<_>>());
+                let mut st = Self::tail_to_stack(owner, tail);
+                st.push(StepItem::Expr(arm.expr));
+                chosen_arms.push(self.first1_as_tuples(&[st]));
             }
             let expected_first = collect_expected_first(&chosen_arms);
             let id = self.analysis.decisions.alloc_with(|id| DecisionAnalysis {
@@ -318,62 +981,60 @@ impl<'a> LlCtx<'a> {
             return;
         }
 
-        for k in 1..=self.max_k as usize {
-            let cont = self.eval_tail(owner, tail, k);
-            let mut arm_sets = Vec::with_capacity(arms.len());
-            self.ensure_tables(k);
-            let (first_k, _) = self.tables[k].as_ref().expect("populated");
-            for arm in arms {
-                let head = eval_expr_first_k(self.hir, arm.expr, k, first_k);
-                arm_sets.push(concat_k(&head, &cont, k));
-            }
+        let base_tail = Self::tail_to_stack(owner, tail);
+        let init_arms: Vec<Vec<StepState>> = arms
+            .iter()
+            .map(|arm| {
+                let mut st = base_tail.clone();
+                st.push(StepItem::Expr(arm.expr));
+                vec![st]
+            })
+            .collect();
 
-            if let Some((i, j, witness)) = find_first_conflict(&arm_sets) {
-                if k == self.max_k as usize {
-                    let witness_str = format_tuple(self.hir, &witness);
-                    let rule_name = &self.hir.rules[owner].name;
-                    let diag = Diagnostic::error(
-                        "E_LL_CONFLICT",
-                        format!(
-                            "LL({}) conflict in rule `{rule_name}` between alternative arms {} and {} on lookahead `{witness_str}`",
-                            self.max_k,
-                            i + 1,
-                            j + 1
-                        ),
-                    )
-                    .with_label(
-                        self.hir.exprs[expr].span,
-                        format!("ambiguous choice up to k={}", self.max_k),
-                    )
-                    .with_secondary(
-                        arms[i].span,
-                        format!("alternative {} matches `{witness_str}`", i + 1),
-                    )
-                    .with_secondary(
-                        arms[j].span,
-                        format!("alternative {} also matches `{witness_str}`", j + 1),
-                    );
-                    self.errors.push(diag);
-                }
-                continue;
+        match self.resolve_decision(init_arms) {
+            Ok((chosen_k, arm_sets)) => {
+                let arms_vec: Vec<Vec<Vec<LookaheadSym>>> = arm_sets
+                    .into_iter()
+                    .map(|s| s.into_iter().collect())
+                    .collect();
+                let expected_first = collect_expected_first(&arms_vec);
+                let id = self.analysis.decisions.alloc_with(|id| DecisionAnalysis {
+                    id,
+                    expr,
+                    owner,
+                    kind: DecisionKind::Alternative,
+                    k: chosen_k,
+                    arms: arms_vec,
+                    expected_first,
+                });
+                self.analysis.expr_to_decision.insert(expr, id);
             }
-
-            let arms_vec: Vec<Vec<Vec<LookaheadSym>>> = arm_sets
-                .into_iter()
-                .map(|s| s.into_iter().collect())
-                .collect();
-            let expected_first = collect_expected_first(&arms_vec);
-            let id = self.analysis.decisions.alloc_with(|id| DecisionAnalysis {
-                id,
-                expr,
-                owner,
-                kind: DecisionKind::Alternative,
-                k: k as u8,
-                arms: arms_vec,
-                expected_first,
-            });
-            self.analysis.expr_to_decision.insert(expr, id);
-            return;
+            Err((i, j, witness)) => {
+                let witness_str = format_tuple(self.hir, &witness);
+                let rule_name = &self.hir.rules[owner].name;
+                let diag = Diagnostic::error(
+                    "E_LL_CONFLICT",
+                    format!(
+                        "LL({}) conflict in rule `{rule_name}` between alternative arms {} and {} on lookahead `{witness_str}`",
+                        self.max_k,
+                        i + 1,
+                        j + 1
+                    ),
+                )
+                .with_label(
+                    self.hir.exprs[expr].span,
+                    format!("ambiguous choice up to k={}", self.max_k),
+                )
+                .with_secondary(
+                    arms[i].span,
+                    format!("alternative {} matches `{witness_str}`", i + 1),
+                )
+                .with_secondary(
+                    arms[j].span,
+                    format!("alternative {} also matches `{witness_str}`", j + 1),
+                );
+                self.errors.push(diag);
+            }
         }
     }
 
@@ -395,97 +1056,68 @@ impl<'a> LlCtx<'a> {
             DecisionKind::Repeat
         };
 
-        for k in 1..=self.max_k as usize {
-            let exit_set = self.eval_tail(owner, tail, k);
-            let continue_set = {
-                self.ensure_tables(k);
-                let (first_k, _) = self.tables[k].as_ref().expect("populated");
-                let body_first = eval_expr_first_k(self.hir, body, k, first_k);
-                let rest = match max {
-                    None => {
-                        let star = repeat_first_k(&body_first, 0, None, k);
-                        concat_k(&star, &exit_set, k)
-                    }
-                    Some(m) if m > min => {
-                        let extra = repeat_first_k(&body_first, 0, Some(m - min - 1), k);
-                        concat_k(&extra, &exit_set, k)
-                    }
-                    _ => exit_set.clone(),
-                };
-                concat_k(&body_first, &rest, k)
-            };
+        let exit_st = Self::tail_to_stack(owner, tail);
+        let mut cont_st = exit_st.clone();
+        match max {
+            None => cont_st.push(StepItem::Star(body)),
+            Some(m) if m > min + 1 => cont_st.push(StepItem::RepeatRem {
+                body,
+                rem_min: 0,
+                rem_max: Some(m - min - 1),
+            }),
+            _ => {}
+        }
+        cont_st.push(StepItem::Expr(body));
 
-            if let Some(witness) = find_pair_conflict(&continue_set, &exit_set) {
-                if k == self.max_k as usize {
-                    let witness_str = format_tuple(self.hir, &witness);
-                    let rule_name = &self.hir.rules[owner].name;
-                    let kind_label = match kind {
-                        DecisionKind::Optional => "optional",
-                        DecisionKind::Repeat => "repeat",
-                        DecisionKind::Alternative => "alternative",
-                    };
-                    let diag = Diagnostic::error(
-                        "E_LL_CONFLICT",
-                        format!(
-                            "LL({}) conflict in rule `{rule_name}` on {kind_label} decision (continue vs exit) for lookahead `{witness_str}`",
-                            self.max_k
-                        ),
-                    )
-                    .with_label(
-                        self.hir.exprs[expr].span,
-                        format!("ambiguous {kind_label} up to k={}", self.max_k),
-                    )
-                    .with_secondary(
-                        self.hir.exprs[body].span,
-                        format!("entering body matches `{witness_str}`"),
-                    )
-                    .with_note(format!(
-                        "exiting this {kind_label} can also see `{witness_str}` in its continuation"
-                    ));
-                    self.errors.push(diag);
-                }
-                continue;
+        match self.resolve_decision(vec![vec![cont_st], vec![exit_st]]) {
+            Ok((chosen_k, mut arm_sets)) => {
+                let exit_set = arm_sets.pop().unwrap_or_default();
+                let continue_set = arm_sets.pop().unwrap_or_default();
+                let arms_vec = vec![
+                    continue_set.into_iter().collect(),
+                    exit_set.into_iter().collect(),
+                ];
+                let expected_first = collect_expected_first(&arms_vec);
+                let id = self.analysis.decisions.alloc_with(|id| DecisionAnalysis {
+                    id,
+                    expr,
+                    owner,
+                    kind,
+                    k: chosen_k,
+                    arms: arms_vec,
+                    expected_first,
+                });
+                self.analysis.expr_to_decision.insert(expr, id);
             }
-
-            let arms_vec = vec![
-                continue_set.into_iter().collect(),
-                exit_set.into_iter().collect(),
-            ];
-            let expected_first = collect_expected_first(&arms_vec);
-            let id = self.analysis.decisions.alloc_with(|id| DecisionAnalysis {
-                id,
-                expr,
-                owner,
-                kind,
-                k: k as u8,
-                arms: arms_vec,
-                expected_first,
-            });
-            self.analysis.expr_to_decision.insert(expr, id);
-            return;
+            Err((_, _, witness)) => {
+                let witness_str = format_tuple(self.hir, &witness);
+                let rule_name = &self.hir.rules[owner].name;
+                let kind_label = match kind {
+                    DecisionKind::Optional => "optional",
+                    DecisionKind::Repeat => "repeat",
+                    DecisionKind::Alternative => "alternative",
+                };
+                let diag = Diagnostic::error(
+                    "E_LL_CONFLICT",
+                    format!(
+                        "LL({}) conflict in rule `{rule_name}` on {kind_label} decision (continue vs exit) for lookahead `{witness_str}`",
+                        self.max_k
+                    ),
+                )
+                .with_label(
+                    self.hir.exprs[expr].span,
+                    format!("ambiguous {kind_label} up to k={}", self.max_k),
+                )
+                .with_secondary(
+                    self.hir.exprs[body].span,
+                    format!("entering body matches `{witness_str}`"),
+                )
+                .with_note(format!(
+                    "exiting this {kind_label} can also see `{witness_str}` in its continuation"
+                ));
+                self.errors.push(diag);
+            }
         }
-    }
-
-    fn eval_tail(&mut self, owner: RuleId, tail: &[ContItem], k: usize) -> FirstKSet {
-        self.ensure_tables(k);
-        let (first_k, follow_k) = self.tables[k].as_ref().expect("populated");
-        let mut acc = follow_k[owner.index()].clone();
-        for &item in tail.iter().rev() {
-            let item_set = match item {
-                ContItem::Expr(e) => eval_expr_first_k(self.hir, e, k, first_k),
-                ContItem::Star(b) => {
-                    let inner = eval_expr_first_k(self.hir, b, k, first_k);
-                    repeat_first_k(&inner, 0, None, k)
-                }
-                ContItem::Opt(b) => {
-                    let inner = eval_expr_first_k(self.hir, b, k, first_k);
-                    repeat_first_k(&inner, 0, Some(1), k)
-                }
-                ContItem::Rule(r) => first_k[r.index()].clone(),
-            };
-            acc = concat_k(&item_set, &acc, k);
-        }
-        acc
     }
 
     fn analyze_op_rule(&mut self, op_id: OpRuleId) -> Option<OpRuleAnalysis> {
@@ -529,78 +1161,55 @@ impl<'a> LlCtx<'a> {
         let mut chosen_nud_k = 1u8;
         let mut nud_sets_final: Vec<FirstKSet> = vec![BTreeSet::new(); nud_sources.len()];
 
-        if nud_sources.len() > 1 {
-            let mut resolved = false;
-            for k in 1..=self.max_k as usize {
-                let mut sets = Vec::with_capacity(nud_sources.len());
-                self.ensure_tables(k);
-                let (first_k, follow_k) = self.tables[k].as_ref().expect("populated");
-                let rule_follow = &follow_k[self_rule.index()];
-                let self_plus_follow = concat_k(&first_k[self_rule.index()], rule_follow, k);
-
-                for src in &nud_sources {
-                    let set = match *src {
-                        NudSource::Atom(idx) => {
-                            let atom_expr = self.hir.op_rules[op_id].atoms[idx].expr;
-                            let head = eval_expr_first_k(self.hir, atom_expr, k, first_k);
-                            concat_k(&head, rule_follow, k)
-                        }
-                        NudSource::Prefix { head, .. } => {
-                            let head_set = eval_expr_first_k(self.hir, head, k, first_k);
-                            concat_k(&head_set, &self_plus_follow, k)
-                        }
-                    };
-                    sets.push(set);
-                }
-
-                if let Some((i, j, witness)) = find_first_conflict(&sets) {
-                    if k == self.max_k as usize {
-                        let witness_str = format_tuple(self.hir, &witness);
-                        self.errors.push(
-                            Diagnostic::error(
-                                "E_LL_CONFLICT",
-                                format!(
-                                    "LL({}) conflict in `nud` of precedence rule `{rule_name}` between {} and {} on lookahead `{witness_str}`",
-                                    self.max_k, nud_labels[i], nud_labels[j]
-                                ),
-                            )
-                            .with_label(
-                                nud_spans[i],
-                                format!("{} matches `{witness_str}`", nud_labels[i]),
-                            )
-                            .with_secondary(
-                                nud_spans[j],
-                                format!("{} also matches `{witness_str}`", nud_labels[j]),
-                            ),
-                        );
-                    }
-                    continue;
-                }
-
-                chosen_nud_k = k as u8;
-                nud_sets_final = sets;
-                resolved = true;
-                break;
-            }
-            if !resolved {
-                chosen_nud_k = self.max_k;
-            }
-        } else if nud_sources.len() == 1 {
-            self.ensure_tables(1);
-            let (first_k, follow_k) = self.tables[1].as_ref().expect("populated");
-            let rule_follow = &follow_k[self_rule.index()];
-            let self_plus_follow = concat_k(&first_k[self_rule.index()], rule_follow, 1);
-            nud_sets_final[0] = match nud_sources[0] {
+        let build_nud_state = |src: &NudSource| -> StepState {
+            match *src {
                 NudSource::Atom(idx) => {
                     let atom_expr = self.hir.op_rules[op_id].atoms[idx].expr;
-                    let head = eval_expr_first_k(self.hir, atom_expr, 1, first_k);
-                    concat_k(&head, rule_follow, 1)
+                    vec![StepItem::ExitRule(self_rule), StepItem::Expr(atom_expr)]
                 }
-                NudSource::Prefix { head, .. } => {
-                    let head_set = eval_expr_first_k(self.hir, head, 1, first_k);
-                    concat_k(&head_set, &self_plus_follow, 1)
+                NudSource::Prefix { head, .. } => vec![
+                    StepItem::ExitRule(self_rule),
+                    StepItem::Rule(self_rule),
+                    StepItem::Expr(head),
+                ],
+            }
+        };
+
+        if nud_sources.len() > 1 {
+            let init_arms: Vec<Vec<StepState>> = nud_sources
+                .iter()
+                .map(|src| vec![build_nud_state(src)])
+                .collect();
+            match self.resolve_decision(init_arms) {
+                Ok((k, sets)) => {
+                    chosen_nud_k = k;
+                    nud_sets_final = sets;
                 }
-            };
+                Err((i, j, witness)) => {
+                    let witness_str = format_tuple(self.hir, &witness);
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E_LL_CONFLICT",
+                            format!(
+                                "LL({}) conflict in `nud` of precedence rule `{rule_name}` between {} and {} on lookahead `{witness_str}`",
+                                self.max_k, nud_labels[i], nud_labels[j]
+                            ),
+                        )
+                        .with_label(
+                            nud_spans[i],
+                            format!("{} matches `{witness_str}`", nud_labels[i]),
+                        )
+                        .with_secondary(
+                            nud_spans[j],
+                            format!("{} also matches `{witness_str}`", nud_labels[j]),
+                        ),
+                    );
+                    chosen_nud_k = self.max_k;
+                }
+            }
+        } else if nud_sources.len() == 1 {
+            let st = build_nud_state(&nud_sources[0]);
+            nud_sets_final[0] = self.first1_as_tuples(&[st]).into_iter().collect();
         }
 
         // 2. Analyze led arms (Postfix / Binary / Ternary).
@@ -625,35 +1234,90 @@ impl<'a> LlCtx<'a> {
             }
         }
 
+        let build_led_state = |src: &LedSource| -> StepState {
+            match self.hir.op_rules[op_id].tiers[src.tier].arms[src.arm].form {
+                OpForm::Prefix { .. } => Vec::new(),
+                OpForm::Postfix { suffix, .. } => {
+                    vec![StepItem::ExitRule(self_rule), StepItem::Expr(suffix)]
+                }
+                OpForm::Binary { op, .. } => vec![
+                    StepItem::ExitRule(self_rule),
+                    StepItem::Rule(self_rule),
+                    StepItem::Expr(op),
+                ],
+                OpForm::Ternary { first, second, .. } => vec![
+                    StepItem::ExitRule(self_rule),
+                    StepItem::Rule(self_rule),
+                    StepItem::Expr(second),
+                    StepItem::Rule(self_rule),
+                    StepItem::Expr(first),
+                ],
+            }
+        };
+
         let mut chosen_led_k = 1u8;
         let mut led_sets_final: Vec<FirstKSet> = vec![BTreeSet::new(); led_sources.len()];
 
-        if led_sources.len() > 1 {
-            let mut resolved = false;
-            for k in 1..=self.max_k as usize {
-                let mut sets = Vec::with_capacity(led_sources.len());
-                self.ensure_tables(k);
-                let (first_k, follow_k) = self.tables[k].as_ref().expect("populated");
-                let rule_follow = &follow_k[self_rule.index()];
-                let self_plus_follow = concat_k(&first_k[self_rule.index()], rule_follow, k);
+        // Check whether any `led` arm overlaps external FOLLOW_1 of `self_rule`.
+        // If so, include an explicit external-exit arm in LL(k) resolution so
+        // multi-token prefixes (such as `>`/`>=`/`>>` vs external `>>=`) can
+        // disambiguate cleanly up to `max_k`, emitting `E_LL_OP_FOLLOW_CONFLICT`
+        // only when a genuine conflict persists at `max_k`.
+        let ext_follow = &self.op_ext_follow1[op_id.index()];
+        let has_ext_overlap = led_sources.iter().any(|src| {
+            let head_expr = match self.hir.op_rules[op_id].tiers[src.tier].arms[src.arm].form {
+                OpForm::Prefix { .. } => return false,
+                OpForm::Postfix { suffix, .. } => suffix,
+                OpForm::Binary { op, .. } => op,
+                OpForm::Ternary { first, .. } => first,
+            };
+            self.expr_first1[head_expr.index()]
+                .ones()
+                .any(|bit| ext_follow.contains(bit))
+        });
 
-                for src in &led_sources {
-                    let form = &self.hir.op_rules[op_id].tiers[src.tier].arms[src.arm].form;
-                    let set = eval_led_lookahead(
-                        self.hir,
-                        self_rule,
-                        form,
-                        k,
-                        first_k,
-                        rule_follow,
-                        &self_plus_follow,
-                    );
-                    sets.push(set);
+        if led_sources.len() > 1 || (led_sources.len() == 1 && has_ext_overlap) {
+            let mut init_arms: Vec<Vec<StepState>> = led_sources
+                .iter()
+                .map(|src| vec![build_led_state(src)])
+                .collect();
+            let exit_idx = if has_ext_overlap {
+                init_arms.push(vec![vec![StepItem::ExitOpExternal(op_id)]]);
+                Some(led_sources.len())
+            } else {
+                None
+            };
+            match self.resolve_decision(init_arms) {
+                Ok((k, mut sets)) => {
+                    if exit_idx.is_some() {
+                        sets.pop();
+                    }
+                    chosen_led_k = k;
+                    led_sets_final = sets;
                 }
-
-                if let Some((i, j, witness)) = find_first_conflict(&sets) {
-                    if k == self.max_k as usize {
-                        let witness_str = format_tuple(self.hir, &witness);
+                Err((i, j, witness)) => {
+                    let witness_str = format_tuple(self.hir, &witness);
+                    if exit_idx == Some(i) || exit_idx == Some(j) {
+                        let led_idx = if exit_idx == Some(i) { j } else { i };
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E_LL_OP_FOLLOW_CONFLICT",
+                                format!(
+                                    "operator `led` lookahead `{witness_str}` in precedence rule `{rule_name}` conflicts with external FOLLOW set"
+                                ),
+                            )
+                            .with_label(
+                                led_sources[led_idx].span,
+                                format!(
+                                    "`led` operator matches `{witness_str}`, which can also follow `{rule_name}` externally"
+                                ),
+                            )
+                            .with_secondary(
+                                self.hir.rules[self_rule].span,
+                                format!("precedence rule `{rule_name}` defined here"),
+                            ),
+                        );
+                    } else {
                         self.errors.push(
                             Diagnostic::error(
                                 "E_LL_CONFLICT",
@@ -672,37 +1336,13 @@ impl<'a> LlCtx<'a> {
                             ),
                         );
                     }
-                    continue;
+                    chosen_led_k = self.max_k;
                 }
-
-                chosen_led_k = k as u8;
-                led_sets_final = sets;
-                resolved = true;
-                break;
-            }
-            if !resolved {
-                chosen_led_k = self.max_k;
             }
         } else if led_sources.len() == 1 {
-            self.ensure_tables(1);
-            let (first_k, follow_k) = self.tables[1].as_ref().expect("populated");
-            let rule_follow = &follow_k[self_rule.index()];
-            let self_plus_follow = concat_k(&first_k[self_rule.index()], rule_follow, 1);
-            let src = &led_sources[0];
-            let form = &self.hir.op_rules[op_id].tiers[src.tier].arms[src.arm].form;
-            led_sets_final[0] = eval_led_lookahead(
-                self.hir,
-                self_rule,
-                form,
-                1,
-                first_k,
-                rule_follow,
-                &self_plus_follow,
-            );
+            let st = build_led_state(&led_sources[0]);
+            led_sets_final[0] = self.first1_as_tuples(&[st]).into_iter().collect();
         }
-
-        // 3. Check external FOLLOW_1 of `self_rule` against `led` first tokens.
-        self.check_op_external_follow(op_id);
 
         // Assemble OpRuleAnalysis.
         let op_rule = &self.hir.op_rules[op_id];
@@ -748,207 +1388,199 @@ impl<'a> LlCtx<'a> {
             tiers: tiers_out,
         })
     }
+}
 
-    fn check_op_external_follow(&mut self, target_op_id: OpRuleId) {
-        let op_rule = &self.hir.op_rules[target_op_id];
-        let target_rule = op_rule.rule;
-        let num_rules = self.hir.rules.len();
-        let eof_bit = self.facts.eof_bit;
-        let term_bits = eof_bit + 1;
+fn compute_op_ext_follow1(hir: &Hir, facts: &GrammarFacts, target_op_id: OpRuleId) -> FixedBitSet {
+    let op_rule = &hir.op_rules[target_op_id];
+    let target_rule = op_rule.rule;
+    let num_rules = hir.rules.len();
+    let eof_bit = facts.eof_bit;
+    let term_bits = eof_bit + 1;
 
-        let mut ext_follow = vec![FixedBitSet::with_capacity(term_bits); num_rules];
-        if self.hir.start_rule.is_valid() && self.hir.start_rule.index() < num_rules {
-            ext_follow[self.hir.start_rule.index()].insert(eof_bit);
-        }
+    let mut ext_follow = vec![FixedBitSet::with_capacity(term_bits); num_rules];
+    if hir.start_rule.is_valid() && hir.start_rule.index() < num_rules {
+        ext_follow[hir.start_rule.index()].insert(eof_bit);
+    }
 
-        loop {
-            let mut changed = false;
-            for (rid, rule) in self.hir.rules.iter() {
-                if !self.facts.is_reachable(rid) {
-                    continue;
+    loop {
+        let mut changed = false;
+        for (rid, rule) in hir.rules.iter() {
+            if !facts.is_reachable(rid) {
+                continue;
+            }
+            let rule_follow = ext_follow[rid.index()].clone();
+            match rule.body {
+                RuleBody::Ebnf(expr) => {
+                    if propagate_follow1_expr(
+                        hir,
+                        expr,
+                        &rule_follow,
+                        term_bits,
+                        &facts.nullable,
+                        &facts.first1,
+                        &mut ext_follow,
+                    ) {
+                        changed = true;
+                    }
                 }
-                let rule_follow = ext_follow[rid.index()].clone();
-                match rule.body {
-                    RuleBody::Ebnf(expr) => {
+                RuleBody::Operators(op_id) => {
+                    let cur_op = &hir.op_rules[op_id];
+                    let self_idx = cur_op.rule.index();
+                    let self_null = facts.is_nullable(cur_op.rule);
+
+                    for atom in &cur_op.atoms {
                         if propagate_follow1_expr(
-                            self.hir,
-                            expr,
+                            hir,
+                            atom.expr,
                             &rule_follow,
                             term_bits,
-                            &self.facts.nullable,
-                            &self.facts.first1,
+                            &facts.nullable,
+                            &facts.first1,
                             &mut ext_follow,
                         ) {
                             changed = true;
                         }
                     }
-                    RuleBody::Operators(op_id) => {
-                        let cur_op = &self.hir.op_rules[op_id];
-                        let self_idx = cur_op.rule.index();
-                        let self_null = self.facts.is_nullable(cur_op.rule);
 
-                        for atom in &cur_op.atoms {
-                            if propagate_follow1_expr(
-                                self.hir,
-                                atom.expr,
-                                &rule_follow,
-                                term_bits,
-                                &self.facts.nullable,
-                                &self.facts.first1,
-                                &mut ext_follow,
-                            ) {
-                                changed = true;
-                            }
-                        }
+                    let mut after_self = facts.first1[self_idx].clone();
+                    if self_null {
+                        after_self.union_with(&rule_follow);
+                    }
 
-                        let mut after_self = self.facts.first1[self_idx].clone();
-                        if self_null {
-                            after_self.union_with(&rule_follow);
-                        }
-
-                        for tier in &cur_op.tiers {
-                            for arm in &tier.arms {
-                                match arm.form {
-                                    OpForm::Prefix { head, .. } => {
-                                        if propagate_follow1_expr(
-                                            self.hir,
-                                            head,
-                                            &after_self,
-                                            term_bits,
-                                            &self.facts.nullable,
-                                            &self.facts.first1,
-                                            &mut ext_follow,
-                                        ) {
-                                            changed = true;
-                                        }
+                    for tier in &cur_op.tiers {
+                        for arm in &tier.arms {
+                            match arm.form {
+                                OpForm::Prefix { head, .. } => {
+                                    if propagate_follow1_expr(
+                                        hir,
+                                        head,
+                                        &after_self,
+                                        term_bits,
+                                        &facts.nullable,
+                                        &facts.first1,
+                                        &mut ext_follow,
+                                    ) {
+                                        changed = true;
                                     }
-                                    OpForm::Postfix { suffix, .. } => {
-                                        if op_id != target_op_id {
-                                            let mut after_lhs =
-                                                FixedBitSet::with_capacity(term_bits);
-                                            collect_expr_first1(
-                                                self.hir,
-                                                suffix,
-                                                &self.facts.nullable,
-                                                &self.facts.first1,
-                                                &mut after_lhs,
-                                            );
-                                            if expr_nullable(self.hir, suffix, &self.facts.nullable)
-                                            {
-                                                after_lhs.union_with(&rule_follow);
-                                            }
-                                            if union_changed(&mut ext_follow[self_idx], &after_lhs)
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                        if propagate_follow1_expr(
-                                            self.hir,
-                                            suffix,
-                                            &rule_follow,
-                                            term_bits,
-                                            &self.facts.nullable,
-                                            &self.facts.first1,
-                                            &mut ext_follow,
-                                        ) {
-                                            changed = true;
-                                        }
-                                    }
-                                    OpForm::Binary { op, .. } => {
-                                        if op_id != target_op_id {
-                                            let mut after_lhs =
-                                                FixedBitSet::with_capacity(term_bits);
-                                            collect_expr_first1(
-                                                self.hir,
-                                                op,
-                                                &self.facts.nullable,
-                                                &self.facts.first1,
-                                                &mut after_lhs,
-                                            );
-                                            if expr_nullable(self.hir, op, &self.facts.nullable) {
-                                                after_lhs.union_with(&after_self);
-                                            }
-                                            if union_changed(&mut ext_follow[self_idx], &after_lhs)
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                        if propagate_follow1_expr(
-                                            self.hir,
-                                            op,
-                                            &after_self,
-                                            term_bits,
-                                            &self.facts.nullable,
-                                            &self.facts.first1,
-                                            &mut ext_follow,
-                                        ) {
-                                            changed = true;
-                                        }
-                                    }
-                                    OpForm::Ternary { first, second, .. } => {
-                                        let mut after_mid = FixedBitSet::with_capacity(term_bits);
+                                }
+                                OpForm::Postfix { suffix, .. } => {
+                                    if op_id != target_op_id {
+                                        let mut after_lhs = FixedBitSet::with_capacity(term_bits);
                                         collect_expr_first1(
-                                            self.hir,
-                                            second,
-                                            &self.facts.nullable,
-                                            &self.facts.first1,
-                                            &mut after_mid,
+                                            hir,
+                                            suffix,
+                                            &facts.nullable,
+                                            &facts.first1,
+                                            &mut after_lhs,
                                         );
-                                        if expr_nullable(self.hir, second, &self.facts.nullable) {
-                                            after_mid.union_with(&after_self);
+                                        if expr_nullable(hir, suffix, &facts.nullable) {
+                                            after_lhs.union_with(&rule_follow);
                                         }
-
-                                        let mut after_first = self.facts.first1[self_idx].clone();
-                                        if self_null {
-                                            after_first.union_with(&after_mid);
-                                        }
-
-                                        if op_id != target_op_id {
-                                            let mut after_test =
-                                                FixedBitSet::with_capacity(term_bits);
-                                            collect_expr_first1(
-                                                self.hir,
-                                                first,
-                                                &self.facts.nullable,
-                                                &self.facts.first1,
-                                                &mut after_test,
-                                            );
-                                            if expr_nullable(self.hir, first, &self.facts.nullable)
-                                            {
-                                                after_test.union_with(&after_first);
-                                            }
-                                            if union_changed(&mut ext_follow[self_idx], &after_test)
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                        // Mid operand of Ternary is parsed at bp=0 before `second`,
-                                        // so `second` also acts as a follow delimiter for `self_rule`.
-                                        if union_changed(&mut ext_follow[self_idx], &after_mid) {
+                                        if union_changed(&mut ext_follow[self_idx], &after_lhs) {
                                             changed = true;
                                         }
-                                        if propagate_follow1_expr(
-                                            self.hir,
+                                    }
+                                    if propagate_follow1_expr(
+                                        hir,
+                                        suffix,
+                                        &rule_follow,
+                                        term_bits,
+                                        &facts.nullable,
+                                        &facts.first1,
+                                        &mut ext_follow,
+                                    ) {
+                                        changed = true;
+                                    }
+                                }
+                                OpForm::Binary { op, .. } => {
+                                    if op_id != target_op_id {
+                                        let mut after_lhs = FixedBitSet::with_capacity(term_bits);
+                                        collect_expr_first1(
+                                            hir,
+                                            op,
+                                            &facts.nullable,
+                                            &facts.first1,
+                                            &mut after_lhs,
+                                        );
+                                        if expr_nullable(hir, op, &facts.nullable) {
+                                            after_lhs.union_with(&after_self);
+                                        }
+                                        if union_changed(&mut ext_follow[self_idx], &after_lhs) {
+                                            changed = true;
+                                        }
+                                    }
+                                    if propagate_follow1_expr(
+                                        hir,
+                                        op,
+                                        &after_self,
+                                        term_bits,
+                                        &facts.nullable,
+                                        &facts.first1,
+                                        &mut ext_follow,
+                                    ) {
+                                        changed = true;
+                                    }
+                                }
+                                OpForm::Ternary { first, second, .. } => {
+                                    let mut after_mid = FixedBitSet::with_capacity(term_bits);
+                                    collect_expr_first1(
+                                        hir,
+                                        second,
+                                        &facts.nullable,
+                                        &facts.first1,
+                                        &mut after_mid,
+                                    );
+                                    if expr_nullable(hir, second, &facts.nullable) {
+                                        after_mid.union_with(&after_self);
+                                    }
+
+                                    let mut after_first = facts.first1[self_idx].clone();
+                                    if self_null {
+                                        after_first.union_with(&after_mid);
+                                    }
+
+                                    if op_id != target_op_id {
+                                        let mut after_test = FixedBitSet::with_capacity(term_bits);
+                                        collect_expr_first1(
+                                            hir,
                                             first,
-                                            &after_first,
-                                            term_bits,
-                                            &self.facts.nullable,
-                                            &self.facts.first1,
-                                            &mut ext_follow,
-                                        ) {
+                                            &facts.nullable,
+                                            &facts.first1,
+                                            &mut after_test,
+                                        );
+                                        if expr_nullable(hir, first, &facts.nullable) {
+                                            after_test.union_with(&after_first);
+                                        }
+                                        if union_changed(&mut ext_follow[self_idx], &after_test) {
                                             changed = true;
                                         }
-                                        if propagate_follow1_expr(
-                                            self.hir,
-                                            second,
-                                            &after_self,
-                                            term_bits,
-                                            &self.facts.nullable,
-                                            &self.facts.first1,
-                                            &mut ext_follow,
-                                        ) {
-                                            changed = true;
-                                        }
+                                    }
+                                    // Mid operand of Ternary is parsed at bp=0 before `second`,
+                                    // so `second` also acts as a follow delimiter for `self_rule`.
+                                    if union_changed(&mut ext_follow[self_idx], &after_mid) {
+                                        changed = true;
+                                    }
+                                    if propagate_follow1_expr(
+                                        hir,
+                                        first,
+                                        &after_first,
+                                        term_bits,
+                                        &facts.nullable,
+                                        &facts.first1,
+                                        &mut ext_follow,
+                                    ) {
+                                        changed = true;
+                                    }
+                                    if propagate_follow1_expr(
+                                        hir,
+                                        second,
+                                        &after_self,
+                                        term_bits,
+                                        &facts.nullable,
+                                        &facts.first1,
+                                        &mut ext_follow,
+                                    ) {
+                                        changed = true;
                                     }
                                 }
                             }
@@ -956,105 +1588,192 @@ impl<'a> LlCtx<'a> {
                     }
                 }
             }
-            if !changed {
-                break;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    ext_follow[target_rule.index()].clone()
+}
+
+fn cont_to_step(item: ContItem) -> StepItem {
+    match item {
+        ContItem::Expr(e) => StepItem::Expr(e),
+        ContItem::Star(b) => StepItem::Star(b),
+        ContItem::Opt(b) => StepItem::RepeatRem {
+            body: b,
+            rem_min: 0,
+            rem_max: Some(1),
+        },
+        ContItem::Rule(r) => StepItem::Rule(r),
+    }
+}
+
+fn build_caller_graph(
+    hir: &Hir,
+    facts: &GrammarFacts,
+) -> (Vec<Vec<StepState>>, Vec<Vec<StepState>>) {
+    let mut callers_set: Vec<FxHashSet<StepState>> = vec![FxHashSet::default(); hir.rules.len()];
+    let mut callers: Vec<Vec<StepState>> = vec![Vec::new(); hir.rules.len()];
+    let mut op_ext_set: Vec<FxHashSet<StepState>> = vec![FxHashSet::default(); hir.op_rules.len()];
+    let mut op_ext_callers: Vec<Vec<StepState>> = vec![Vec::new(); hir.op_rules.len()];
+    let mut rule_to_op: Vec<Option<OpRuleId>> = vec![None; hir.rules.len()];
+    for (op_id, op_rule) in hir.op_rules.iter() {
+        rule_to_op[op_rule.rule.index()] = Some(op_id);
+    }
+
+    let mut push_caller_inner = |callee: RuleId, stack: StepState, is_self_lhs: bool| {
+        let idx = callee.index();
+        if callers_set[idx].insert(stack.clone()) {
+            callers[idx].push(stack.clone());
+        }
+        if !is_self_lhs && let Some(op_id) = rule_to_op[idx] {
+            let oidx = op_id.index();
+            if op_ext_set[oidx].insert(stack.clone()) {
+                op_ext_callers[oidx].push(stack);
             }
         }
+    };
 
-        let target_ext = &ext_follow[target_rule.index()];
-        let rule_name = &self.hir.rules[target_rule].name;
-
-        for tier in &op_rule.tiers {
-            for arm in &tier.arms {
-                let head_expr = match arm.form {
-                    OpForm::Prefix { .. } => continue,
-                    OpForm::Postfix { suffix, .. } => suffix,
-                    OpForm::Binary { op, .. } => op,
-                    OpForm::Ternary { first, .. } => first,
-                };
-                let mut led_first = FixedBitSet::with_capacity(term_bits);
-                collect_expr_first1(
-                    self.hir,
-                    head_expr,
-                    &self.facts.nullable,
-                    &self.facts.first1,
-                    &mut led_first,
-                );
-                let mut overlap_syms = Vec::new();
-                for bit in led_first.ones() {
-                    if target_ext.contains(bit) {
-                        if bit == eof_bit {
-                            overlap_syms.push("<EOF>".to_string());
-                        } else {
-                            overlap_syms
-                                .push(self.hir.terminals[Idx::from_index(bit)].display.clone());
+    for (rid, rule) in hir.rules.iter() {
+        if !facts.is_reachable(rid) {
+            continue;
+        }
+        match rule.body {
+            RuleBody::Ebnf(expr) => {
+                let mut tail = vec![StepItem::ExitRule(rid)];
+                let mut push_ext = |c, s| push_caller_inner(c, s, false);
+                collect_callers_expr(hir, expr, &mut tail, &mut push_ext);
+            }
+            RuleBody::Operators(op_id) => {
+                let op_rule = &hir.op_rules[op_id];
+                let self_rule = op_rule.rule;
+                for atom in &op_rule.atoms {
+                    let mut tail = vec![StepItem::ExitRule(self_rule)];
+                    let mut push_ext = |c, s| push_caller_inner(c, s, false);
+                    collect_callers_expr(hir, atom.expr, &mut tail, &mut push_ext);
+                }
+                for tier in &op_rule.tiers {
+                    for arm in &tier.arms {
+                        match arm.form {
+                            OpForm::Prefix { head, .. } => {
+                                let mut tail =
+                                    vec![StepItem::ExitRule(self_rule), StepItem::Rule(self_rule)];
+                                let mut push_ext = |c, s| push_caller_inner(c, s, false);
+                                collect_callers_expr(hir, head, &mut tail, &mut push_ext);
+                            }
+                            OpForm::Postfix { suffix, .. } => {
+                                push_caller_inner(
+                                    self_rule,
+                                    vec![StepItem::ExitRule(self_rule), StepItem::Expr(suffix)],
+                                    true,
+                                );
+                                let mut tail = vec![StepItem::ExitRule(self_rule)];
+                                let mut push_ext = |c, s| push_caller_inner(c, s, false);
+                                collect_callers_expr(hir, suffix, &mut tail, &mut push_ext);
+                            }
+                            OpForm::Binary { op, .. } => {
+                                push_caller_inner(
+                                    self_rule,
+                                    vec![
+                                        StepItem::ExitRule(self_rule),
+                                        StepItem::Rule(self_rule),
+                                        StepItem::Expr(op),
+                                    ],
+                                    true,
+                                );
+                                let mut tail =
+                                    vec![StepItem::ExitRule(self_rule), StepItem::Rule(self_rule)];
+                                let mut push_ext = |c, s| push_caller_inner(c, s, false);
+                                collect_callers_expr(hir, op, &mut tail, &mut push_ext);
+                            }
+                            OpForm::Ternary { first, second, .. } => {
+                                push_caller_inner(
+                                    self_rule,
+                                    vec![
+                                        StepItem::ExitRule(self_rule),
+                                        StepItem::Rule(self_rule),
+                                        StepItem::Expr(second),
+                                        StepItem::Rule(self_rule),
+                                        StepItem::Expr(first),
+                                    ],
+                                    true,
+                                );
+                                push_caller_inner(
+                                    self_rule,
+                                    vec![
+                                        StepItem::ExitRule(self_rule),
+                                        StepItem::Rule(self_rule),
+                                        StepItem::Expr(second),
+                                    ],
+                                    false,
+                                );
+                                let mut tail_first = vec![
+                                    StepItem::ExitRule(self_rule),
+                                    StepItem::Rule(self_rule),
+                                    StepItem::Expr(second),
+                                    StepItem::Rule(self_rule),
+                                ];
+                                let mut push_ext = |c, s| push_caller_inner(c, s, false);
+                                collect_callers_expr(hir, first, &mut tail_first, &mut push_ext);
+                                let mut tail_second =
+                                    vec![StepItem::ExitRule(self_rule), StepItem::Rule(self_rule)];
+                                collect_callers_expr(hir, second, &mut tail_second, &mut push_ext);
+                            }
                         }
                     }
                 }
-                if !overlap_syms.is_empty() {
-                    let syms_str = overlap_syms.join(", ");
-                    self.errors.push(
-                        Diagnostic::error(
-                            "E_LL_OP_FOLLOW_CONFLICT",
-                            format!(
-                                "operator `led` token(s) [{syms_str}] in precedence rule `{rule_name}` conflict with external FOLLOW set"
-                            ),
-                        )
-                        .with_label(
-                            arm.span,
-                            format!(
-                                "`led` operator starts with {syms_str}, which can follow `{rule_name}` externally"
-                            ),
-                        )
-                        .with_secondary(
-                            self.hir.rules[target_rule].span,
-                            format!("precedence rule `{rule_name}` defined here"),
-                        ),
-                    );
-                }
             }
         }
     }
+
+    (callers, op_ext_callers)
 }
 
-fn ensure_tables_in(
+fn collect_callers_expr(
     hir: &Hir,
-    facts: &GrammarFacts,
-    tables: &mut [Option<(Vec<FirstKSet>, Vec<FirstKSet>)>],
-    k: usize,
+    expr: ExprId,
+    tail: &mut StepState,
+    push_caller: &mut impl FnMut(RuleId, StepState),
 ) {
-    if tables[k].is_none() {
-        let first_k = compute_first_k_table_with_facts(hir, facts, k);
-        let follow_k = compute_follow_k_table(hir, facts, &first_k, k);
-        tables[k] = Some((first_k, follow_k));
-    }
-}
-
-fn eval_led_lookahead(
-    hir: &Hir,
-    self_rule: RuleId,
-    form: &OpForm,
-    k: usize,
-    first_k: &[FirstKSet],
-    rule_follow: &FirstKSet,
-    self_plus_follow: &FirstKSet,
-) -> FirstKSet {
-    match *form {
-        OpForm::Prefix { .. } => BTreeSet::new(),
-        OpForm::Postfix { suffix, .. } => {
-            let head = eval_expr_first_k(hir, suffix, k, first_k);
-            concat_k(&head, rule_follow, k)
+    match &hir.exprs[expr].kind {
+        ExprKind::Empty | ExprKind::Term(_) | ExprKind::Adjacent => {}
+        ExprKind::And(body) | ExprKind::Not(body) | ExprKind::Label { body, .. } => {
+            collect_callers_expr(hir, *body, tail, push_caller);
         }
-        OpForm::Binary { op, .. } => {
-            let head = eval_expr_first_k(hir, op, k, first_k);
-            concat_k(&head, self_plus_follow, k)
+        ExprKind::Rule(callee) => {
+            push_caller(*callee, tail.clone());
         }
-        OpForm::Ternary { first, second, .. } => {
-            let s1 = eval_expr_first_k(hir, first, k, first_k);
-            let s2 = eval_expr_first_k(hir, second, k, first_k);
-            let after_mid = concat_k(&s2, self_plus_follow, k);
-            let after_first = concat_k(&first_k[self_rule.index()], &after_mid, k);
-            concat_k(&s1, &after_first, k)
+        ExprKind::Alt(arms) => {
+            for arm in arms {
+                collect_callers_expr(hir, arm.expr, tail, push_caller);
+            }
+        }
+        ExprKind::Seq(items) => {
+            let saved_len = tail.len();
+            for idx in 0..items.len() {
+                tail.truncate(saved_len);
+                for &next_item in items[idx + 1..].iter().rev() {
+                    tail.push(StepItem::Expr(next_item));
+                }
+                collect_callers_expr(hir, items[idx], tail, push_caller);
+            }
+            tail.truncate(saved_len);
+        }
+        ExprKind::Repeat { body, max, .. } => {
+            let saved_len = tail.len();
+            match *max {
+                None => tail.push(StepItem::Star(*body)),
+                Some(m) if m > 1 => tail.push(StepItem::RepeatRem {
+                    body: *body,
+                    rem_min: 0,
+                    rem_max: Some(m - 1),
+                }),
+                _ => {}
+            }
+            collect_callers_expr(hir, *body, tail, push_caller);
+            tail.truncate(saved_len);
         }
     }
 }
@@ -1266,222 +1985,6 @@ fn concat_k(left: &FirstKSet, right: &FirstKSet, k: usize) -> FirstKSet {
         }
     }
     out
-}
-
-fn compute_follow_k_table(
-    hir: &Hir,
-    facts: &GrammarFacts,
-    first_k: &[FirstKSet],
-    k: usize,
-) -> Vec<FirstKSet> {
-    let mut follow_k = vec![BTreeSet::new(); hir.rules.len()];
-    if hir.start_rule.is_valid() && hir.start_rule.index() < hir.rules.len() {
-        follow_k[hir.start_rule.index()].insert(vec![LookaheadSym::Eof]);
-    }
-
-    loop {
-        let mut changed = false;
-        for (rid, rule) in hir.rules.iter() {
-            if !facts.is_reachable(rid) {
-                continue;
-            }
-            let rule_follow = follow_k[rid.index()].clone();
-            if rule_follow.is_empty() {
-                continue;
-            }
-            match rule.body {
-                RuleBody::Ebnf(expr) => {
-                    if propagate_follow_k_expr(hir, expr, &rule_follow, k, first_k, &mut follow_k) {
-                        changed = true;
-                    }
-                }
-                RuleBody::Operators(op_id) => {
-                    if propagate_follow_k_op_rule(
-                        hir,
-                        op_id,
-                        &rule_follow,
-                        k,
-                        first_k,
-                        &mut follow_k,
-                    ) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    follow_k
-}
-
-fn propagate_follow_k_op_rule(
-    hir: &Hir,
-    op_id: OpRuleId,
-    rule_follow: &FirstKSet,
-    k: usize,
-    first_k: &[FirstKSet],
-    follow_k: &mut [FirstKSet],
-) -> bool {
-    let op_rule = &hir.op_rules[op_id];
-    let self_idx = op_rule.rule.index();
-    let mut changed = false;
-
-    for atom in &op_rule.atoms {
-        if propagate_follow_k_expr(hir, atom.expr, rule_follow, k, first_k, follow_k) {
-            changed = true;
-        }
-    }
-
-    let after_self = concat_k(&first_k[self_idx], rule_follow, k);
-
-    for tier in &op_rule.tiers {
-        for arm in &tier.arms {
-            match arm.form {
-                OpForm::Prefix { head, .. } => {
-                    if propagate_follow_k_expr(hir, head, &after_self, k, first_k, follow_k) {
-                        changed = true;
-                    }
-                }
-                OpForm::Postfix { suffix, .. } => {
-                    let s_first = eval_expr_first_k(hir, suffix, k, first_k);
-                    let after_lhs = concat_k(&s_first, rule_follow, k);
-                    if insert_all_changed(&mut follow_k[self_idx], &after_lhs) {
-                        changed = true;
-                    }
-                    if propagate_follow_k_expr(hir, suffix, rule_follow, k, first_k, follow_k) {
-                        changed = true;
-                    }
-                }
-                OpForm::Binary { op, .. } => {
-                    let o_first = eval_expr_first_k(hir, op, k, first_k);
-                    let after_lhs = concat_k(&o_first, &after_self, k);
-                    if insert_all_changed(&mut follow_k[self_idx], &after_lhs) {
-                        changed = true;
-                    }
-                    if propagate_follow_k_expr(hir, op, &after_self, k, first_k, follow_k) {
-                        changed = true;
-                    }
-                }
-                OpForm::Ternary { first, second, .. } => {
-                    let s2 = eval_expr_first_k(hir, second, k, first_k);
-                    let after_mid = concat_k(&s2, &after_self, k);
-                    let after_first = concat_k(&first_k[self_idx], &after_mid, k);
-                    let s1 = eval_expr_first_k(hir, first, k, first_k);
-                    let after_test = concat_k(&s1, &after_first, k);
-
-                    if insert_all_changed(&mut follow_k[self_idx], &after_test) {
-                        changed = true;
-                    }
-                    if insert_all_changed(&mut follow_k[self_idx], &after_mid) {
-                        changed = true;
-                    }
-                    if propagate_follow_k_expr(hir, first, &after_first, k, first_k, follow_k) {
-                        changed = true;
-                    }
-                    if propagate_follow_k_expr(hir, second, &after_self, k, first_k, follow_k) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-
-    changed
-}
-
-fn propagate_follow_k_expr(
-    hir: &Hir,
-    expr: ExprId,
-    after: &FirstKSet,
-    k: usize,
-    first_k: &[FirstKSet],
-    follow_k: &mut [FirstKSet],
-) -> bool {
-    match &hir.exprs[expr].kind {
-        ExprKind::Empty
-        | ExprKind::Term(_)
-        | ExprKind::And(_)
-        | ExprKind::Not(_)
-        | ExprKind::Adjacent => false,
-        ExprKind::Rule(callee) => insert_all_changed(&mut follow_k[callee.index()], after),
-        ExprKind::Label { body, .. } => {
-            propagate_follow_k_expr(hir, *body, after, k, first_k, follow_k)
-        }
-        ExprKind::Alt(arms) => {
-            let mut changed = false;
-            for arm in arms {
-                if propagate_follow_k_expr(hir, arm.expr, after, k, first_k, follow_k) {
-                    changed = true;
-                }
-            }
-            changed
-        }
-        ExprKind::Repeat { body, max, .. } => {
-            if *max == Some(1) {
-                propagate_follow_k_expr(hir, *body, after, k, first_k, follow_k)
-            } else {
-                let body_set = eval_expr_first_k(hir, *body, k, first_k);
-                let star = repeat_first_k(&body_set, 0, None, k);
-                let inner_after = concat_k(&star, after, k);
-                propagate_follow_k_expr(hir, *body, &inner_after, k, first_k, follow_k)
-            }
-        }
-        ExprKind::Seq(items) => {
-            let mut changed = false;
-            let mut cur_after = after.clone();
-            for &item in items.iter().rev() {
-                if propagate_follow_k_expr(hir, item, &cur_after, k, first_k, follow_k) {
-                    changed = true;
-                }
-                let item_set = eval_expr_first_k(hir, item, k, first_k);
-                cur_after = concat_k(&item_set, &cur_after, k);
-            }
-            changed
-        }
-    }
-}
-
-fn insert_all_changed(dst: &mut FirstKSet, src: &FirstKSet) -> bool {
-    let mut changed = false;
-    for item in src {
-        if dst.insert(item.clone()) {
-            changed = true;
-        }
-    }
-    changed
-}
-
-fn tuples_conflict(a: &[LookaheadSym], b: &[LookaheadSym]) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
-
-fn find_pair_conflict(a: &FirstKSet, b: &FirstKSet) -> Option<Vec<LookaheadSym>> {
-    for u in a {
-        for v in b {
-            if tuples_conflict(u, v) {
-                return Some(if u.len() >= v.len() {
-                    u.clone()
-                } else {
-                    v.clone()
-                });
-            }
-        }
-    }
-    None
-}
-
-fn find_first_conflict(sets: &[FirstKSet]) -> Option<(usize, usize, Vec<LookaheadSym>)> {
-    for i in 0..sets.len() {
-        for j in (i + 1)..sets.len() {
-            if let Some(witness) = find_pair_conflict(&sets[i], &sets[j]) {
-                return Some((i, j, witness));
-            }
-        }
-    }
-    None
 }
 
 fn collect_expected_first(arms: &[Vec<Vec<LookaheadSym>>]) -> Vec<LookaheadSym> {

@@ -481,10 +481,13 @@ start entry = ("a" "b") | ("a" "c") | "d"?
             assert_both_equal(&ll, &lr, input);
         }
 
-        // LL(2) lookahead rejects `"d d"` at the choice (`["d", EOF]` expected),
-        // while `"a b d"` consumes Arm 0 and triggers the trailing EOF check.
-        let ll2_err = parse(&ll, "d d").expect_err("LL(2) choice must fail on `d d`");
+        // Colliding prefix `"a"` expands to k=2 (`["a", "b"]` / `["a", "c"]`), so `"a d"`
+        // fails at the choice (`E_PARSE_UNEXPECTED`), whereas non-colliding `"d"` dispatches
+        // at k=1 (avoiding Cartesian blowup) and rejects `"d d"` / `"a b d"` at EOF.
+        let ll2_err = parse(&ll, "a d").expect_err("LL(2) choice must fail on `a d`");
         assert_eq!(ll2_err.code, "E_PARSE_UNEXPECTED");
+        let dd_err = parse(&ll, "d d").expect_err("trailing token must fail on `d d`");
+        assert_eq!(dd_err.code, "E_PARSE_TRAILING");
         let trail = parse(&ll, "a b d").expect_err("trailing token must fail");
         assert_eq!(trail.code, "E_PARSE_TRAILING");
         assert_eq!(trail.expected, vec!["EOF".to_string()]);

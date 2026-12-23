@@ -422,6 +422,46 @@ impl<'a, 'src> LlDriver<'a, 'src> {
                     }
                     res?;
                 }
+                LlOp::Adjacent => {
+                    let ok = self.pos > 0
+                        && self.pos < self.non_trivia.len()
+                        && self.tokens[self.non_trivia[self.pos - 1] as usize].end
+                            == self.tokens[self.non_trivia[self.pos] as usize].start;
+                    if !ok {
+                        let err = self.make_error(
+                            "E_PARSE_UNEXPECTED",
+                            "expected adjacent token without whitespace".to_string(),
+                            Vec::new(),
+                        );
+                        self.fail_or_record(err)?;
+                    }
+                }
+                LlOp::AndTerms(terms) => {
+                    let cur = self.peek_kind(0);
+                    if !terms.iter().any(|t| t.0 as u16 == cur) {
+                        let expected = terms
+                            .iter()
+                            .map(|t| format_term_kind(self.compiled, t.0 as u16))
+                            .collect();
+                        let err = self.make_error(
+                            "E_PARSE_UNEXPECTED",
+                            self.unexpected_message(),
+                            expected,
+                        );
+                        self.fail_or_record(err)?;
+                    }
+                }
+                LlOp::NotTerms(terms) => {
+                    let cur = self.peek_kind(0);
+                    if terms.iter().any(|t| t.0 as u16 == cur) {
+                        let err = self.make_error(
+                            "E_PARSE_UNEXPECTED",
+                            self.unexpected_message(),
+                            Vec::new(),
+                        );
+                        self.fail_or_record(err)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -648,7 +688,11 @@ impl<'a, 'src> LlDriver<'a, 'src> {
     fn collect_first_sync(&self, ops: &[LlOp], out: &mut Vec<u16>) -> bool {
         for op in ops {
             match op {
-                LlOp::StartNode(_) | LlOp::FinishNode => {}
+                LlOp::StartNode(_)
+                | LlOp::FinishNode
+                | LlOp::Adjacent
+                | LlOp::AndTerms(_)
+                | LlOp::NotTerms(_) => {}
                 LlOp::Expect(tid) => {
                     let kind = tid.0 as u16;
                     if !out.contains(&kind) {

@@ -282,13 +282,13 @@ array = "[" comma_list<items:value>? "]"
 
 Inside a rule arm (from tightest to loosest binding):
 
-1. **Atoms**: `"literal"`, `/regex/flags`, `IDENT`, `rule`, `template<arg1, arg2>`, `( expr )`, `()` (empty), `~` (token adjacency — Packrat only)
+1. **Atoms**: `"literal"`, `/regex/flags`, `IDENT`, `rule`, `template<arg1, arg2>`, `( expr )`, `()` (empty), `~` (token adjacency — Packrat and LL(k))
 2. **Postfix repetition**: `e?` (optional, 0..1), `e*` (zero or more), `e+` (one or more) — stackable
-3. **Prefix predicates & field labels**: `&e` (positive lookahead predicate — Packrat only), `!e` (negative lookahead predicate — Packrat only), `field:expr` (attaches to the postfix expression immediately following `:`; labels are disallowed inside predicates and on predicates themselves)
+3. **Prefix predicates & field labels**: `&e` (positive lookahead predicate — general `e` in Packrat; single-terminal or flat terminal-alternation `&T` / `&(A | B)` in LL(k)), `!e` (negative lookahead predicate — general `e` in Packrat; single-terminal or flat terminal-alternation `!T` / `!(A | B)` in LL(k)), `field:expr` (attaches to the postfix expression immediately following `:`; labels are disallowed inside predicates and on predicates themselves)
 4. **Sequence**: `e1 e2 e3`
 5. **Alternation**: `e1 | e2` (inside parentheses `(...)` or at top-level arm boundaries)
 
-- **Packrat-only PEG extensions (`&e`, `!e`, `~`)**: `&e` and `!e` test whether `e` matches at the current token position without consuming input; `~` succeeds iff the next non-trivia token starts at the exact byte offset where the previous token ended (no intervening whitespace, comments, or trivia — ideal for splitting complex operators like `?.`, `!!`, `!in`, and `return@label`). Using `&`, `!`, or `~` under non-Packrat engines (`ll`, `lalr`, `ielr`, `glr`) emits `E_ENGINE_UNSUPPORTED_FEATURE`.
+- **Lookahead predicates (`&e`, `!e`) and token adjacency (`~`)**: `&e` and `!e` test whether `e` matches at the current token position without consuming input; `~` succeeds iff the next non-trivia token starts at the exact byte offset where the previous token ended (no intervening whitespace, comments, or trivia — ideal for splitting operators like `>=`, `>>`, `>>=`, `+=`, `?.`, `!!`, `!in`, and `return@label`). Packrat supports arbitrary PEG predicates (`&e`, `!e`) and `~`; LL(k) supports `~` and single-terminal / flat terminal-alternation predicates (`&T`, `!T`, `&(A | B)`, `!(A | B)`), while rejecting multi-token/non-terminal predicates with `E_ENGINE_UNSUPPORTED_FEATURE`. Using `&`, `!`, or `~` under LR engines (`lalr`, `ielr`, `glr`) emits `E_ENGINE_UNSUPPORTED_FEATURE`.
 
 An empty rule body is written explicitly with a semicolon (`empty = ;`), or an empty arm inside a tagged rule can be written `| -> Empty`.
 

@@ -1932,3 +1932,254 @@ fun @receiver:A () -> Unit?.annotatedFnReceiver() {}
     driver.push_str("    println!(\"ok\");\n}\n");
     assert_eq!(compile_and_run_rust(&kt_rs, &driver).trim(), "ok");
 }
+
+#[test]
+fn conformance_ll_token_adjacency_and_terminal_predicates() {
+    let provider = FsSourceProvider;
+
+    // 1. Token adjacency (`~`), single-terminal `!T` / `&T`, and multi-token Pratt external follow
+    //    (`>` / `>=` / `>>` inside Pratt `logic_expr` vs. external `>>=` in `assign`).
+    let grammar = r#"
+skip /[ \t\r\n]+/
+IDENT = /[a-zA-Z_][a-zA-Z0-9_]*/
+INT   = /[0-9]+/
+
+start prog = stmt*
+stmt = expr ";"
+expr = logic_expr (">" ~ ">" ~ "=" expr)?
+
+logic_expr = INT -> Lit
+           | IDENT -> Ident
+           > postfix
+             lhs:logic_expr "as" ty:cast_ty -> Cast
+           > left
+             lhs:logic_expr "+" rhs:logic_expr -> Add
+           > left
+             lhs:logic_expr ">" ~ ">" rhs:logic_expr -> Shr
+           > nonassoc
+             lhs:logic_expr "<" rhs:logic_expr -> Lt
+           | lhs:logic_expr ">" ~ "=" rhs:logic_expr -> Ge
+           | lhs:logic_expr ">" rhs:logic_expr -> Gt
+
+cast_ty = IDENT ("<" cast_ty ">" | !"<")
+"#;
+
+    let ll = compile_source("ll_ext", "ll_ext.ehwaz", grammar, EngineKind::Ll, &provider)
+        .unwrap_or_else(|(sm, d)| panic!("LL compile failed:\n{}", d.render_human(&sm, false)));
+    let pk = compile_source(
+        "ll_ext",
+        "ll_ext.ehwaz",
+        grammar,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| panic!("Packrat compile failed:\n{}", d.render_human(&sm, false)));
+
+    let valid_samples = [
+        "x as Box<Int>;",
+        "x as Int + 1 < 5;",
+        "a >> b;",
+        "a >= b;",
+        "a > b;",
+        "a >>= b;",
+    ];
+    let invalid_samples = [
+        "x as Int < 5;",
+        "a > > b;",
+        "a > = b;",
+        "a >> = b;",
+        "a < b < c;",
+    ];
+
+    let mut expected_sexprs = Vec::new();
+    for s in &valid_samples {
+        let ll_tree =
+            parse_source(&ll, s).unwrap_or_else(|e| panic!("LL rejected valid `{s}`: {e}"));
+        let pk_tree =
+            parse_source(&pk, s).unwrap_or_else(|e| panic!("Packrat rejected valid `{s}`: {e}"));
+        let ll_sexpr = format_sexpr(&ll_tree, &ll.hir, &ll.schema);
+        let pk_sexpr = format_sexpr(&pk_tree, &pk.hir, &pk.schema);
+        assert_eq!(ll_sexpr, pk_sexpr, "LL vs Packrat CST mismatch on `{s}`");
+        expected_sexprs.push(ll_sexpr);
+    }
+    for bad in &invalid_samples {
+        parse_source(&ll, bad).expect_err(&format!("LL should reject `{bad}`"));
+        parse_source(&pk, bad).expect_err(&format!("Packrat should reject `{bad}`"));
+    }
+
+    let ll_rs = emit_rust(&ll).expect("emit Rust for ll_ext");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in valid_samples.iter().zip(expected_sexprs.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"gen LL accepts valid\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &invalid_samples {
+        driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"gen LL rejects invalid\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&ll_rs, &driver).trim(), "ok");
+
+    // Non-terminal / multi-token predicates must still be rejected by LL with
+    // E_ENGINE_UNSUPPORTED_FEATURE.
+    let multi_pred = r#"
+skip /[ \t\r\n]+/
+IDENT = /[a-z]+/
+start s = !(IDENT "=") IDENT | IDENT "=" IDENT
+"#;
+    let (_, diags) = compile_source(
+        "multi_pred",
+        "multi_pred.ehwaz",
+        multi_pred,
+        EngineKind::Ll,
+        &provider,
+    )
+    .expect_err("LL must reject multi-token predicate");
+    assert!(
+        diags
+            .errors()
+            .any(|d| d.code == "E_ENGINE_UNSUPPORTED_FEATURE"),
+        "expected E_ENGINE_UNSUPPORTED_FEATURE"
+    );
+}
+
+#[test]
+fn conformance_rust_2024_grammar_and_parity() {
+    let rs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rust");
+    let provider = FsSourceProvider;
+
+    let rs_src = std::fs::read_to_string(rs_dir.join("rust.ehwaz")).expect("read rust.ehwaz");
+    let fmt1 = format_source(&rs_src, 100).expect("format rust.ehwaz");
+    let fmt2 = format_source(&fmt1, 100).expect("re-format rust.ehwaz");
+    assert_eq!(fmt1, fmt2, "rust.ehwaz formatting must be idempotent");
+    assert_eq!(
+        rs_src, fmt1,
+        "rust.ehwaz on disk should match `ehwaz fmt --width 100`"
+    );
+
+    let compiled = compile_source(
+        "rust",
+        rs_dir.join("rust.ehwaz").to_string_lossy().as_ref(),
+        &rs_src,
+        EngineKind::Ll,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "rust.ehwaz LL compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+
+    let valid_samples = [
+        // Inner attributes, nested comments, raw strings, tuple indexing, method on int literal, ranges
+        r###"#![allow(dead_code)]
+/* outer /* nested */ comment */
+const RAW: &str = r##"hello "# world"##;
+const BYTES: &[u8] = br#"abc"#;
+const CSTR: &core::ffi::CStr = cr"nul";
+fn basics(t: ((i32, i32), i32)) -> i32 {
+    let a = t.0.1 + 1.abs();
+    let r = 1..2;
+    let _ = (r, .., 0.., ..=10, ..10);
+    a
+}
+"###,
+        // Nested generics `<<`, `>>`, `+=` splitting, casts with generics, `for<'a>` where predicates
+        r#"
+struct TokenSplit<T: Clone += ()> { t: T }
+type Alias<T = Vec<Option<u8>>>=T;
+fn with_header<T: Pointee>(p: *mut T) -> &'static WithHeader<<T as Pointee>::Metadata>
+where
+    for<'a> &'a T: Copy,
+    T: [const] Destruct + for<'a> [const] FnOnce(&'a usize) -> (),
+{
+    let q = p as *mut MaybeUninit<T>;
+    let cmp = (q as usize) + 1 < 5 && (q as usize) <= 10;
+    let mut x = 16usize;
+    x >>= 1;
+    x += 2;
+    let _ = (cmp, x >> 1, x >= 2, x > 0);
+    loop { break; }
+}
+"#,
+        // RFC 3137 let-else, if-let chains, match guards with if-let & unsafe blocks, closures, super let
+        r#"#!/usr/bin/env rust
+pub impl(self) trait Sealed: Sized {
+    final fn share(&self) -> Self;
+}
+fn control_flow(opt: Option<i32>, c: bool) -> i32 {
+    let Some(v) = opt else { return 0; };
+    super let _guard = v;
+    if let Some(a) = opt && let Some(b) = opt && a < b {
+        println! { "brace macro without semi" }
+        foo();
+    }
+    let f = #[cold] |x: i32| -> i32 { x + 1 };
+    let _ = (&mut |&x| { x }, &|| f(v), &move || v, const |x| x + 1);
+    if !return v {}
+    for _ in 0.. {}
+    match opt {
+        Some(x) if let Some(y) = opt => unsafe { x + y }
+        Some(..10) => 1,
+        _ => 0,
+    }
+}
+"#,
+        // Empty shebang vs multiline inner attribute, extern C-variadic, impl qpath
+        "#!\nfn empty_shebang() {}\nimpl <*const u8>::Assoc {}\nimpl <A as B>::C {}\ntype Variadic = unsafe extern \"C\" fn(_: *const u8, _: ...) -> i32;\n",
+    ];
+
+    let invalid_samples = [
+        // Unclosed nested block comment
+        "/* outer /* inner */ still open",
+        // Cast directly followed by `<` (interpreted as generic args by rustc)
+        "fn f(x: i32) -> bool { x as i32 < 5 }",
+        // RFC 3137: bare trailing `}` before `else` in `let ... else`
+        "fn f(c: bool) { let Some(x) = if c { Some(1) } else { None } else { return }; }",
+        // Block expression cannot be followed by `+` in statement position
+        "fn f() { { 1 } + 2; }",
+        // Chained non-associative comparison in expression
+        "fn f() -> bool { (1 < 2 < 3) }",
+        // Non-adjacent shift operator
+        "fn f(x: i32) -> i32 { x > > 1 }",
+        // Reserved keyword as identifier
+        "fn f() { let box = 1; }",
+    ];
+
+    let mut expected_sexprs = Vec::new();
+    for sample in &valid_samples {
+        let tree = parse_source(&compiled, sample).unwrap_or_else(|e| {
+            panic!("rust.ehwaz interp rejected valid sample:\n{sample}\nerr: {e}")
+        });
+        expected_sexprs.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+    }
+    for bad in &invalid_samples {
+        parse_source(&compiled, bad).expect_err(&format!(
+            "rust.ehwaz interp should reject invalid sample: {bad:?}"
+        ));
+    }
+
+    let rs_gen = emit_rust(&compiled).expect("emit Rust for rust.ehwaz");
+    let mut driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in valid_samples.iter().zip(expected_sexprs.iter()) {
+        driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"generated Rust parser accepts valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &invalid_samples {
+        driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"generated Rust parser rejects invalid sample\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&rs_gen, &driver).trim(), "ok");
+}

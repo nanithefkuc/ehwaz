@@ -1,0 +1,1551 @@
+// Rust Edition 2024 Grammar Fixture for Ehwaz v2 (LL(k) + Pratt + Modal Lexer)
+//
+// Targets `--engine ll` (LL(k) up to k=4 + Pratt operator precedence + `~` token adjacency).
+
+// === Lexer Channels & Modes ===
+
+skip /[ \t\r\n\x0b\x0c\u{0085}\u{200E}\u{200F}\u{2028}\u{2029}]+/
+// Shebang at BOF (must NOT match `#![inner_attr]`, `#!\n[...]`, or `#!//...`).
+skip /#![ \t]*(?:[^\[\r\n \t\/]|\/[^\/\*\r\n])[^\r\n]*/ -> bof
+skip /\/\/[^\r\n]*/
+skip "/*" -> push(BLOCK_COMMENT)
+
+mode BLOCK_COMMENT {
+    eof error
+    skip "/*" -> push(BLOCK_COMMENT)
+    skip "*/" -> pop
+    skip /[^*\/]+|[*\/]/
+}
+
+// Tuple index disambiguation: after `.`, an integer `[0-9]+` is a tuple index
+// (`t.0.1`), never a float literal (`0.1`). Any other token switches back to DEFAULT.
+DOT = "." -> goto(AFTER_DOT)
+
+mode AFTER_DOT {
+    skip /[ \t\r\n\x0b\x0c\u{0085}\u{200E}\u{200F}\u{2028}\u{2029}]+/
+    skip /\/\/[^\r\n]*/
+    skip "/*" -> push(BLOCK_COMMENT)
+    TUPLE_IDX = /[0-9]+/ -> as INT_LIT goto(DEFAULT)
+    skip /[^ \t\r\n\x0b\x0c\u{0085}\u{200E}\u{200F}\u{2028}\u{2029}0-9]/ -> keep(0) goto(DEFAULT)
+}
+
+// Raw strings with >= 1 `#` delimiters (arbitrary N matched via `match_count`).
+RAW_STR_START      = /r#+"/ -> push(RAW_STR, len_sub(2))
+RAW_BYTE_STR_START = /br#+"/ -> push(RAW_STR, len_sub(3))
+RAW_C_STR_START    = /cr#+"/ -> push(RAW_STR, len_sub(3))
+
+mode RAW_STR {
+    eof error
+    RAW_STR_END  = /"#+(?:[a-zA-Z_][a-zA-Z0-9_]*)?/ -> pop match_count("#", else: RAW_STR_TEXT)
+    RAW_STR_TEXT = /[^"]+|"/
+}
+
+// === Literals & Identifiers ===
+
+fragment XID_START  = /[\p{XID_Start}_]/
+fragment XID_CONT   = /\p{XID_Continue}/
+fragment SUFFIX     = /(?:{XID_START}{XID_CONT}*)?/
+fragment NUM_SUFFIX = /(?:[\p{XID_Start}]{XID_CONT}*)?/
+fragment INT_SUFFIX = /(?:[\p{XID_Start}--[eE]]{XID_CONT}*|[eE](?:[\p{XID_Start}]{XID_CONT}*)?)?/
+fragment DEC_DIG    = /[0-9][0-9_]*/
+fragment EXP        = /[eE][+-]?[0-9_]*[0-9][0-9_]*/
+
+// Prevent `1.abs()` and `1..2` from lexing `1.` as a trailing-dot float literal.
+INT_BEFORE_DOT_IDENT = /{DEC_DIG}\.{XID_START}/ -> as INT_LIT drop(2)
+INT_BEFORE_DOT_DOT   = /{DEC_DIG}\.\./ -> as INT_LIT drop(2)
+
+FLOAT_LIT = /{DEC_DIG}\.{DEC_DIG}(?:{EXP})?{NUM_SUFFIX}|{DEC_DIG}\.{EXP}{NUM_SUFFIX}|{DEC_DIG}{EXP}{NUM_SUFFIX}|{DEC_DIG}\./
+INT_LIT   = /(?:0[xX][0-9a-fA-F_]*[0-9a-fA-F][0-9a-fA-F_]*|0[oO][0-7_]*[0-7][0-7_]*|0[bB][01_]*[01][01_]*){NUM_SUFFIX}|{DEC_DIG}{INT_SUFFIX}/
+
+RAW_STR_0      = /r"[^"]*"{SUFFIX}/
+RAW_BYTE_STR_0 = /br"[^"]*"{SUFFIX}/
+RAW_C_STR_0    = /cr"[^"]*"{SUFFIX}/
+BYTE_STR_LIT   = /b"(?:[^"\\]|\\[\s\S])*"{SUFFIX}/
+C_STR_LIT      = /c"(?:[^"\\]|\\[\s\S])*"{SUFFIX}/
+STR_LIT        = /"(?:[^"\\]|\\[\s\S])*"{SUFFIX}/
+
+BYTE_LIT = /b'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|[nrt0'"\\]))'{SUFFIX}/
+CHAR_LIT = /'(?:[^'\\\r\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[nrt0'"\\]))'{SUFFIX}/
+LIFETIME = /'(?:r#{XID_START}{XID_CONT}*|{XID_START}{XID_CONT}*)/
+
+RAW_IDENT = /r#{XID_START}{XID_CONT}*/
+IDENT     = /{XID_START}{XID_CONT}*/
+
+// === Multi-character Punctuation ===
+// Note: `>`, `<`, and `+` are kept as single tokens for `>>`, `>=`, `>>=`, `<<`,
+// `<<=`, and `+=` via LL(k) token adjacency (`~`) so nested generics
+// (`Vec<Vec<T>>`, `WithHeader<<T as Pointee>::Metadata>`) and default type params
+// (`struct S<T: Clone += ()>`, `type A<T=u8>=B;`) never collide with operators.
+
+DOTDOTDOT = "..."
+DOTDOTEQ  = "..="
+DOTDOT    = ".."
+COLON2    = "::"
+RARROW    = "->"
+FATARROW  = "=>"
+SHLEQ     = "<<="
+SHL       = "<<"
+LE        = "<="
+EQEQ      = "=="
+NE        = "!="
+ANDAND    = "&&"
+OROR      = "||"
+MINUSEQ   = "-="
+STAREQ    = "*="
+SLASHEQ   = "/="
+PERCENTEQ = "%="
+ANDEQ     = "&="
+OREQ      = "|="
+CARETEQ   = "^="
+
+// === Entry Point ===
+
+start crate_root = ("#" "!" !"[")? inner_attr* item*
+
+// === Identifiers & Contextual Keywords ===
+
+inline ident_tok = IDENT
+                 | RAW_IDENT
+                 | "union"
+                 | "default"
+                 | "auto"
+                 | "raw"
+                 | "safe"
+                 | "macro_rules"
+                 | "macro"
+
+inline path_ident = ident_tok
+                  | "self"
+                  | "super"
+                  | "crate"
+                  | "Self"
+
+inline any_ident_or_kw = ident_tok
+                       | "abstract"
+                       | "as"
+                       | "async"
+                       | "await"
+                       | "become"
+                       | "box"
+                       | "break"
+                       | "const"
+                       | "continue"
+                       | "crate"
+                       | "do"
+                       | "dyn"
+                       | "else"
+                       | "enum"
+                       | "extern"
+                       | "false"
+                       | "final"
+                       | "fn"
+                       | "for"
+                       | "gen"
+                       | "if"
+                       | "impl"
+                       | "in"
+                       | "let"
+                       | "loop"
+                       | "match"
+                       | "mod"
+                       | "move"
+                       | "mut"
+                       | "override"
+                       | "priv"
+                       | "pub"
+                       | "ref"
+                       | "return"
+                       | "self"
+                       | "Self"
+                       | "static"
+                       | "struct"
+                       | "super"
+                       | "trait"
+                       | "true"
+                       | "try"
+                       | "type"
+                       | "typeof"
+                       | "unsafe"
+                       | "unsized"
+                       | "use"
+                       | "virtual"
+                       | "where"
+                       | "while"
+                       | "yield"
+
+// === Attributes ===
+
+inner_attr = "#" "!" "[" attr_body "]"
+
+outer_attr = "#" "[" attr_body "]"
+
+attr_body = tt*
+
+// === Token Trees (for Macros & Attributes) ===
+
+delim_tt = "(" tt* ")"
+         | "[" tt* "]"
+         | "{" tt* "}"
+
+tt = delim_tt
+   | tt_atom
+
+tt_atom = any_ident_or_kw
+        | LIFETIME
+        | INT_LIT
+        | FLOAT_LIT
+        | STR_LIT
+        | BYTE_STR_LIT
+        | C_STR_LIT
+        | RAW_STR_0
+        | RAW_BYTE_STR_0
+        | RAW_C_STR_0
+        | RAW_STR_START RAW_STR_TEXT* RAW_STR_END
+        | RAW_BYTE_STR_START RAW_STR_TEXT* RAW_STR_END
+        | RAW_C_STR_START RAW_STR_TEXT* RAW_STR_END
+        | CHAR_LIT
+        | BYTE_LIT
+        | DOT
+        | DOTDOTDOT
+        | DOTDOTEQ
+        | DOTDOT
+        | COLON2
+        | RARROW
+        | FATARROW
+        | SHLEQ
+        | SHL
+        | LE
+        | EQEQ
+        | NE
+        | ANDAND
+        | OROR
+        | MINUSEQ
+        | STAREQ
+        | SLASHEQ
+        | PERCENTEQ
+        | ANDEQ
+        | OREQ
+        | CARETEQ
+        | "+"
+        | "-"
+        | "*"
+        | "/"
+        | "%"
+        | "^"
+        | "!"
+        | "&"
+        | "|"
+        | "<"
+        | ">"
+        | "="
+        | "@"
+        | "_"
+        | ","
+        | ";"
+        | ":"
+        | "#"
+        | "$"
+        | "?"
+        | "~"
+
+// === Visibility ===
+
+vis = "pub" ("(" vis_path ")")?
+
+vis_path = "crate"
+         | "self"
+         | "super"
+         | "in" simple_path
+
+simple_path = COLON2? path_ident (COLON2 path_ident)*
+
+// === Items ===
+
+item = ";"
+     | outer_attr* item_body
+
+item_body = vis item_after_vis
+          | item_after_vis_or_macro
+
+item_after_vis = fn_item
+               | struct_item
+               | enum_item
+               | union_item
+               | trait_item
+               | impl_item
+               | mod_item
+               | use_item
+               | type_alias_item
+               | static_item
+               | const_item_or_fn
+               | unsafe_item
+               | async_item
+               | gen_item
+               | extern_item
+               | auto_trait_item
+               | default_item
+               | decl_macro_item
+
+item_after_vis_or_macro = fn_item
+                        | struct_item
+                        | enum_item
+                        | trait_item
+                        | impl_item
+                        | mod_item
+                        | use_item
+                        | type_alias_item
+                        | static_item
+                        | const_item_or_fn
+                        | unsafe_item
+                        | async_item
+                        | gen_item
+                        | extern_item
+                        | "union" union_or_macro_tail
+                        | "auto" auto_or_macro_tail
+                        | "default" default_or_macro_tail
+                        | "macro" macro_item_or_call_tail
+                        | "macro_rules" macro_after_ident
+                        | "safe" safe_or_macro_tail
+                        | COLON2 simple_path_tail macro_invoc_tail
+                        | (IDENT | RAW_IDENT | "raw" | "self" | "super" | "crate" | "Self")
+                              macro_after_ident
+
+union_or_macro_tail = ident_tok generic_params? where_clause? "{" struct_field_list? "}"
+                    | macro_after_ident
+
+auto_or_macro_tail = trait_item
+                   | macro_after_ident
+
+default_or_macro_tail = fn_item
+                      | const_item_or_fn
+                      | type_alias_item
+                      | unsafe_item
+                      | async_item
+                      | gen_item
+                      | extern_item
+                      | impl_item
+                      | trait_item
+                      | auto_trait_item
+                      | macro_after_ident
+
+macro_item_or_call_tail = ident_tok
+                              ("(" tt* ")" "{" tt* "}" | "[" tt* "]" "{" tt* "}" | "{" tt* "}")
+                        | macro_after_ident
+
+safe_or_macro_tail = fn_item
+                   | static_item
+                   | macro_after_ident
+
+simple_path_tail = path_ident (COLON2 path_ident)*
+
+macro_after_ident = (COLON2 path_ident)* macro_invoc_tail
+
+macro_invoc_tail = "!" ident_tok? ("{" tt* "}" | "(" tt* ")" ";" | "[" tt* "]" ";")
+
+// === Mod, Use, Extern ===
+
+mod_item = "mod" ident_tok (";" | "{" inner_attr* item* "}")
+
+use_item = "use" use_tree ";"
+
+use_tree = "*"
+         | "{" use_tree_list? "}"
+         | COLON2 use_tree_after_colon2
+         | path_ident use_tree_tail
+
+use_tree_after_colon2 = "*"
+                      | "{" use_tree_list? "}"
+                      | path_ident use_tree_tail
+
+use_tree_tail = (COLON2 use_tree_after_colon2 | "as" (ident_tok | "_"))?
+
+use_tree_list = use_tree ("," use_tree)* ","?
+
+extern_item = "extern" extern_after_kw
+
+extern_after_kw = "crate" (ident_tok | "self") ("as" (ident_tok | "_"))? ";"
+                | abi? extern_fn_or_block
+
+abi = STR_LIT
+    | RAW_STR_0
+    | RAW_STR_START RAW_STR_TEXT* RAW_STR_END
+
+extern_fn_or_block = fn_item
+                   | "{" inner_attr* extern_block_item* "}"
+
+extern_block_item = outer_attr* vis? extern_inner_item
+
+extern_inner_item = fn_item
+                  | static_item
+                  | type_alias_item
+                  | "safe" (fn_item | static_item)
+                  | "unsafe" (fn_item | static_item)
+                  | "macro_rules" macro_after_ident
+                  | COLON2 simple_path_tail macro_invoc_tail
+                  | (
+                        IDENT
+                        | RAW_IDENT
+                        | "union"
+                        | "default"
+                        | "auto"
+                        | "raw"
+                        | "macro"
+                        | "self"
+                        | "super"
+                        | "crate"
+                        | "Self"
+                    ) macro_after_ident
+
+// === Qualifiers: const / unsafe / async / gen ===
+
+const_item_or_fn = "const" const_after_kw
+
+const_after_kw = fn_item
+               | unsafe_item
+               | async_item
+               | gen_item
+               | extern_item
+               | trait_item
+               | impl_item
+               | (ident_tok | "_") ":" ty ("=" expr)? ";"
+
+unsafe_item = "unsafe" unsafe_after_kw
+
+unsafe_after_kw = fn_item
+                | extern_item
+                | trait_item
+                | impl_item
+                | async_item
+                | gen_item
+                | auto_trait_item
+                | static_item
+
+async_item = "async" async_after_kw
+
+async_after_kw = fn_item
+               | unsafe_item
+               | gen_item
+               | extern_item
+
+gen_item = "gen" gen_after_kw
+
+gen_after_kw = fn_item
+             | unsafe_item
+             | extern_item
+
+auto_trait_item = "auto" trait_item
+
+default_item = "default" default_after_kw
+
+default_after_kw = fn_item
+                 | const_item_or_fn
+                 | type_alias_item
+                 | unsafe_item
+                 | async_item
+                 | gen_item
+                 | extern_item
+                 | impl_item
+                 | trait_item
+                 | auto_trait_item
+
+decl_macro_item = "macro" ident_tok
+                      ("(" tt* ")" "{" tt* "}" | "[" tt* "]" "{" tt* "}" | "{" tt* "}")
+
+// === Functions ===
+
+fn_item = "fn" ident_tok generic_params? "(" fn_params? ")" (RARROW ty)? where_clause? (block | ";")
+
+fn_params = fn_param ("," fn_param)* ","?
+
+fn_param = outer_attr* fn_param_body
+
+fn_param_body = DOTDOTDOT
+              | "mut" fn_param_after_mut
+              | "&" fn_param_after_amp
+              | "self" fn_param_after_self
+              | pat_no_top_alt_no_self_mut (":" (ty | DOTDOTDOT))?
+
+fn_param_after_self = (":" ty)?
+                    | COLON2 path_expr_seg (COLON2 path_expr_seg)* pat_path_tail?
+                          (":" (ty | DOTDOTDOT))?
+
+fn_param_after_mut = "self" (":" ty)?
+                   | pat_after_mut (":" (ty | DOTDOTDOT))?
+
+fn_param_after_amp = LIFETIME "mut"? "self"
+                   | "mut" ("self" | pat_no_top_alt ":" (ty | DOTDOTDOT))
+                   | "self"
+                   | pat_no_leading_mut ":" (ty | DOTDOTDOT)
+
+// === Struct, Enum, Union, Type Alias, Static ===
+
+struct_item = "struct" ident_tok generic_params? struct_body
+
+struct_body = where_clause? ("{" struct_field_list? "}" | ";")
+            | "(" tuple_field_list? ")" where_clause? ";"
+
+struct_field_list = struct_field ("," struct_field)* ","?
+
+struct_field = outer_attr* vis? ident_tok ":" ty ("=" expr)?
+
+tuple_field_list = tuple_field ("," tuple_field)* ","?
+
+tuple_field = outer_attr* vis? ty
+
+enum_item = "enum" ident_tok generic_params? where_clause? "{" enum_variant_list? "}"
+
+enum_variant_list = enum_variant ("," enum_variant)* ","?
+
+enum_variant = outer_attr* vis? ident_tok ("{" struct_field_list? "}" | "(" tuple_field_list? ")")?
+                   ("=" expr)?
+
+union_item = "union" ident_tok generic_params? where_clause? "{" struct_field_list? "}"
+
+type_alias_item = "type" ident_tok generic_params? (":" type_param_bounds)? where_clause?
+                      ("=" ty where_clause?)? ";"
+
+static_item = "static" "mut"? ident_tok ":" ty ("=" expr)? ";"
+
+// === Trait & Impl ===
+
+trait_item = "trait" ident_tok generic_params? (":" type_param_bounds?)? where_clause?
+                 ("{" inner_attr* assoc_item* "}" | "=" type_param_bounds where_clause? ";")
+
+impl_item = "impl" impl_after_kw
+
+impl_after_kw = "(" vis_path ")" "const"? "unsafe"? "auto"? trait_item
+              | generic_params "const"? impl_ty_and_body
+              | "<" (ty_non_param ("as" path_type)? | path_ident "as" path_type) ">" COLON2
+                    path_type_seg_chain ("for" ty)? where_clause? "{" inner_attr* assoc_item* "}"
+              | "const" impl_ty_and_body
+              | "!" impl_after_bang
+              | ty_no_leading_lt_bang ("for" ty)? where_clause? "{" inner_attr* assoc_item* "}"
+
+// Types that cannot start a `generic_param` (used to disambiguate `impl <*const u8>::Assoc {}`).
+ty_non_param = "(" ty_tuple_tail? ")"
+             | "[" ty (";" expr)? "]"
+             | "!"
+             | "_"
+             | "*" ("const" | "mut") ty_no_plus
+             | "&" LIFETIME? "mut"? ty_no_plus
+             | ANDAND LIFETIME? "mut"? ty_no_plus
+             | "dyn" type_param_bounds
+             | "impl" type_param_bounds
+             | "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+             | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+             | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+             | for_lifetimes ty_after_for
+             | qpath_type
+             | COLON2 path_type_or_macro_after_colon2
+
+impl_ty_and_body = "!" impl_after_bang
+                 | ty_no_leading_bang ("for" ty)? where_clause? "{" inner_attr* assoc_item* "}"
+
+impl_after_bang = where_clause? "{" inner_attr* assoc_item* "}"
+                | ty "for" ty where_clause? "{" inner_attr* assoc_item* "}"
+
+assoc_item = ";"
+           | outer_attr* assoc_item_body
+
+assoc_item_body = vis assoc_after_vis
+                | assoc_after_vis_or_macro
+
+assoc_after_vis = fn_item
+                | const_item_or_fn
+                | type_alias_item
+                | unsafe_item
+                | async_item
+                | gen_item
+                | extern_item
+                | default_item
+                | decl_macro_item
+                | "final" ("const"? "unsafe"? "async"? fn_item)
+
+assoc_after_vis_or_macro = fn_item
+                         | const_item_or_fn
+                         | type_alias_item
+                         | unsafe_item
+                         | async_item
+                         | gen_item
+                         | extern_item
+                         | "final" ("const"? "unsafe"? "async"? fn_item)
+                         | "default" default_or_macro_tail
+                         | "macro" macro_item_or_call_tail
+                         | "macro_rules" macro_after_ident
+                         | COLON2 simple_path_tail macro_invoc_tail
+                         | (
+                               IDENT
+                               | RAW_IDENT
+                               | "union"
+                               | "auto"
+                               | "raw"
+                               | "safe"
+                               | "self"
+                               | "super"
+                               | "crate"
+                               | "Self"
+                           ) macro_after_ident
+
+// === Generics & Where Clauses ===
+
+generic_params = "<" generic_param_list? ">"
+
+generic_param_list = generic_param ("," generic_param)* ","?
+
+generic_param = outer_attr* generic_param_body
+
+generic_param_body = LIFETIME (":" lifetime_bounds)?
+                   | "const" ident_tok ":" ty ("=" const_arg)?
+                   | ident_tok (":" type_param_bounds?)? ("=" ty)?
+
+lifetime_bounds = LIFETIME ("+" LIFETIME)* "+"?
+
+type_param_bounds = type_param_bound ("+" type_param_bounds?)?
+
+type_param_bound = LIFETIME
+                 | "use" "<" use_bound_arg_list? ">"
+                 | "?" "const"? path_type
+                 | "~" "const" path_type
+                 | "[" "const" "]" path_type
+                 | "const" path_type
+                 | "async" path_type
+                 | "(" type_param_bound ")"
+                 | for_lifetimes ("(" type_param_bound ")" | "[" "const" "]" path_type | path_type)
+                 | path_type
+
+use_bound_arg_list = use_bound_arg ("," use_bound_arg)* ","?
+
+use_bound_arg = LIFETIME
+              | path_ident
+
+for_lifetimes = "for" "<" (for_lifetime_param ("," for_lifetime_param)* ","?)? ">"
+
+for_lifetime_param = outer_attr* LIFETIME (":" lifetime_bounds)?
+
+where_clause = "where" where_predicate_list?
+
+where_predicate_list = where_predicate ("," where_predicate)* ","?
+
+where_predicate = LIFETIME ":" lifetime_bounds?
+                | for_lifetimes? ty_no_for ":" type_param_bounds?
+
+// === Types ===
+
+ty = "dyn" type_param_bounds
+   | "impl" type_param_bounds
+   | ty_core
+
+ty_no_for = "dyn" type_param_bounds
+          | "impl" type_param_bounds
+          | ty_core_no_for
+
+ty_no_plus = "dyn" type_param_bound
+           | "impl" type_param_bound
+           | ty_core
+
+ty_core = for_lifetimes ty_after_for
+        | ty_core_no_for
+
+ty_core_no_for = "(" ty_tuple_tail? ")"
+               | "[" ty (";" expr)? "]"
+               | "!"
+               | "_"
+               | "*" ("const" | "mut") ty_no_plus
+               | "&" LIFETIME? "mut"? ty_no_plus
+               | ANDAND LIFETIME? "mut"? ty_no_plus
+               | "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+               | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+               | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+               | qpath_type
+               | path_type_or_macro
+
+ty_no_leading_bang = "(" ty_tuple_tail? ")"
+                   | "[" ty (";" expr)? "]"
+                   | "_"
+                   | "*" ("const" | "mut") ty_no_plus
+                   | "&" LIFETIME? "mut"? ty_no_plus
+                   | ANDAND LIFETIME? "mut"? ty_no_plus
+                   | "dyn" type_param_bounds
+                   | "impl" type_param_bounds
+                   | "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+                   | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+                   | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+                   | for_lifetimes ty_after_for
+                   | qpath_type
+                   | path_type_or_macro
+
+ty_no_leading_lt_bang = "(" ty_tuple_tail? ")"
+                      | "[" ty (";" expr)? "]"
+                      | "_"
+                      | "*" ("const" | "mut") ty_no_plus
+                      | "&" LIFETIME? "mut"? ty_no_plus
+                      | ANDAND LIFETIME? "mut"? ty_no_plus
+                      | "dyn" type_param_bounds
+                      | "impl" type_param_bounds
+                      | "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+                      | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+                      | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+                      | for_lifetimes ty_after_for
+                      | path_type_or_macro
+
+// Cast target type: disallows parenthesized `Fn(...)` args on trailing path segment so
+// `(x as Foo)(1)` parses `(1)` as Call rather than Fn-trait args.
+ty_cast = "(" ty_tuple_tail? ")"
+        | "[" ty (";" expr)? "]"
+        | "!"
+        | "_"
+        | "*" ("const" | "mut") ty_cast
+        | "&" LIFETIME? "mut"? ty_cast
+        | ANDAND LIFETIME? "mut"? ty_cast
+        | "dyn" type_param_bound_cast
+        | "impl" type_param_bound_cast
+        | "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
+        | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
+        | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
+        | for_lifetimes ty_cast_after_for
+        | qpath_type_cast
+        | path_type_cast_or_macro
+
+type_param_bound_cast = LIFETIME
+                      | "use" "<" use_bound_arg_list? ">"
+                      | "?" "const"? path_type_cast
+                      | "~" "const" path_type_cast
+                      | "[" "const" "]" path_type_cast
+                      | "const" path_type_cast
+                      | "async" path_type_cast
+                      | "(" type_param_bound ")"
+                      | for_lifetimes
+                            (
+                                "(" type_param_bound ")"
+                                | "[" "const" "]" path_type_cast
+                                | path_type_cast
+                            )
+                      | path_type_cast
+
+ty_cast_after_for = "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
+                  | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
+                  | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
+                  | path_type_cast
+
+qpath_type_cast = "<" qpath_cast_after_lt
+                | SHL qpath_cast_after_lt qpath_cast_close_rest
+
+qpath_cast_after_lt = ty ("as" path_type)? ">" COLON2 path_type_cast_seg
+                          (COLON2 path_type_cast_seg)*
+
+qpath_cast_close_rest = ("as" path_type)? ">" COLON2 path_type_cast_seg (COLON2 path_type_cast_seg)*
+
+path_type_cast = COLON2? path_type_cast_seg (COLON2 path_type_cast_seg)*
+
+path_type_cast_or_macro = COLON2? path_ident path_type_cast_or_macro_tail
+
+path_type_cast_or_macro_tail = "!" delim_tt
+                             | COLON2 path_type_cast_after_colon2
+                             | "<" generic_arg_list? ">" (COLON2 path_type_cast_seg)*
+                             | !"<"
+
+path_type_cast_after_colon2 = generic_args_angle (COLON2 path_type_cast_seg)*
+                            | path_ident path_type_cast_or_macro_tail
+
+path_type_cast_seg = path_ident (COLON2 generic_args_angle | "<" generic_arg_list? ">" | !"<")
+
+ty_after_for = "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+             | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+             | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_no_plus)?
+             | path_type
+
+ty_tuple_tail = ty ("," (ty ("," ty)* ","?)?)?
+
+fn_ptr_params = fn_ptr_param ("," fn_ptr_param)* ","?
+
+fn_ptr_param = outer_attr* (DOTDOTDOT | (ident_tok | "_") ":" (ty | DOTDOTDOT) | ty)
+
+// Qualified path `<T as Trait>::Item` (supports arbitrary nested `<<...`).
+qpath_type = "<" qpath_after_lt
+           | SHL qpath_after_lt qpath_close_rest
+
+qpath_after_lt = ty ("as" path_type)? ">" COLON2 path_type_seg_chain
+
+qpath_close_rest = ("as" path_type)? ">" COLON2 path_type_seg_chain
+
+// Angle-bracketed generic arguments, including `<<T as Trait>::Assoc, ...>` where
+// `<<` lexes as `SHL`.
+generic_args_angle = "<" generic_arg_list? ">"
+                   | SHL qpath_after_lt ("=" (const_block_or_lit_arg | ty) | ":" type_param_bounds)?
+                         ("," generic_arg_list?)? ">"
+
+// Type paths: only the final segment may carry parenthesized `Fn(Args) -> Ret` args,
+// and only an argument-free simple path may invoke a type macro (`foo::bar!(...)`).
+path_type = COLON2? path_type_seg_chain
+
+path_type_seg_chain = path_ident path_type_seg_tail
+
+path_type_seg_tail = COLON2 path_type_seg_after_colon2
+                   | generic_args_angle (COLON2 path_type_seg_chain)?
+                   | "(" ty_list? ")" (RARROW ty_no_plus)?
+                   | ()
+
+path_type_seg_after_colon2 = generic_args_angle (COLON2 path_type_seg_chain)?
+                           | "(" ty_list? ")" (RARROW ty_no_plus)?
+                           | path_type_seg_chain
+
+path_type_or_macro = COLON2? path_ident path_type_or_macro_tail
+
+path_type_or_macro_tail = "!" delim_tt
+                        | COLON2 path_type_or_macro_after_colon2
+                        | generic_args_angle (COLON2 path_type_seg_chain)?
+                        | "(" ty_list? ")" (RARROW ty_no_plus)?
+                        | ()
+
+path_type_or_macro_after_colon2 = generic_args_angle (COLON2 path_type_seg_chain)?
+                                | "(" ty_list? ")" (RARROW ty_no_plus)?
+                                | path_ident path_type_or_macro_tail
+
+ty_list = ty ("," ty)* ","?
+
+generic_arg_list = generic_arg ("," generic_arg)* ","?
+
+generic_arg = LIFETIME
+            | const_block_or_lit_arg
+            | ty ("=" (const_block_or_lit_arg | ty) | ":" type_param_bounds)?
+
+const_arg = const_block_or_lit_arg
+          | path_type
+
+const_block_or_lit_arg = block
+                       | "-" (INT_LIT | FLOAT_LIT)
+                       | literal_atom
+
+// === Patterns ===
+
+pat = "|"? pat_no_top_alt ("|" pat_no_top_alt)*
+
+pat_no_top_alt = "_"
+               | DOTDOT range_pat_bound?
+               | DOTDOTEQ range_pat_bound
+               | "(" pat_tuple_items? ")"
+               | "[" pat_slice_items? "]"
+               | "&" ("mut" pat_no_top_alt | pat_no_leading_mut)
+               | ANDAND ("mut" pat_no_top_alt | pat_no_leading_mut)
+               | "ref" "mut"? ident_tok ("@" pat_no_top_alt)?
+               | "mut" pat_after_mut
+               | "const" block
+               | "-" (INT_LIT | FLOAT_LIT) pat_range_tail?
+               | literal_atom pat_range_tail?
+               | qpath_expr pat_path_tail?
+               | COLON2 path_expr_seg (COLON2 path_expr_seg)* pat_path_tail?
+               | path_ident pat_after_ident
+
+pat_no_leading_mut = "_"
+                   | DOTDOT range_pat_bound?
+                   | DOTDOTEQ range_pat_bound
+                   | "(" pat_tuple_items? ")"
+                   | "[" pat_slice_items? "]"
+                   | "&" ("mut" pat_no_top_alt | pat_no_leading_mut)
+                   | ANDAND ("mut" pat_no_top_alt | pat_no_leading_mut)
+                   | "ref" "mut"? ident_tok ("@" pat_no_top_alt)?
+                   | "const" block
+                   | "-" (INT_LIT | FLOAT_LIT) pat_range_tail?
+                   | literal_atom pat_range_tail?
+                   | qpath_expr pat_path_tail?
+                   | COLON2 path_expr_seg (COLON2 path_expr_seg)* pat_path_tail?
+                   | path_ident pat_after_ident
+
+pat_no_top_alt_no_self_mut = "_"
+                           | DOTDOT range_pat_bound?
+                           | DOTDOTEQ range_pat_bound
+                           | "(" pat_tuple_items? ")"
+                           | "[" pat_slice_items? "]"
+                           | "ref" "mut"? ident_tok ("@" pat_no_top_alt)?
+                           | "const" block
+                           | "-" (INT_LIT | FLOAT_LIT) pat_range_tail?
+                           | literal_atom pat_range_tail?
+                           | qpath_expr pat_path_tail?
+                           | COLON2 path_expr_seg (COLON2 path_expr_seg)* pat_path_tail?
+                           | (ident_tok | "super" | "crate" | "Self") pat_after_ident
+
+pat_after_mut = ident_tok ("@" pat_no_top_alt)?
+
+pat_after_ident = "@" pat_no_top_alt
+                | COLON2 path_expr_seg (COLON2 path_expr_seg)* pat_path_tail?
+                | "(" pat_tuple_items? ")"
+                | "{" pat_struct_fields? "}"
+                | "!" delim_tt
+                | pat_range_tail
+                | ()
+
+pat_path_tail = "(" pat_tuple_items? ")"
+              | "{" pat_struct_fields? "}"
+              | "!" delim_tt
+              | pat_range_tail
+
+pat_range_tail = (DOTDOTEQ | DOTDOT | DOTDOTDOT) range_pat_bound?
+
+range_pat_bound = "-" (INT_LIT | FLOAT_LIT)
+                | literal_atom
+                | qpath_expr
+                | expr_path
+
+pat_tuple_items = pat ("," pat)* ","?
+
+pat_slice_items = pat ("," pat)* ","?
+
+pat_struct_fields = pat_struct_field ("," pat_struct_field)* ","?
+
+pat_struct_field = outer_attr* pat_struct_field_body
+
+pat_struct_field_body = DOTDOT
+                      | "ref" "mut"? ident_tok
+                      | "mut" ident_tok
+                      | INT_LIT ":" pat
+                      | ident_tok (":" pat)?
+
+// === Blocks & Statements ===
+
+block = "{" inner_attr* block_stmts? "}"
+
+// Mirror `rustc`'s `expr_with_block` vs `expr_without_block` statement discipline:
+// - `expr_without_block` MUST be followed by `;` (to continue) or `}` (tail expr).
+// - `expr_with_block` does NOT need `;` unless continued with `.` or `?`.
+block_stmts = ";" block_stmts?
+            | outer_attr+ block_after_attrs
+            | let_stmt block_stmts?
+            | "super" let_stmt block_stmts?
+            | item_stmt_plain block_stmts?
+            | "const" const_stmt_after_kw
+            | "unsafe" unsafe_stmt_after_kw
+            | "async" async_stmt_after_kw
+            | "gen" gen_stmt_after_kw
+            | expr_with_block_stmt
+            | expr_stmt_no_block
+
+block_after_attrs = let_stmt block_stmts?
+                  | "super" let_stmt block_stmts?
+                  | item_stmt_plain block_stmts?
+                  | "const" const_stmt_after_kw
+                  | "unsafe" unsafe_stmt_after_kw
+                  | "async" async_stmt_after_kw
+                  | "gen" gen_stmt_after_kw
+                  | expr_with_block_stmt
+                  | expr_stmt_no_block
+
+expr_stmt_no_block = expr_path expr_stmt_after_path
+                   | expr_no_block_nonpath_atom expr_tail_ops? (";" block_stmts?)?
+                   | expr_without_block_prefix (";" block_stmts?)?
+
+expr_stmt_after_path = "!"
+                           (
+                               "{" tt* "}" expr_block_stmt_cont
+                               | ("(" tt* ")" | "[" tt* "]") expr_tail_ops? (";" block_stmts?)?
+                           )
+                     | ("{" struct_expr_fields? "}")? expr_tail_ops? (";" block_stmts?)?
+
+// Per RFC 3137 (`let-else`), a bare trailing `}` (`expr_with_block` or struct literal)
+// cannot precede `else` in `let ... else`; tracking block-vs-nonblock endings via two
+// right-linear tail states keeps `else` out of `FOLLOW(if_expr)`.
+let_stmt = "let" pat (":" ty)? ("=" let_init)? ";"
+
+let_init = outer_attr* let_init_body
+
+let_init_body = expr_with_block_core let_after_block
+              | "const" (block let_after_block | "move"? let_closure_after_mods)
+              | "unsafe" block let_after_block
+              | "async"
+                    (
+                        "move" (block let_after_block | let_closure_after_mods)
+                        | block let_after_block
+                        | let_closure_after_mods
+                    )
+              | "gen" "move"? block let_after_block
+              | "move" let_closure_after_mods
+              | "static" "move"? let_closure_after_mods
+              | for_lifetimes "async"? "move"? let_closure_after_mods
+              | let_closure_after_mods
+              | "-" let_init
+              | "!" let_init
+              | "*" let_init
+              | "&" ref_mod let_init
+              | ANDAND ref_mod let_init
+              | "return" let_init?
+              | "break" LIFETIME? let_init?
+              | "continue" LIFETIME? let_after_nonblock
+              | DOTDOT let_init?
+              | DOTDOTEQ let_init
+              | expr_path let_after_path
+              | qpath_expr ("{" struct_expr_fields? "}" let_after_block | let_after_nonblock)
+              | expr_no_block_simple_atom let_after_nonblock
+
+let_after_path = "!" ("{" tt* "}" let_after_block | ("(" tt* ")" | "[" tt* "]") let_after_nonblock)
+               | "{" struct_expr_fields? "}" let_after_block
+               | let_after_nonblock
+
+let_closure_after_mods = OROR (RARROW ty block let_after_block | let_init)
+                       | "|" closure_param_list? "|" (RARROW ty block let_after_block | let_init)
+
+let_after_block = expr_stmt_cont_postfix let_after_nonblock
+                | let_bin_cont
+                | ()
+
+let_after_nonblock = expr_stmt_cont_postfix let_after_nonblock
+                   | let_bin_cont
+                   | "else" block
+                   | ()
+
+let_bin_cont = "as" ty_cast let_after_nonblock
+             | (
+                   "*"
+                   | "/"
+                   | "%"
+                   | "+" ~ "="
+                   | "+"
+                   | "-"
+                   | SHLEQ
+                   | SHL
+                   | ">" ~ ">" ~ "="
+                   | ">" ~ ">"
+                   | "&"
+                   | "^"
+                   | "|"
+                   | EQEQ
+                   | NE
+                   | "<"
+                   | LE
+                   | ">" ~ "="
+                   | ">"
+                   | ANDAND
+                   | OROR
+                   | DOTDOTEQ
+                   | "="
+                   | MINUSEQ
+                   | STAREQ
+                   | SLASHEQ
+                   | PERCENTEQ
+                   | ANDEQ
+                   | OREQ
+                   | CARETEQ
+               ) let_init
+             | DOTDOT let_init?
+
+item_stmt_plain = vis item_after_vis
+                | fn_item
+                | struct_item
+                | enum_item
+                | trait_item
+                | impl_item
+                | mod_item
+                | use_item
+                | type_alias_item
+                | static_item
+                | extern_item
+                | "union" ident_tok generic_params? where_clause? "{" struct_field_list? "}"
+                | "auto" trait_item
+                | "default" default_after_kw
+                | "macro" ident_tok
+                      ("(" tt* ")" "{" tt* "}" | "[" tt* "]" "{" tt* "}" | "{" tt* "}")
+                | "macro_rules" "!" ident_tok ("{" tt* "}" | "(" tt* ")" ";" | "[" tt* "]" ";")
+
+const_stmt_after_kw = block expr_block_stmt_cont
+                    | "move"? closure_after_mods (";" block_stmts?)?
+                    | (
+                          fn_item
+                          | unsafe_item
+                          | async_item
+                          | gen_item
+                          | extern_item
+                          | trait_item
+                          | impl_item
+                          | (ident_tok | "_") ":" ty ("=" expr)? ";"
+                      ) block_stmts?
+
+unsafe_stmt_after_kw = block expr_block_stmt_cont
+                     | (
+                           fn_item
+                           | extern_item
+                           | trait_item
+                           | impl_item
+                           | async_item
+                           | gen_item
+                           | auto_trait_item
+                           | static_item
+                       ) block_stmts?
+
+async_stmt_after_kw = block expr_block_stmt_cont
+                    | "move" async_move_stmt_tail
+                    | (fn_item | unsafe_item | gen_item | extern_item) block_stmts?
+
+async_move_stmt_tail = block expr_block_stmt_cont
+                     | closure_after_mods (";" block_stmts?)?
+
+gen_stmt_after_kw = block expr_block_stmt_cont
+                  | "move" block expr_block_stmt_cont
+                  | (fn_item | unsafe_item | extern_item) block_stmts?
+
+expr_with_block_stmt = expr_with_block_core expr_block_stmt_cont
+
+expr_block_stmt_cont = expr_dot_or_qmark_tail (";" block_stmts?)?
+                     | block_stmts?
+
+expr_dot_or_qmark_tail = (DOT field_or_method | "?") expr_stmt_cont_postfix* expr_stmt_cont_bin?
+
+expr_stmt_cont_postfix = DOT field_or_method
+                       | "?"
+                       | "(" expr_list? ")"
+                       | "[" expr "]"
+
+expr_stmt_cont_bin = "as" ty_cast expr_stmt_cont_postfix* expr_stmt_cont_bin?
+                   | (
+                         "*"
+                         | "/"
+                         | "%"
+                         | "+" ~ "="
+                         | "+"
+                         | "-"
+                         | SHLEQ
+                         | SHL
+                         | ">" ~ ">" ~ "="
+                         | ">" ~ ">"
+                         | "&"
+                         | "^"
+                         | "|"
+                         | EQEQ
+                         | NE
+                         | "<"
+                         | LE
+                         | ">" ~ "="
+                         | ">"
+                         | ANDAND
+                         | OROR
+                         | DOTDOTEQ
+                         | "="
+                         | MINUSEQ
+                         | STAREQ
+                         | SLASHEQ
+                         | PERCENTEQ
+                         | ANDEQ
+                         | OREQ
+                         | CARETEQ
+                     ) expr
+                   | DOTDOT expr?
+
+// === Expressions (Pratt Precedence, `expr` vs `expr_no_struct`) ===
+
+literal_atom = INT_LIT
+             | FLOAT_LIT
+             | STR_LIT
+             | BYTE_STR_LIT
+             | C_STR_LIT
+             | RAW_STR_0
+             | RAW_BYTE_STR_0
+             | RAW_C_STR_0
+             | RAW_STR_START RAW_STR_TEXT* RAW_STR_END
+             | RAW_BYTE_STR_START RAW_STR_TEXT* RAW_STR_END
+             | RAW_C_STR_START RAW_STR_TEXT* RAW_STR_END
+             | CHAR_LIT
+             | BYTE_LIT
+             | "true"
+             | "false"
+
+qpath_expr = "<" qpath_expr_after_lt
+           | SHL qpath_expr_after_lt qpath_expr_close_rest
+
+qpath_expr_after_lt = ty ("as" path_type)? ">" COLON2 path_expr_seg (COLON2 path_expr_seg)*
+
+qpath_expr_close_rest = ("as" path_type)? ">" COLON2 path_expr_seg (COLON2 path_expr_seg)*
+
+expr_path = COLON2? path_expr_seg (COLON2 path_expr_seg)*
+
+path_expr_seg = path_ident (COLON2 generic_args_angle)?
+
+field_or_method = "await"
+                | INT_LIT
+                | ident_tok (COLON2 generic_args_angle)?
+
+expr_with_block_core = block
+                     | if_expr
+                     | match_expr
+                     | loop_expr
+                     | while_expr
+                     | for_expr
+                     | LIFETIME ":" labeled_block_or_loop
+                     | "try" block
+
+labeled_block_or_loop = block
+                      | loop_expr
+                      | while_expr
+                      | for_expr
+
+if_expr = "if" expr_no_struct block ("else" (if_expr | block))?
+
+while_expr = "while" expr_no_struct block
+
+for_expr = "for" pat "in" expr_no_struct block
+
+loop_expr = "loop" block
+
+match_expr = "match" expr_no_struct "{" inner_attr* match_arms? "}"
+
+match_arms = outer_attr* pat ("if" expr)? FATARROW match_arm_tail
+
+match_arm_tail = outer_attr* match_arm_tail_body
+
+match_arm_tail_body = expr_with_block_core match_arm_block_cont
+                    | "const"
+                          (
+                              block match_arm_block_cont
+                              | "move"? closure_after_mods ("," match_arms?)?
+                          )
+                    | "unsafe" block match_arm_block_cont
+                    | "async"
+                          (
+                              "move"
+                                  (
+                                      block match_arm_block_cont
+                                      | closure_after_mods ("," match_arms?)?
+                                  )
+                              | block match_arm_block_cont
+                              | closure_after_mods ("," match_arms?)?
+                          )
+                    | "gen" "move"? block match_arm_block_cont
+                    | expr_without_block ("," match_arms?)?
+
+match_arm_block_cont = expr_dot_or_qmark_tail ("," match_arms?)?
+                     | ","? match_arms?
+
+closure_after_mods = OROR closure_body
+                   | "|" closure_param_list? "|" closure_body
+
+closure_param_list = closure_param ("," closure_param)* ","?
+
+closure_param = outer_attr* pat_no_top_alt (":" ty)?
+
+closure_body = RARROW ty block
+             | expr
+
+inline closure_sig = ("for" "<" (for_lifetime_param ("," for_lifetime_param)* ","?)? ">")?
+                         ("const" "move"? | "static" "move"? | "async" "move"? | "move")?
+                         (OROR | "|" closure_param_list? "|")
+
+struct_expr_fields = struct_expr_field ("," struct_expr_field)* ","?
+
+struct_expr_field = outer_attr* (DOTDOT expr? | (ident_tok | INT_LIT) (":" expr)?)
+
+expr_list = expr ("," expr)* ","?
+
+tuple_or_group_expr = "(" (expr ("," (expr ("," expr)* ","?)?)?)? ")"
+
+array_expr = "[" (expr (";" expr | "," (expr ("," expr)* ","?)?)?)? "]"
+
+inline assign_op = "="
+                 | "+" ~ "="
+                 | MINUSEQ
+                 | STAREQ
+                 | SLASHEQ
+                 | PERCENTEQ
+                 | ANDEQ
+                 | OREQ
+                 | CARETEQ
+                 | SHLEQ
+                 | ">" ~ ">" ~ "="
+
+inline ref_closure_sig = ("&" | ANDAND) "mut"? ("static" | "move" | "async")?
+                             (OROR | "|" closure_param_list? "|")
+
+// Full expressions (struct literals allowed):
+// Stratify break/closure/range/assign above the Pratt `logic_expr` rule, while keeping
+// `return` (with `!` guard for unit return) and `let pat = expr` inside `logic_expr`.
+expr = outer_attr* expr_body
+
+expr_body = "break" LIFETIME? expr?
+          | closure_sig closure_body
+          | ref_closure_sig closure_body
+          | DOTDOT range_rhs?
+          | DOTDOTEQ range_rhs
+          | logic_expr expr_top_tail?
+
+expr_top_tail = assign_op expr
+              | DOTDOT range_rhs?
+              | DOTDOTEQ range_rhs
+
+range_rhs = outer_attr* range_rhs_body
+
+range_rhs_body = "break" LIFETIME? expr?
+               | closure_sig closure_body
+               | ref_closure_sig closure_body
+               | DOTDOT range_rhs?
+               | DOTDOTEQ range_rhs
+               | logic_expr
+
+logic_expr = literal_atom          -> Lit
+           | tuple_or_group_expr   -> ParenOrTuple
+           | array_expr            -> Array
+           | expr_with_block_core  -> BlockLike
+           | "const" block         -> ConstBlock
+           | "unsafe" block        -> UnsafeBlock
+           | "async" "move"? block -> AsyncBlock
+           | "gen" "move"? block   -> GenBlock
+           | "continue" LIFETIME?  -> Continue
+           | "return" !("-" | "*" | "&" | ANDAND | "(" | "[" | "<" | "|" | OROR | SHL) -> ReturnUnit
+           | "_"                   -> Underscore
+           | qpath_expr ("{" struct_expr_fields? "}")? -> QPath
+           | expr_path ("!" delim_tt | "{" struct_expr_fields? "}")? -> PathOrStruct
+           > postfix
+             lhs:logic_expr DOT field_or_method -> FieldOrMethod
+           | lhs:logic_expr "?"                 -> Try
+           | lhs:logic_expr "(" expr_list? ")"  -> Call
+           | lhs:logic_expr "[" idx:expr "]"    -> Index
+           > prefix
+             "-" operand:logic_expr            -> Neg
+           | "!" operand:logic_expr            -> Not
+           | "*" operand:logic_expr            -> Deref
+           | "&" ref_mod operand:logic_expr    -> Ref
+           | ANDAND ref_mod operand:logic_expr -> Ref2
+           > postfix
+             lhs:logic_expr "as" ty:ty_cast -> Cast
+           > left
+             lhs:logic_expr "*" rhs:logic_expr -> Mul
+           | lhs:logic_expr "/" rhs:logic_expr -> Div
+           | lhs:logic_expr "%" rhs:logic_expr -> Rem
+           > left
+             lhs:logic_expr "+" rhs:logic_expr -> Add
+           | lhs:logic_expr "-" rhs:logic_expr -> Sub
+           > left
+             lhs:logic_expr SHL rhs:logic_expr       -> Shl
+           | lhs:logic_expr ">" ~ ">" rhs:logic_expr -> Shr
+           > left
+             lhs:logic_expr "&" rhs:logic_expr -> BitAnd
+           > left
+             lhs:logic_expr "^" rhs:logic_expr -> BitXor
+           > left
+             lhs:logic_expr "|" rhs:logic_expr -> BitOr
+           > nonassoc
+             lhs:logic_expr EQEQ rhs:logic_expr      -> Eq
+           | lhs:logic_expr NE rhs:logic_expr        -> Ne
+           | lhs:logic_expr "<" rhs:logic_expr       -> Lt
+           | lhs:logic_expr LE rhs:logic_expr        -> Le
+           | lhs:logic_expr ">" ~ "=" rhs:logic_expr -> Ge
+           | lhs:logic_expr ">" rhs:logic_expr       -> Gt
+           > prefix
+             "let" pat "=" operand:logic_expr -> LetExpr
+           > left
+             lhs:logic_expr ANDAND rhs:logic_expr -> And
+           > left
+             lhs:logic_expr OROR rhs:logic_expr -> Or
+           > prefix
+             "return" operand:logic_expr -> Return
+
+inline ref_mod = ("raw" ("const" | "mut") | "mut")?
+
+// Expressions without leading block-like forms (used in `match_arm_tail` and `block_stmts`).
+expr_without_block = expr_no_block_atom expr_tail_ops?
+                   | expr_without_block_prefix
+
+expr_without_block_prefix = "move" closure_after_mods
+                          | "static" "move"? closure_after_mods
+                          | for_lifetimes "async"? "move"? closure_after_mods
+                          | closure_after_mods
+                          | "-" expr
+                          | "!" expr
+                          | "*" expr
+                          | "&" ref_mod expr
+                          | ANDAND ref_mod expr
+                          | "return" expr?
+                          | "break" LIFETIME? expr?
+                          | "continue" LIFETIME?
+                          | DOTDOT expr?
+                          | DOTDOTEQ expr
+
+expr_no_block_simple_atom = literal_atom
+                          | tuple_or_group_expr
+                          | array_expr
+                          | "_"
+
+expr_no_block_nonpath_atom = expr_no_block_simple_atom
+                           | qpath_expr ("{" struct_expr_fields? "}")?
+
+expr_no_block_atom = expr_no_block_nonpath_atom
+                   | expr_path ("!" delim_tt | "{" struct_expr_fields? "}")?
+
+expr_tail_ops = expr_stmt_cont_postfix+ expr_stmt_cont_bin?
+              | expr_stmt_cont_bin
+
+// Expressions with struct literals disallowed (`if`/`while`/`for`/`match` headers, followed by `{`).
+// Per `rustc`, `return` eats `{}` (no bare unit `return` directly before `{`), whereas
+// `break` and `..` stop before `{` (`for _ in 0.. {}`, `match 0.. { _ => () }`).
+expr_no_struct = outer_attr* expr_no_struct_body
+
+expr_no_struct_body = "break" LIFETIME? expr_no_struct_no_brace?
+                    | closure_sig closure_body_no_struct
+                    | ref_closure_sig closure_body_no_struct
+                    | DOTDOT range_rhs_no_struct_no_brace?
+                    | DOTDOTEQ range_rhs_no_struct
+                    | logic_expr_no_struct expr_no_struct_top_tail?
+
+expr_no_struct_top_tail = assign_op expr_no_struct
+                        | DOTDOT range_rhs_no_struct_no_brace?
+                        | DOTDOTEQ range_rhs_no_struct
+
+range_rhs_no_struct = outer_attr* range_rhs_no_struct_body
+
+range_rhs_no_struct_body = "break" LIFETIME? expr_no_struct_no_brace?
+                         | closure_sig closure_body_no_struct
+                         | ref_closure_sig closure_body_no_struct
+                         | DOTDOT range_rhs_no_struct_no_brace?
+                         | DOTDOTEQ range_rhs_no_struct
+                         | logic_expr_no_struct
+
+expr_no_struct_no_brace = outer_attr* expr_no_struct_no_brace_body
+
+expr_no_struct_no_brace_body = "break" LIFETIME? expr_no_struct_no_brace?
+                             | closure_sig closure_body_no_struct
+                             | ref_closure_sig closure_body_no_struct
+                             | DOTDOT range_rhs_no_struct_no_brace?
+                             | DOTDOTEQ range_rhs_no_struct
+                             | logic_expr_no_struct_nb expr_no_struct_top_tail?
+
+range_rhs_no_struct_no_brace = outer_attr* range_rhs_no_struct_no_brace_body
+
+range_rhs_no_struct_no_brace_body = "break" LIFETIME? expr_no_struct_no_brace?
+                                  | closure_sig closure_body_no_struct
+                                  | ref_closure_sig closure_body_no_struct
+                                  | DOTDOT range_rhs_no_struct_no_brace?
+                                  | DOTDOTEQ range_rhs_no_struct
+                                  | logic_expr_no_struct_nb
+
+closure_body_no_struct = RARROW ty block
+                       | expr_no_struct
+
+expr_with_block_no_brace = if_expr
+                         | match_expr
+                         | loop_expr
+                         | while_expr
+                         | for_expr
+                         | LIFETIME ":" labeled_block_or_loop
+                         | "try" block
+
+// Same as `logic_expr_no_struct` without leading bare `{ ... }` block atom.
+logic_expr_no_struct_nb = (
+                              literal_atom
+                              | tuple_or_group_expr
+                              | array_expr
+                              | expr_with_block_no_brace
+                              | "const" block
+                              | "unsafe" block
+                              | "async" "move"? block
+                              | "gen" "move"? block
+                              | "continue" LIFETIME?
+                              | "_"
+                              | qpath_expr
+                              | expr_path ("!" delim_tt)?
+                          ) logic_expr_no_struct_tail*
+                        | "-" logic_expr_no_struct
+                        | "!" logic_expr_no_struct
+                        | "*" logic_expr_no_struct
+                        | "&" ref_mod logic_expr_no_struct
+                        | ANDAND ref_mod logic_expr_no_struct
+                        | "let" pat "=" logic_expr_no_struct
+                        | "return" logic_expr_no_struct
+
+logic_expr_no_struct_tail = DOT field_or_method
+                          | "?"
+                          | "(" expr_list? ")"
+                          | "[" expr "]"
+                          | "as" ty_cast
+                          | (
+                                "*"
+                                | "/"
+                                | "%"
+                                | "+"
+                                | "-"
+                                | SHL
+                                | ">" ~ ">"
+                                | "&"
+                                | "^"
+                                | "|"
+                                | EQEQ
+                                | NE
+                                | "<"
+                                | LE
+                                | ">" ~ "="
+                                | ">"
+                                | ANDAND
+                                | OROR
+                            ) logic_expr_no_struct_nb_rhs
+
+logic_expr_no_struct_nb_rhs = (
+                                  literal_atom
+                                  | tuple_or_group_expr
+                                  | array_expr
+                                  | expr_with_block_core
+                                  | "const" block
+                                  | "unsafe" block
+                                  | "async" "move"? block
+                                  | "gen" "move"? block
+                                  | "continue" LIFETIME?
+                                  | "_"
+                                  | qpath_expr
+                                  | expr_path ("!" delim_tt)?
+                              )
+                            | "-" logic_expr_no_struct_nb_rhs
+                            | "!" logic_expr_no_struct_nb_rhs
+                            | "*" logic_expr_no_struct_nb_rhs
+                            | "&" ref_mod logic_expr_no_struct_nb_rhs
+                            | ANDAND ref_mod logic_expr_no_struct_nb_rhs
+                            | "let" pat "=" logic_expr_no_struct_nb_rhs
+                            | "return" logic_expr_no_struct_nb_rhs
+
+logic_expr_no_struct = literal_atom              -> Lit
+                     | tuple_or_group_expr       -> ParenOrTuple
+                     | array_expr                -> Array
+                     | expr_with_block_core      -> BlockLike
+                     | "const" block             -> ConstBlock
+                     | "unsafe" block            -> UnsafeBlock
+                     | "async" "move"? block     -> AsyncBlock
+                     | "gen" "move"? block       -> GenBlock
+                     | "continue" LIFETIME?      -> Continue
+                     | "_"                       -> Underscore
+                     | qpath_expr                -> QPath
+                     | expr_path ("!" delim_tt)? -> PathOrMacro
+                     > postfix
+                       lhs:logic_expr_no_struct DOT field_or_method -> FieldOrMethod
+                     | lhs:logic_expr_no_struct "?"                 -> Try
+                     | lhs:logic_expr_no_struct "(" expr_list? ")"  -> Call
+                     | lhs:logic_expr_no_struct "[" idx:expr "]"    -> Index
+                     > prefix
+                       "-" operand:logic_expr_no_struct            -> Neg
+                     | "!" operand:logic_expr_no_struct            -> Not
+                     | "*" operand:logic_expr_no_struct            -> Deref
+                     | "&" ref_mod operand:logic_expr_no_struct    -> Ref
+                     | ANDAND ref_mod operand:logic_expr_no_struct -> Ref2
+                     > postfix
+                       lhs:logic_expr_no_struct "as" ty:ty_cast -> Cast
+                     > left
+                       lhs:logic_expr_no_struct "*" rhs:logic_expr_no_struct -> Mul
+                     | lhs:logic_expr_no_struct "/" rhs:logic_expr_no_struct -> Div
+                     | lhs:logic_expr_no_struct "%" rhs:logic_expr_no_struct -> Rem
+                     > left
+                       lhs:logic_expr_no_struct "+" rhs:logic_expr_no_struct -> Add
+                     | lhs:logic_expr_no_struct "-" rhs:logic_expr_no_struct -> Sub
+                     > left
+                       lhs:logic_expr_no_struct SHL rhs:logic_expr_no_struct -> Shl
+                     | lhs:logic_expr_no_struct ">" ~ ">" rhs:logic_expr_no_struct -> Shr
+                     > left
+                       lhs:logic_expr_no_struct "&" rhs:logic_expr_no_struct -> BitAnd
+                     > left
+                       lhs:logic_expr_no_struct "^" rhs:logic_expr_no_struct -> BitXor
+                     > left
+                       lhs:logic_expr_no_struct "|" rhs:logic_expr_no_struct -> BitOr
+                     > nonassoc
+                       lhs:logic_expr_no_struct EQEQ rhs:logic_expr_no_struct -> Eq
+                     | lhs:logic_expr_no_struct NE rhs:logic_expr_no_struct -> Ne
+                     | lhs:logic_expr_no_struct "<" rhs:logic_expr_no_struct -> Lt
+                     | lhs:logic_expr_no_struct LE rhs:logic_expr_no_struct -> Le
+                     | lhs:logic_expr_no_struct ">" ~ "=" rhs:logic_expr_no_struct -> Ge
+                     | lhs:logic_expr_no_struct ">" rhs:logic_expr_no_struct -> Gt
+                     > prefix
+                       "let" pat "=" operand:logic_expr_no_struct -> LetExpr
+                     > left
+                       lhs:logic_expr_no_struct ANDAND rhs:logic_expr_no_struct -> And
+                     > left
+                       lhs:logic_expr_no_struct OROR rhs:logic_expr_no_struct -> Or
+                     > prefix
+                       "return" operand:logic_expr_no_struct -> Return

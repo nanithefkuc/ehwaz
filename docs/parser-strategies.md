@@ -51,16 +51,17 @@ Every strategy **must** satisfy five invariants:
 `analyze_ll(hir, facts, DEFAULT_MAX_K /* 4 */)` performs:
 
 1. **Sanity gates**: Rejects reachable unproductive rules (`E_GRAMMAR_UNPRODUCTIVE`), warns on unreachable rules (`W_GRAMMAR_UNREACHABLE`), and rejects left-recursive cycles (`E_LL_LEFT_RECURSION`).
-2. **Continuation-threaded decision analysis**:
-   - Walks every reachable rule maintaining a suffix continuation stack `tail: &[ContItem]` (`Expr`, `Star`, `Opt`, `Rule`) so that nullable arms and loop-exit conditions know their exact caller-local continuation before falling back to `FOLLOW_k(owner)`.
-   - For each `ExprKind::Alt` (alternatives) and non-exact `ExprKind::Repeat` (continue vs. exit), tries `k = 1..=max_k`, lazily computing `FIRST_k` / `FOLLOW_k` tables on demand.
+2. **On-demand prefix-restricted continuation-threaded analysis**:
+   - Walks every reachable rule maintaining a suffix continuation stack `tail: &[ContItem]` (`Expr`, `Star`, `Opt`, `Rule`) backed by a precomputed inverted caller graph so that nullable arms and loop-exit conditions expand caller continuations **on demand only along colliding lookahead prefixes**—avoiding Cartesian-product `FIRST_k` / `FOLLOW_k` table blowup on large grammars (e.g., Rust's 223-rule / 116-terminal grammar analyzes in <0.5s).
+   - For each `ExprKind::Alt` (alternatives) and non-exact `ExprKind::Repeat` (continue vs. exit), steps depth `1..=max_k` only on tokens owned by multiple active arms.
+   - Supports token adjacency (`~` -> `LlOp::Adjacent`) and single-terminal / flat terminal-alternation lookahead predicates (`&T`, `!T`, `&(A | B)`, `!(A | B)` -> `LlOp::AndTerms` / `LlOp::NotTerms`), filtering `FIRST_1` and stepping continuations soundly while rejecting general multi-token/non-terminal predicates with `E_ENGINE_UNSUPPORTED_FEATURE`.
    - Stops at the **smallest `k`** where all arms (or continue vs. exit) have pairwise disjoint lookahead tuple sets.
    - Preserves **short tuples** terminating at `LookaheadSym::Eof` (for example, at `k = 2`, `[IDENT, Eof]` is distinct from `[IDENT, COLON]`).
    - If conflict persists at `k = max_k`, emits `E_LL_CONFLICT` with the exact conflicting lookahead tuple witness.
-3. **Pratt `nud` / `led` & External `FOLLOW` analysis**:
+3. **Pratt `nud` / `led` & Multi-token External `FOLLOW` analysis**:
    - **`nud` arms** (all `atoms` + all `Prefix` arms across tiers): finds minimal `nud_k` (`1..=4`) making `nud` lookahead sets disjoint.
    - **`led` arms** (all `Postfix`, `Binary`, `Ternary` arms across tiers): finds minimal `led_k` (`1..=4`) making `led` lookahead sets disjoint.
-   - **External `FOLLOW_1` check (`check_op_external_follow`)**: Computes `FOLLOW_1` of the precedence rule excluding its own internal `Postfix`/`Binary`/`Ternary` `lhs` transitions (while *including* ternary's `second` delimiter `:` since `mid` is parsed at `bp = 0`!). If any `led` arm's `FIRST_1` overlaps this external `FOLLOW_1`, emits `E_LL_OP_FOLLOW_CONFLICT` (preventing ambiguous premature consumption vs. expression exit).
+   - **External `FOLLOW` check (`StepItem::ExitOpExternal`)**: Computes external `FOLLOW_1` of the precedence rule excluding its own internal `Postfix`/`Binary`/`Ternary` `lhs` transitions (while *including* ternary's `second` delimiter `:` since `mid` is parsed at `bp = 0`). When any `led` arm's `FIRST_1` overlaps external `FOLLOW_1`, an explicit external-exit arm is included in `led`'s LL(k) resolution so multi-token external operators (such as `>>=` / `+=` outside Pratt vs. `>` / `>=` / `>>` / `+` inside Pratt) resolve cleanly up to `k = max_k`; genuine conflicts that persist at `max_k` emit `E_LL_OP_FOLLOW_CONFLICT`.
 
 ### Phase C: Lowering to `PredictivePlan` (`engine::ll`)
 

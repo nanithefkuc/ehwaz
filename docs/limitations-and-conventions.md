@@ -52,7 +52,8 @@ This document records Ehwaz v2's hard capacity bounds, known design/implementati
 - **LL(k) + Pratt**:
   - Direct and mutual left recursion outside `>` precedence tiers is rejected (`E_LL_LEFT_RECURSION`).
   - Lookahead is capped at `k = 4` (`E_LL_CONFLICT`).
-  - `led` operator start tokens must be disjoint from the rule's external `FOLLOW_1` set (`E_LL_OP_FOLLOW_CONFLICT`).
+  - `led` operator lookaheads must be disjoint from the rule's external `FOLLOW` continuations up to `k = 4` (`E_LL_OP_FOLLOW_CONFLICT`).
+  - Supports token adjacency (`~`) and single-terminal / flat terminal-alternation lookahead predicates (`&T`, `!T`, `&(A | B)`, `!(A | B)`); general multi-token or non-terminal PEG predicates emit `E_ENGINE_UNSUPPORTED_FEATURE`.
 - **LALR(1)**:
   - Strictly 1-token lookahead; grammars requiring `k >= 2` lookahead or canonical LR(1) state splitting (LR(1) \ LALR(1)) will fail with `E_LR_CONFLICT`.
   - No ad-hoc `%left`/`%right` conflict suppression on arbitrary shift/reduce or reduce/reduce conflicts—all operator precedence must be expressed structurally via `>` tiers, and remaining conflicts are hard errors (`E_LR_CONFLICT`).

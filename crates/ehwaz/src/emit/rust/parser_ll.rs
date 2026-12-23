@@ -333,6 +333,14 @@ impl<'src, 'nt, const RECOVERING: bool, const TRACK_ERRORS: bool>
         let next = p + 1;
         self.pos = next;
         self.cur = self.builder.token(self.non_trivia[next]).kind;
+    }}
+
+    #[inline(always)]
+    fn is_adjacent(&self) -> bool {{
+        self.pos > 0
+            && self.pos < self.token_count
+            && self.builder.token(self.non_trivia[self.pos - 1]).end
+                == self.builder.token(self.non_trivia[self.pos]).start
     }}"
         )
         .ok();
@@ -414,6 +422,13 @@ impl<'src, const RECOVERING: bool, const TRACK_ERRORS: bool>
         let next = p + 1;
         self.pos = next;
         self.cur = self.builder.tokens[next].kind;
+    }}
+
+    #[inline(always)]
+    fn is_adjacent(&self) -> bool {{
+        self.pos > 0
+            && self.pos < self.token_count
+            && self.builder.tokens[self.pos - 1].end == self.builder.tokens[self.pos].start
     }}"
         )
         .ok();
@@ -510,6 +525,33 @@ impl<'src, const RECOVERING: bool, const TRACK_ERRORS: bool>
             return false;
         }}
         self.expect_fail(kind, expected_name, field)
+    }}
+
+    #[inline(always)]
+    fn check_adjacent(&mut self) -> bool {{
+        if self.is_adjacent() {{
+            return true;
+        }}
+        if !TRACK_ERRORS {{
+            return false;
+        }}
+        self.adjacent_fail()
+    }}
+
+    #[cold]
+    #[inline(never)]
+    fn adjacent_fail(&mut self) -> bool {{
+        let err = self.error_expected(
+            \"E_PARSE_UNEXPECTED\",
+            \"expected adjacent token without whitespace\".to_string(),
+            &[],
+        );
+        if !RECOVERING {{
+            self.error = Some(err);
+            return false;
+        }}
+        self.push_error(err);
+        true
     }}
 
     #[cold]
@@ -1176,6 +1218,48 @@ fn emit_ops_inner(
                 )
                 .ok();
                 *known_tok = None;
+            }
+            LlOp::Adjacent => {
+                writeln!(
+                    out,
+                    "{pad}if !self.check_adjacent() {{ break {fail_lbl} false; }}"
+                )
+                .ok();
+            }
+            LlOp::AndTerms(terms) => {
+                let vars: Vec<&str> = terms
+                    .iter()
+                    .map(|&tid| {
+                        ctx.names
+                            .token_variant(tid)
+                            .expect("valid TermId in AndTerms")
+                    })
+                    .collect();
+                let pat = ctx.format_pattern(&vars);
+                let syms: Vec<LookaheadSym> =
+                    terms.iter().map(|&t| LookaheadSym::Term(t)).collect();
+                let expected = ctx.format_expected_syms(&syms);
+                writeln!(
+                    out,
+                    "{pad}if !matches!(self.cur, {pat}) {{ if !self.handle_choice_error({expected}) {{ break {fail_lbl} false; }} }}"
+                )
+                .ok();
+            }
+            LlOp::NotTerms(terms) => {
+                let vars: Vec<&str> = terms
+                    .iter()
+                    .map(|&tid| {
+                        ctx.names
+                            .token_variant(tid)
+                            .expect("valid TermId in NotTerms")
+                    })
+                    .collect();
+                let pat = ctx.format_pattern(&vars);
+                writeln!(
+                    out,
+                    "{pad}if matches!(self.cur, {pat}) {{ if !self.handle_choice_error(&[]) {{ break {fail_lbl} false; }} }}"
+                )
+                .ok();
             }
         }
     }
