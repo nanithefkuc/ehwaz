@@ -4,7 +4,7 @@ use fixedbitset::FixedBitSet;
 
 use crate::analysis::GrammarFacts;
 use crate::arena::{ExprId, Idx, OpRuleId, RuleId};
-use crate::hir::{ExprKind, Hir, OpForm, RuleBody};
+use crate::hir::{Associativity, ExprKind, Hir, OpForm, RuleBody, TierKind};
 
 /// Compute grammar-wide dataflow facts (`nullable`, `productive`, `reachable`,
 /// `first1`, `follow1`, and `left_recursive_cycles`) over `hir`.
@@ -621,16 +621,38 @@ fn compute_left_recursive_cycles(
             RuleBody::Ebnf(expr) => collect_left_corners(hir, expr, nullable, edges),
             RuleBody::Operators(op_id) => {
                 let op_rule = &hir.op_rules[op_id];
+                let self_nullable = nullable.contains(rid.index());
                 for atom in &op_rule.atoms {
                     collect_left_corners(hir, atom.expr, nullable, edges);
                 }
                 for tier in &op_rule.tiers {
                     for arm in &tier.arms {
-                        if let OpForm::Prefix { head, .. } = arm.form {
-                            collect_left_corners(hir, head, nullable, edges);
-                            if expr_nullable(hir, head, nullable) {
-                                edges.push(op_rule.rule);
+                        match arm.form {
+                            OpForm::Prefix { head, .. } => {
+                                collect_left_corners(hir, head, nullable, edges);
+                                if expr_nullable(hir, head, nullable) {
+                                    edges.push(op_rule.rule);
+                                }
                             }
+                            OpForm::Postfix { suffix, .. } if self_nullable => {
+                                collect_left_corners(hir, suffix, nullable, edges);
+                            }
+                            OpForm::Binary { op, .. } if self_nullable => {
+                                collect_left_corners(hir, op, nullable, edges);
+                                if matches!(tier.kind, TierKind::Infix(Associativity::Right))
+                                    && expr_nullable(hir, op, nullable)
+                                {
+                                    edges.push(op_rule.rule);
+                                }
+                            }
+                            OpForm::Ternary { first, second, .. } if self_nullable => {
+                                collect_left_corners(hir, first, nullable, edges);
+                                if expr_nullable(hir, first, nullable) {
+                                    edges.push(op_rule.rule);
+                                    collect_left_corners(hir, second, nullable, edges);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -889,5 +911,82 @@ mod tests {
         let mut expected = vec![expr, helper];
         expected.sort_unstable();
         assert_eq!(facts.left_recursive_cycles, vec![expected]);
+    }
+
+    #[test]
+    fn catches_nullable_op_rule_zero_progress_ternary_and_binary_cycles() {
+        let ternary_src = r#"
+            start s = expr "!" | ":" "!"
+            expr = "x"?
+                 > right lhs:expr "?"? mid:expr ":" rhs:expr
+        "#;
+        let t_hir = lower_src(ternary_src);
+        let t_facts = compute_facts(&t_hir);
+        let t_expr = rule_id(&t_hir, "expr");
+        assert!(
+            t_facts.left_recursive_cycles.contains(&vec![t_expr]),
+            "nullable atom + nullable ternary first op must report zero-progress cycle"
+        );
+
+        let binary_src = r#"
+            start s = expr "!"
+            expr = "x"?
+                 > right lhs:expr "+"? rhs:expr
+        "#;
+        let b_hir = lower_src(binary_src);
+        let b_facts = compute_facts(&b_hir);
+        let b_expr = rule_id(&b_hir, "expr");
+        assert!(
+            b_facts.left_recursive_cycles.contains(&vec![b_expr]),
+            "nullable atom + nullable binary op must report zero-progress cycle"
+        );
+
+        let postfix_ok = r#"
+            start s = "p" expr "!" | "p" "q"
+            expr = "x"?
+                 > postfix lhs:expr "+"
+        "#;
+        let p_hir = lower_src(postfix_ok);
+        let p_facts = compute_facts(&p_hir);
+        assert!(
+            p_facts.left_recursive_cycles.is_empty(),
+            "nullable atom + non-nullable postfix op is well-founded"
+        );
+
+        let left_ok = r#"
+            start s = expr "!"
+            expr = "x"?
+                 > left lhs:expr "+"? rhs:expr
+        "#;
+        let l_hir = lower_src(left_ok);
+        let l_facts = compute_facts(&l_hir);
+        assert!(
+            l_facts.left_recursive_cycles.is_empty(),
+            "nullable atom + left-associative binary op strictly increases min_bp and is well-founded"
+        );
+
+        let nonassoc_ok = r#"
+            start s = expr "!"
+            expr = "x"?
+                 > nonassoc lhs:expr "+"? rhs:expr
+        "#;
+        let na_hir = lower_src(nonassoc_ok);
+        let na_facts = compute_facts(&na_hir);
+        assert!(
+            na_facts.left_recursive_cycles.is_empty(),
+            "nullable atom + nonassoc binary op strictly increases min_bp and is well-founded"
+        );
+
+        let juxt_ok = r#"
+            start s = expr "!"
+            expr = "x"?
+                 > left lhs:expr &"x" rhs:expr
+        "#;
+        let j_hir = lower_src(juxt_ok);
+        let j_facts = compute_facts(&j_hir);
+        assert!(
+            j_facts.left_recursive_cycles.is_empty(),
+            "nullable atom + left-associative juxtaposition predicate op is well-founded"
+        );
     }
 }

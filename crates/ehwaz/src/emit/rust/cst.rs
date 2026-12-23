@@ -678,6 +678,11 @@ impl<'src> TreeBuilder<'src> {{
     }}
 
     #[inline(always)]
+    pub fn tokens(&self) -> &[Token] {{
+        &self.tokens
+    }}
+
+    #[inline(always)]
     pub fn push_token(&mut self, tok_idx: u32, field: FieldId) {{
         self.pending.push(Edge {{
             child: ElementId::token(tok_idx),

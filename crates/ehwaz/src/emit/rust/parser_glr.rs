@@ -52,7 +52,7 @@ pub(super) fn emit_glr_parser(
         "#[allow(dead_code)]
 mod glr_rt {{
     use std::collections::VecDeque;
-    use super::{{FieldId, NodeKind, ParseError, ParseReport, Token, TokenKind, Tree, TreeBuilder}};"
+    use super::{{Edge, FieldId, NodeKind, ParseError, ParseReport, Token, TokenKind, Tree, TreeBuilder}};"
     )
     .ok();
 
@@ -233,6 +233,27 @@ mod glr_rt {{
     } else {
         emit_u32_array(out, "CONFLICT_ACTIONS", &plan.conflict_actions);
     }
+
+    let mut col_has_multi = vec![false; plan.num_terminals as usize];
+    if has_conflicts {
+        let num_terms = plan.num_terminals as usize;
+        for s in 0..plan.num_states as usize {
+            let row = s * num_terms;
+            for (c, has_m) in col_has_multi.iter_mut().enumerate() {
+                if !*has_m && (plan.action[row + c] >> GLR_ACTION_TAG_SHIFT) == 4 {
+                    *has_m = true;
+                }
+            }
+        }
+    }
+    write!(out, "    const COL_HAS_MULTI: &[bool] = &[").ok();
+    for (i, &b) in col_has_multi.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(if b { "true" } else { "false" });
+    }
+    writeln!(out, "];").ok();
 
     writeln!(
         out,
@@ -518,6 +539,7 @@ mod glr_rt {{
         edge_count: u32,
         cont_epoch: u32,
         first_cont: u32,
+        non_linear: bool,
     }}
 
     #[derive(Clone, Copy)]
@@ -536,6 +558,10 @@ mod glr_rt {{
             eps_id: u32,
             pos: u32,
         }},
+        DetSlice {{
+            start: u32,
+            end: u32,
+        }},
         NonTerm {{
             nt: u32,
             left: u32,
@@ -544,6 +570,13 @@ mod glr_rt {{
             last_family: u32,
             family_count: u16,
         }},
+    }}
+
+    #[derive(Clone, Copy)]
+    struct DetFrame {{
+        state: u32,
+        mark: u32,
+        tok_pos: u32,
     }}
 
     #[derive(Clone)]
@@ -680,6 +713,8 @@ mod glr_rt {{
         children_buf: Vec<u32>,
         accepted_sppf: Option<u32>,
         any_ambiguous_family: bool,
+        det_base_len: usize,
+        det_base_gss: u32,
     }}
 
     impl GlrEngine {{
@@ -693,6 +728,7 @@ mod glr_rt {{
                 edge_count: 0,
                 cont_epoch: 0,
                 first_cont: NONE,
+                non_linear: false,
             }});
             let mut state_to_gss = vec![NONE; NUM_STATES];
             if !state_to_gss.is_empty() {{
@@ -718,6 +754,8 @@ mod glr_rt {{
                 children_buf: Vec::with_capacity(16),
                 accepted_sppf: None,
                 any_ambiguous_family: false,
+                det_base_len: 0,
+                det_base_gss: NONE,
             }}
         }}
 
@@ -916,21 +954,83 @@ mod glr_rt {{
             true
         }}
 
-        fn seed_node_all_edges(&mut self, w: u32, cur_col: u16) {{
-            let node = &self.gss[w as usize];
-            let state = node.state;
-            let first_edge = node.first_edge;
-            let edge_count = node.edge_count;
+        #[inline]
+        fn ensure_det_edge(&mut self, node: u32, det_stack: &[DetFrame], orig_pending_len: u32) {{
+            if node == self.det_base_gss && self.det_base_len > 0 {{
+                self.pull_det_frame(det_stack, orig_pending_len);
+            }}
+        }}
+
+        #[cold]
+        fn pull_det_frame(&mut self, det_stack: &[DetFrame], orig_pending_len: u32) {{
+            let cur_idx = self.det_base_len;
+            let prev_idx = cur_idx - 1;
+            let cur_frame = det_stack[cur_idx];
+            let prev_frame = det_stack[prev_idx];
+            let start = cur_frame.mark;
+            let end = if cur_idx + 1 < det_stack.len() {{
+                det_stack[cur_idx + 1].mark
+            }} else {{
+                orig_pending_len
+            }};
+            let sppf_id = self.sppf.len() as u32;
+            self.sppf.push(SppfNode::DetSlice {{ start, end }});
+            let prev_gss = self.gss.len() as u32;
+            self.gss.push(GssNode {{
+                state: prev_frame.state,
+                pos: prev_frame.tok_pos,
+                first_edge: NONE,
+                last_edge: NONE,
+                edge_count: 0,
+                cont_epoch: 0,
+                first_cont: NONE,
+                non_linear: false,
+            }});
+            let anchor_gss = self.det_base_gss;
+            let eid = self.gss_edges.len() as u32;
+            self.gss_edges.push(GssEdgeEntry {{
+                to: prev_gss,
+                sppf: sppf_id,
+                next: NONE,
+            }});
+            let anchor = &mut self.gss[anchor_gss as usize];
+            if anchor.first_edge == NONE {{
+                anchor.first_edge = eid;
+            }} else {{
+                self.gss_edges[anchor.last_edge as usize].next = eid;
+            }}
+            anchor.last_edge = eid;
+            anchor.edge_count += 1;
+            self.det_base_len = prev_idx;
+            self.det_base_gss = prev_gss;
+        }}
+
+        fn seed_node_all_edges(
+            &mut self,
+            w: u32,
+            cur_col: u16,
+            det_stack: &[DetFrame],
+            orig_pending_len: u32,
+        ) {{
+            let state = self.gss[w as usize].state;
             let raw = action_raw(state, cur_col);
             let tag = raw & !ACTION_PAYLOAD_MASK;
             let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
             match tag {{
                 ACTION_ACCEPT => {{
+                    self.ensure_det_edge(w, det_stack, orig_pending_len);
+                    let first_edge = self.gss[w as usize].first_edge;
                     if self.accepted_sppf.is_none() && first_edge != NONE {{
                         self.accepted_sppf = Some(self.gss_edges[first_edge as usize].sppf);
                     }}
                 }}
                 ACTION_REDUCE | ACTION_UNIT => {{
+                    if RN_REDUCTIONS[payload as usize].pop_len > 0 {{
+                        self.ensure_det_edge(w, det_stack, orig_pending_len);
+                    }}
+                    let node = &self.gss[w as usize];
+                    let first_edge = node.first_edge;
+                    let edge_count = node.edge_count;
                     self.enqueue_node_reduction(w, payload, first_edge, edge_count);
                 }}
                 ACTION_MULTI => {{
@@ -939,12 +1039,20 @@ mod glr_rt {{
                         let sub_payload = (sub_raw & ACTION_PAYLOAD_MASK) as u32;
                         match sub_tag {{
                             ACTION_ACCEPT => {{
+                                self.ensure_det_edge(w, det_stack, orig_pending_len);
+                                let first_edge = self.gss[w as usize].first_edge;
                                 if self.accepted_sppf.is_none() && first_edge != NONE {{
                                     self.accepted_sppf =
                                         Some(self.gss_edges[first_edge as usize].sppf);
                                 }}
                             }}
                             ACTION_REDUCE | ACTION_UNIT => {{
+                                if RN_REDUCTIONS[sub_payload as usize].pop_len > 0 {{
+                                    self.ensure_det_edge(w, det_stack, orig_pending_len);
+                                }}
+                                let node = &self.gss[w as usize];
+                                let first_edge = node.first_edge;
+                                let edge_count = node.edge_count;
                                 self.enqueue_node_reduction(w, sub_payload, first_edge, edge_count);
                             }}
                             _ => {{}}
@@ -1088,12 +1196,19 @@ mod glr_rt {{
             true
         }}
 
-        fn process_reductions(&mut self, cur_step: usize, cur_col: u16) {{
+        fn process_reductions(
+            &mut self,
+            cur_step: usize,
+            cur_col: u16,
+            det_stack: &[DetFrame],
+            orig_pending_len: u32,
+        ) {{
             let cur_step_u32 = cur_step as u32;
             while let Some(mut task) = self.reduction_queue.pop_front() {{
                 let mut skip = false;
                 while task.rem > 0 {{
                     let curr = task.node;
+                    self.ensure_det_edge(curr, det_stack, orig_pending_len);
                     let (curr_pos, first_edge, edge_count) = {{
                         let n = &self.gss[curr as usize];
                         (n.pos, n.first_edge, n.edge_count)
@@ -1178,10 +1293,11 @@ mod glr_rt {{
                         edge_count: 1,
                         cont_epoch: 0,
                         first_cont: NONE,
+                        non_linear: false,
                     }});
                     self.state_to_gss[goto_state as usize] = w;
                     self.frontier.push(w);
-                    self.seed_node_all_edges(w, cur_col);
+                    self.seed_node_all_edges(w, cur_col, det_stack, orig_pending_len);
                 }} else if self.add_edge_if_absent(existing_w, base, sppf_id) {{
                     self.seed_new_edge(existing_w, base, sppf_id, cur_col);
                 }}
@@ -1213,6 +1329,11 @@ mod glr_rt {{
         }}
 
         fn perform_shifts(&mut self, cur_step: usize, tok_idx: u32, next_col: u16) {{
+            self.perform_shifts_no_seed(cur_step, tok_idx);
+            self.seed_frontier(next_col, &[], 0);
+        }}
+
+        fn perform_shifts_no_seed(&mut self, cur_step: usize, tok_idx: u32) {{
             let tok_sppf = self.alloc_token(tok_idx);
             for &w in &self.frontier {{
                 let st = self.gss[w as usize].state as usize;
@@ -1239,6 +1360,7 @@ mod glr_rt {{
                         edge_count: 1,
                         cont_epoch: 0,
                         first_cont: NONE,
+                        non_linear: false,
                     }});
                     self.state_to_gss[target_state as usize] = nid;
                     self.next_frontier.push(nid);
@@ -1248,10 +1370,91 @@ mod glr_rt {{
             }}
             std::mem::swap(&mut self.frontier, &mut self.next_frontier);
             self.reset_step_caches();
+        }}
+
+        #[inline]
+        fn seed_frontier(
+            &mut self,
+            cur_col: u16,
+            det_stack: &[DetFrame],
+            orig_pending_len: u32,
+        ) {{
             for i in 0..self.frontier.len() {{
                 let w = self.frontier[i];
-                self.seed_node_all_edges(w, next_col);
+                self.seed_node_all_edges(w, cur_col, det_stack, orig_pending_len);
             }}
+        }}
+
+        fn reset_from_det_stack(
+            &mut self,
+            stack: &[DetFrame],
+            orig_pending_len: u32,
+            cur_col: u16,
+        ) {{
+            for &w in &self.frontier {{
+                let st = self.gss[w as usize].state as usize;
+                self.state_to_gss[st] = NONE;
+            }}
+            self.gss.clear();
+            self.gss_edges.clear();
+            self.sppf.clear();
+            self.sppf_families.clear();
+            self.sppf_children.clear();
+            self.frontier.clear();
+            self.next_frontier.clear();
+            self.reduction_queue.clear();
+            self.shift_queue.clear();
+            self.accepted_sppf = None;
+            self.any_ambiguous_family = false;
+            self.reset_step_caches();
+
+            let top_idx = stack.len() - 1;
+            let top_frame = stack[top_idx];
+            self.gss.push(GssNode {{
+                state: top_frame.state,
+                pos: top_frame.tok_pos,
+                first_edge: NONE,
+                last_edge: NONE,
+                edge_count: 0,
+                cont_epoch: 0,
+                first_cont: NONE,
+                non_linear: false,
+            }});
+            self.det_base_len = top_idx;
+            self.det_base_gss = 0;
+
+            self.state_to_gss[top_frame.state as usize] = 0;
+            self.frontier.push(0);
+            self.seed_node_all_edges(0, cur_col, stack, orig_pending_len);
+        }}
+
+        fn extract_linear_chain(&mut self, start: u32, out: &mut Vec<(u32, u32, u32)>) -> bool {{
+            out.clear();
+            let stop_at = if self.det_base_gss == NONE {{
+                0
+            }} else {{
+                self.det_base_gss
+            }};
+            let mut cur = start;
+            let max_len = self.gss.len();
+            while cur != stop_at {{
+                let node = &self.gss[cur as usize];
+                if node.non_linear || node.edge_count != 1 || out.len() >= max_len {{
+                    self.gss[cur as usize].non_linear = true;
+                    let mut mark = start;
+                    for _ in 0..out.len() {{
+                        self.gss[mark as usize].non_linear = true;
+                        let eid = self.gss[mark as usize].first_edge;
+                        mark = self.gss_edges[eid as usize].to;
+                    }}
+                    return false;
+                }}
+                let edge = self.gss_edges[node.first_edge as usize];
+                out.push((node.state, node.pos, edge.sppf));
+                cur = edge.to;
+            }}
+            out.reverse();
+            true
         }}
 
         fn reseed_for_recovery(&mut self, cur_col: u16) {{
@@ -1264,7 +1467,7 @@ mod glr_rt {{
             self.accepted_sppf = None;
             for i in 0..self.frontier.len() {{
                 let w = self.frontier[i];
-                self.seed_node_all_edges(w, cur_col);
+                self.seed_node_all_edges(w, cur_col, &[], 0);
             }}
         }}
     }}
@@ -1454,7 +1657,7 @@ mod glr_rt {{
         visiting[idx] = true;
 
         match &sppf[idx] {{
-            SppfNode::Token {{ .. }} => {{}}
+            SppfNode::Token {{ .. }} | SppfNode::DetSlice {{ .. }} => {{}}
             SppfNode::Eps {{ eps_id, pos }} => {{
                 if let Some(err) = find_ambiguity_eps(
                     *eps_id,
@@ -1560,7 +1763,10 @@ mod glr_rt {{
     ) -> Vec<Option<(u32, u32)>> {{
         let mut best: Vec<Option<(u32, u32)>> = vec![None; sppf.len()];
         for (id, node) in sppf.iter().enumerate() {{
-            if matches!(node, SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }}) {{
+            if matches!(
+                node,
+                SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }} | SppfNode::DetSlice {{ .. }}
+            ) {{
                 best[id] = Some((1, 0));
             }}
         }}
@@ -1680,6 +1886,7 @@ mod glr_rt {{
             SppfNode::Token {{ tok_idx }} => {{
                 builder.push_token(*tok_idx, FieldId::{none_fld});
             }}
+            SppfNode::DetSlice {{ .. }} => {{}}
             SppfNode::Eps {{ eps_id, .. }} => {{
                 materialize_eps(*eps_id, mark_stack, builder);
             }}
@@ -1742,6 +1949,7 @@ mod glr_rt {{
             SppfNode::Token {{ tok_idx }} => {{
                 builder.push_token(*tok_idx, FieldId::{none_fld});
             }}
+            SppfNode::DetSlice {{ .. }} => {{}}
             SppfNode::Eps {{ eps_id, .. }} => {{
                 materialize_eps(*eps_id, mark_stack, builder);
             }}
@@ -1898,30 +2106,516 @@ mod glr_rt {{
         tokens[ti].kind.as_u16()
     }}
 
-    enum DetResult<'src> {{
-        Done(Tree<'src>),
+    fn scan_in_place_sppf(
+        sppf_id: u32,
+        sppf: &[SppfNode],
+        sppf_families: &[SppfFamilyEntry],
+        sppf_children: &[u32],
+        cursor: &mut u32,
+    ) -> bool {{
+        match &sppf[sppf_id as usize] {{
+            SppfNode::DetSlice {{ start, end }} => {{
+                if *start == *cursor {{
+                    *cursor = *end;
+                    true
+                }} else {{
+                    false
+                }}
+            }}
+            SppfNode::Token {{ .. }} | SppfNode::Eps {{ .. }} => false,
+            SppfNode::NonTerm {{ first_family, .. }} => {{
+                let fam_id = *first_family;
+                if fam_id == NONE {{
+                    return false;
+                }}
+                let fam = sppf_families[fam_id as usize];
+                let prod = PRODS[fam.prod_id as usize];
+                let c_start = fam.children_start as usize;
+                let c_len = fam.children_len as usize;
+                for i in 0..c_len {{
+                    let child = sppf_children[c_start + i];
+                    if !scan_in_place_sppf(child, sppf, sppf_families, sppf_children, cursor) {{
+                        return false;
+                    }}
+                }}
+                prod.node_kind.is_none() && prod.slots_len == 0
+            }}
+        }}
+    }}
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_sppf_hybrid(
+        sppf_id: u32,
+        sppf: &[SppfNode],
+        sppf_families: &[SppfFamilyEntry],
+        sppf_children: &[u32],
+        in_place_end: u32,
+        saved_tail: &[Edge],
+        live_cursor: &mut u32,
+        mark_stack: &mut Vec<u32>,
+        builder: &mut TreeBuilder<'_>,
+    ) {{
+        match &sppf[sppf_id as usize] {{
+            SppfNode::Token {{ tok_idx }} => {{
+                debug_assert_eq!(*live_cursor, in_place_end);
+                builder.push_token(*tok_idx, FieldId::{none_fld});
+            }}
+            SppfNode::Eps {{ eps_id, .. }} => {{
+                debug_assert_eq!(*live_cursor, in_place_end);
+                materialize_eps(*eps_id, mark_stack, builder);
+            }}
+            SppfNode::DetSlice {{ start, end }} => {{
+                let s = *start;
+                let e = *end;
+                if s < e {{
+                    if *live_cursor < in_place_end && s == *live_cursor && e <= in_place_end {{
+                        *live_cursor = e;
+                    }} else {{
+                        debug_assert_eq!(*live_cursor, in_place_end);
+                        debug_assert!(s >= in_place_end);
+                        let ts = (s - in_place_end) as usize;
+                        let te = (e - in_place_end) as usize;
+                        for &edge in &saved_tail[ts..te] {{
+                            builder.push_edge(edge);
+                        }}
+                    }}
+                }}
+            }}
+            SppfNode::NonTerm {{ first_family, .. }} => {{
+                let fam_id = *first_family;
+                if fam_id == NONE {{
+                    return;
+                }}
+                let fam = sppf_families[fam_id as usize];
+                let prod = PRODS[fam.prod_id as usize];
+                let lhs_mark = if *live_cursor < in_place_end {{
+                    *live_cursor
+                }} else {{
+                    builder.mark()
+                }};
+                let c_start = fam.children_start as usize;
+                let c_len = fam.children_len as usize;
+                if prod.slots_len == 0 {{
+                    for i in 0..c_len {{
+                        let child = sppf_children[c_start + i];
+                        materialize_sppf_hybrid(
+                            child,
+                            sppf,
+                            sppf_families,
+                            sppf_children,
+                            in_place_end,
+                            saved_tail,
+                            live_cursor,
+                            mark_stack,
+                            builder,
+                        );
+                    }}
+                    if let Some(nk) = prod.node_kind {{
+                        debug_assert_eq!(*live_cursor, in_place_end);
+                        builder.wrap(lhs_mark, nk);
+                    }}
+                }} else {{
+                    let base = mark_stack.len();
+                    for i in 0..c_len {{
+                        let cm = if *live_cursor < in_place_end {{
+                            *live_cursor
+                        }} else {{
+                            builder.mark()
+                        }};
+                        mark_stack.push(cm);
+                        let child = sppf_children[c_start + i];
+                        materialize_sppf_hybrid(
+                            child,
+                            sppf,
+                            sppf_families,
+                            sppf_children,
+                            in_place_end,
+                            saved_tail,
+                            live_cursor,
+                            mark_stack,
+                            builder,
+                        );
+                    }}
+                    debug_assert_eq!(*live_cursor, in_place_end);
+                    apply_prod_recipe(prod, lhs_mark, &mark_stack[base..], builder);
+                    mark_stack.truncate(base);
+                }}
+            }}
+        }}
+    }}
+
+    fn collapse_linear_chain_into_det(
+        chain: &[(u32, u32, u32)],
+        engine: &GlrEngine,
+        builder: &mut TreeBuilder<'_>,
+        stack: &mut Vec<DetFrame>,
+        orig_pending_len: u32,
+        saved_tail: &mut Vec<Edge>,
+        mark_stack: &mut Vec<u32>,
+    ) {{
+        let det_pending_base = if engine.det_base_len + 1 < stack.len() {{
+            stack[engine.det_base_len + 1].mark
+        }} else {{
+            orig_pending_len
+        }};
+        let mut cursor = det_pending_base;
+        for &(_, _, sppf_id) in chain {{
+            if !scan_in_place_sppf(
+                sppf_id,
+                &engine.sppf,
+                &engine.sppf_families,
+                &engine.sppf_children,
+                &mut cursor,
+            ) {{
+                break;
+            }}
+        }}
+        let in_place_end = cursor;
+        saved_tail.clear();
+        let saved_len = builder.pending_len() as u32;
+        if in_place_end < saved_len {{
+            saved_tail.extend_from_slice(builder.pending_slice(in_place_end, saved_len));
+            builder.truncate_pending(in_place_end);
+        }}
+        let mut live_cursor = det_pending_base;
+        stack.truncate(engine.det_base_len + 1);
+        for &(st, tok_pos, sppf_id) in chain {{
+            let frame_mark = if live_cursor < in_place_end {{
+                live_cursor
+            }} else {{
+                builder.mark()
+            }};
+            materialize_sppf_hybrid(
+                sppf_id,
+                &engine.sppf,
+                &engine.sppf_families,
+                &engine.sppf_children,
+                in_place_end,
+                saved_tail,
+                &mut live_cursor,
+                mark_stack,
+                builder,
+            );
+            stack.push(DetFrame {{
+                state: st,
+                mark: frame_mark,
+                tok_pos,
+            }});
+        }}
+        debug_assert_eq!(live_cursor, in_place_end);
+    }}
+
+    fn materialize_root_hybrid(
+        root_sppf: u32,
+        engine: &GlrEngine,
+        builder: &mut TreeBuilder<'_>,
+        saved_tail: &mut Vec<Edge>,
+        mark_stack: &mut Vec<u32>,
+    ) {{
+        debug_assert_eq!(engine.det_base_len, 0);
+        let mut cursor = 0u32;
+        let _ = scan_in_place_sppf(
+            root_sppf,
+            &engine.sppf,
+            &engine.sppf_families,
+            &engine.sppf_children,
+            &mut cursor,
+        );
+        let in_place_end = cursor;
+        saved_tail.clear();
+        let saved_len = builder.pending_len() as u32;
+        if in_place_end < saved_len {{
+            saved_tail.extend_from_slice(builder.pending_slice(in_place_end, saved_len));
+            builder.truncate_pending(in_place_end);
+        }}
+        let mut live_cursor = 0u32;
+        materialize_sppf_hybrid(
+            root_sppf,
+            &engine.sppf,
+            &engine.sppf_families,
+            &engine.sppf_children,
+            in_place_end,
+            saved_tail,
+            &mut live_cursor,
+            mark_stack,
+            builder,
+        );
+        debug_assert_eq!(live_cursor, in_place_end);
+    }}
+
+    #[inline(always)]
+    fn col_has_multi(col: u16) -> bool {{
+        let c = col as usize;
+        c < COL_HAS_MULTI.len() && COL_HAS_MULTI[c]
+    }}
+
+    fn dry_run_det_at_pos(
+        stack: &[DetFrame],
+        col: u16,
+        max_streak: usize,
+        sim_top: &mut Vec<u32>,
+    ) -> bool {{
+        sim_top.clear();
+        let mut base_len = stack.len();
+        let mut state = stack[base_len - 1].state;
+        let mut streak = 0usize;
+        loop {{
+            let raw = action_raw(state, col);
+            let tag = raw & !ACTION_PAYLOAD_MASK;
+            let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
+            match tag {{
+                ACTION_SHIFT | ACTION_ACCEPT => return true,
+                ACTION_REDUCE | ACTION_UNIT => {{
+                    streak += 1;
+                    if streak > max_streak {{
+                        return false;
+                    }}
+                    let rn = RN_REDUCTIONS[payload as usize];
+                    let pop_len = rn.pop_len as usize;
+                    let logical_len = base_len + sim_top.len();
+                    if pop_len >= logical_len {{
+                        return false;
+                    }}
+                    if pop_len <= sim_top.len() {{
+                        sim_top.truncate(sim_top.len() - pop_len);
+                    }} else {{
+                        let rem = pop_len - sim_top.len();
+                        sim_top.clear();
+                        base_len -= rem;
+                    }}
+                    let top_state = sim_top
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| stack[base_len - 1].state);
+                    let Some(goto_state) = goto(top_state, rn.lhs) else {{
+                        return false;
+                    }};
+                    sim_top.push(goto_state);
+                    state = goto_state;
+                }}
+                _ => return false,
+            }}
+        }}
+    }}
+
+    enum HybridResult<'src> {{
+        Done(Result<Tree<'src>, ParseError>),
         Fallback(Vec<Token>, Vec<bool>),
     }}
 
-    fn try_parse_deterministic<'src>(
+    struct LocalGlrScratch {{
+        engine: GlrEngine,
+        linear_chain: Vec<(u32, u32, u32)>,
+        saved_tail: Vec<Edge>,
+        mark_stack: Vec<u32>,
+    }}
+
+    impl LocalGlrScratch {{
+        #[cold]
+        #[inline(never)]
+        fn new() -> Box<Self> {{
+            Box::new(Self {{
+                engine: GlrEngine::new(32),
+                linear_chain: Vec::new(),
+                saved_tail: Vec::new(),
+                mark_stack: Vec::new(),
+            }})
+        }}
+    }}
+
+    enum LocalGlrStep {{
+        ResumedDet {{
+            state: u32,
+            col: u16,
+            raw: {action_ty},
+        }},
+        Accepted(u32),
+        Failed(ParseError),
+    }}
+
+    #[inline(never)]
+    fn run_local_glr<'src>(
+        source: &'src str,
+        non_trivia: &[u32],
+        len: usize,
+        builder: &mut TreeBuilder<'src>,
+        stack: &mut Vec<DetFrame>,
+        pos: &mut usize,
+        col: u16,
+        scratch: &mut LocalGlrScratch,
+    ) -> LocalGlrStep {{
+        let orig_pending_len = builder.pending_len() as u32;
+        let engine = &mut scratch.engine;
+        engine.reset_from_det_stack(stack, orig_pending_len, col);
+        let mut cur_col = col;
+        loop {{
+            engine.process_reductions(*pos, cur_col, stack, orig_pending_len);
+            if *pos >= len {{
+                if let Some(root_sppf) = engine.accepted_sppf {{
+                    if engine.any_ambiguous_family
+                        && let Some(err) = find_ambiguity(
+                            source,
+                            builder.tokens(),
+                            non_trivia,
+                            &engine.sppf,
+                            &engine.sppf_families,
+                            &engine.sppf_children,
+                            root_sppf,
+                        )
+                    {{
+                        return LocalGlrStep::Failed(err);
+                    }}
+                    materialize_root_hybrid(
+                        root_sppf,
+                        engine,
+                        builder,
+                        &mut scratch.saved_tail,
+                        &mut scratch.mark_stack,
+                    );
+                    return LocalGlrStep::Accepted(root_sppf);
+                }}
+                return LocalGlrStep::Failed(make_unexpected_error(
+                    source,
+                    builder.tokens(),
+                    non_trivia,
+                    *pos,
+                    &engine.gss,
+                    &engine.frontier,
+                ));
+            }}
+
+            engine.collect_shifts(cur_col);
+            if engine.shift_queue.is_empty() {{
+                return LocalGlrStep::Failed(make_unexpected_error(
+                    source,
+                    builder.tokens(),
+                    non_trivia,
+                    *pos,
+                    &engine.gss,
+                    &engine.frontier,
+                ));
+            }}
+
+            let tok_idx = nt_at(non_trivia, *pos);
+            let next_col = builder.token(nt_at(non_trivia, *pos + 1)).kind.as_u16();
+            engine.perform_shifts_no_seed(*pos, tok_idx);
+            *pos += 1;
+            cur_col = next_col;
+
+            if engine.frontier.len() == 1 && !engine.any_ambiguous_family {{
+                let w = engine.frontier[0];
+                let w_state = engine.gss[w as usize].state;
+                let next_raw = action_raw(w_state, cur_col);
+                let next_tag = next_raw & !ACTION_PAYLOAD_MASK;
+                let can_resume_det = next_tag == ACTION_SHIFT
+                    || next_tag == ACTION_ACCEPT
+                    || ((next_tag == ACTION_REDUCE || next_tag == ACTION_UNIT)
+                        && !col_has_multi(cur_col));
+                if can_resume_det && engine.extract_linear_chain(w, &mut scratch.linear_chain) {{
+                    collapse_linear_chain_into_det(
+                        &scratch.linear_chain,
+                        engine,
+                        builder,
+                        stack,
+                        orig_pending_len,
+                        &mut scratch.saved_tail,
+                        &mut scratch.mark_stack,
+                    );
+                    return LocalGlrStep::ResumedDet {{
+                        state: w_state,
+                        col: cur_col,
+                        raw: next_raw,
+                    }};
+                }}
+            }}
+
+            engine.seed_frontier(cur_col, stack, orig_pending_len);
+        }}
+    }}"
+    )
+    .ok();
+
+    let hybrid_conflict_locals = if has_conflicts {
+        "        let mut sim_top: Vec<u32> = Vec::new();\n        let mut local_scratch: Option<Box<LocalGlrScratch>> = None;\n"
+    } else {
+        ""
+    };
+    let hybrid_conflict_check = if has_conflicts {
+        "            let should_handoff = if tag == ACTION_MULTI {
+                true
+            } else if at_shift_boundary
+                && (tag == ACTION_REDUCE || tag == ACTION_UNIT)
+                && col_has_multi(col)
+            {
+                !dry_run_det_at_pos(&stack, col, max_streak, &mut sim_top)
+            } else {
+                false
+            };
+
+            if should_handoff {
+                if !at_shift_boundary {
+                    let (t, m) = builder.into_tokens();
+                    return HybridResult::Fallback(t, m);
+                }
+                let scratch = local_scratch.get_or_insert_with(LocalGlrScratch::new);
+                match run_local_glr(
+                    source,
+                    non_trivia,
+                    len,
+                    &mut builder,
+                    &mut stack,
+                    &mut pos,
+                    col,
+                    scratch,
+                ) {
+                    LocalGlrStep::ResumedDet {
+                        state: next_state,
+                        col: next_col,
+                        raw: next_raw,
+                    } => {
+                        state = next_state;
+                        col = next_col;
+                        raw = next_raw;
+                        reduce_streak = 0;
+                        at_shift_boundary = true;
+                        continue;
+                    }
+                    LocalGlrStep::Accepted(_) => {
+                        return HybridResult::Done(Ok(builder.finish_top()));
+                    }
+                    LocalGlrStep::Failed(err) => {
+                        return HybridResult::Done(Err(err));
+                    }
+                }
+            }\n"
+    } else {
+        ""
+    };
+
+    writeln!(
+        out,
+        "
+    fn parse_hybrid<'src>(
         source: &'src str,
         tokens: Vec<Token>,
         trivia_mask: Vec<bool>,
         non_trivia: &[u32],
-    ) -> DetResult<'src> {{
+    ) -> HybridResult<'src> {{
         let len = nt_len(&tokens, non_trivia);
-        let mut builder = if HAS_CONFLICTS {{
-            TreeBuilder::new_with_cap_and_sentinels(source, tokens, trivia_mask, 64, 1)
-        }} else {{
-            TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1)
-        }};
-        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
-        stack.push((0, 0));
+        let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
+        let mut stack: Vec<DetFrame> = Vec::with_capacity(64);
+        stack.push(DetFrame {{
+            state: 0,
+            mark: 0,
+            tok_pos: 0,
+        }});
         let mut det_marks: Vec<u32> = Vec::new();
         let mut eps_marks: Vec<u32> = Vec::new();
+{hybrid_conflict_locals}
         let mut pos = 0usize;
         let mut state = 0u32;
         let mut reduce_streak = 0usize;
+        let mut at_shift_boundary = true;
         let max_streak = PRODS.len().saturating_add(16);
         let mut col = builder.token(nt_at(non_trivia, 0)).kind.as_u16();
         let mut raw = action_raw(state, col);
@@ -1929,39 +2623,47 @@ mod glr_rt {{
         loop {{
             let tag = raw & !ACTION_PAYLOAD_MASK;
             let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
+
+{hybrid_conflict_check}
             match tag {{
                 ACTION_SHIFT => {{
                     if pos >= len {{
                         let (t, m) = builder.into_tokens();
-                        return DetResult::Fallback(t, m);
+                        return HybridResult::Fallback(t, m);
                     }}
                     let mark = builder.mark();
                     builder.push_token(nt_at(non_trivia, pos), FieldId::{none_fld});
-                    stack.push((payload, mark));
-                    state = payload;
                     pos += 1;
+                    stack.push(DetFrame {{
+                        state: payload,
+                        mark,
+                        tok_pos: pos as u32,
+                    }});
+                    state = payload;
                     reduce_streak = 0;
+                    at_shift_boundary = true;
                     col = builder.token(nt_at(non_trivia, pos)).kind.as_u16();
                     raw = action_raw(state, col);
                 }}
                 ACTION_UNIT => {{
+                    at_shift_boundary = false;
                     let slen = stack.len();
                     if slen < 2 {{
                         let (t, m) = builder.into_tokens();
-                        return DetResult::Fallback(t, m);
+                        return HybridResult::Fallback(t, m);
                     }}
-                    let base_state = stack[slen - 2].0;
+                    let base_state = stack[slen - 2].state;
                     let mut rn_id = payload;
                     loop {{
                         reduce_streak += 1;
                         if reduce_streak > max_streak {{
                             let (t, m) = builder.into_tokens();
-                            return DetResult::Fallback(t, m);
+                            return HybridResult::Fallback(t, m);
                         }}
                         let lhs = RN_REDUCTIONS[rn_id as usize].lhs;
                         let Some(goto_state) = goto(base_state, lhs) else {{
                             let (t, m) = builder.into_tokens();
-                            return DetResult::Fallback(t, m);
+                            return HybridResult::Fallback(t, m);
                         }};
                         state = goto_state;
                         raw = action_raw(state, col);
@@ -1970,13 +2672,15 @@ mod glr_rt {{
                         }}
                         rn_id = (raw & ACTION_PAYLOAD_MASK) as u32;
                     }}
-                    stack[slen - 1].0 = state;
+                    stack[slen - 1].state = state;
+                    stack[slen - 1].tok_pos = pos as u32;
                 }}
                 ACTION_REDUCE => {{
+                    at_shift_boundary = false;
                     reduce_streak += 1;
                     if reduce_streak > max_streak {{
                         let (t, m) = builder.into_tokens();
-                        return DetResult::Fallback(t, m);
+                        return HybridResult::Fallback(t, m);
                     }}
                     let rn = RN_REDUCTIONS[payload as usize];
                     let prod = PRODS[rn.prod_id as usize];
@@ -1984,27 +2688,28 @@ mod glr_rt {{
                         let slen = stack.len();
                         if slen < 2 {{
                             let (t, m) = builder.into_tokens();
-                            return DetResult::Fallback(t, m);
+                            return HybridResult::Fallback(t, m);
                         }}
                         if let Some(nk) = prod.node_kind {{
-                            builder.wrap(stack[slen - 1].1, nk);
+                            builder.wrap(stack[slen - 1].mark, nk);
                         }}
-                        let Some(goto_state) = goto(stack[slen - 2].0, rn.lhs) else {{
+                        let Some(goto_state) = goto(stack[slen - 2].state, rn.lhs) else {{
                             let (t, m) = builder.into_tokens();
-                            return DetResult::Fallback(t, m);
+                            return HybridResult::Fallback(t, m);
                         }};
-                        stack[slen - 1].0 = goto_state;
+                        stack[slen - 1].state = goto_state;
+                        stack[slen - 1].tok_pos = pos as u32;
                         state = goto_state;
                         raw = action_raw(state, col);
                     }} else {{
                         let pop_len = rn.pop_len as usize;
                         if stack.len() <= pop_len {{
                             let (t, m) = builder.into_tokens();
-                            return DetResult::Fallback(t, m);
+                            return HybridResult::Fallback(t, m);
                         }}
                         let base = stack.len() - pop_len;
                         let lhs_mark = if pop_len > 0 {{
-                            stack[base].1
+                            stack[base].mark
                         }} else {{
                             builder.mark()
                         }};
@@ -2018,12 +2723,12 @@ mod glr_rt {{
                             for &(slot_u16, field) in &SLOTS[s_start..s_end] {{
                                 let slot_i = slot_u16 as usize;
                                 let start = if slot_i < pop_len {{
-                                    stack[base + slot_i].1
+                                    stack[base + slot_i].mark
                                 }} else {{
                                     builder.pending_len() as u32
                                 }};
                                 let end = if slot_i + 1 < pop_len {{
-                                    stack[base + slot_i + 1].1
+                                    stack[base + slot_i + 1].mark
                                 }} else {{
                                     builder.pending_len() as u32
                                 }};
@@ -2035,7 +2740,7 @@ mod glr_rt {{
                         }} else {{
                             det_marks.clear();
                             for item in &stack[base..] {{
-                                det_marks.push(item.1);
+                                det_marks.push(item.mark);
                             }}
                             let t_start = rn.eps_tail_start as usize;
                             let t_end = t_start + rn.eps_tail_len as usize;
@@ -2046,22 +2751,47 @@ mod glr_rt {{
                             apply_prod_recipe(prod, lhs_mark, &det_marks, &mut builder);
                         }}
                         stack.truncate(base);
-                        let top_state = stack.last().map_or(0, |&(s, _)| s);
+                        let top_state = stack.last().map_or(0, |f| f.state);
                         let Some(goto_state) = goto(top_state, rn.lhs) else {{
                             let (t, m) = builder.into_tokens();
-                            return DetResult::Fallback(t, m);
+                            return HybridResult::Fallback(t, m);
                         }};
-                        stack.push((goto_state, lhs_mark));
+                        stack.push(DetFrame {{
+                            state: goto_state,
+                            mark: lhs_mark,
+                            tok_pos: pos as u32,
+                        }});
                         state = goto_state;
                         raw = action_raw(state, col);
                     }}
                 }}
                 ACTION_ACCEPT => {{
-                    return DetResult::Done(builder.finish_top());
+                    return HybridResult::Done(Ok(builder.finish_top()));
                 }}
                 _ => {{
+                    if at_shift_boundary {{
+                        let single_gss = [GssNode {{
+                            state,
+                            pos: pos as u32,
+                            first_edge: NONE,
+                            last_edge: NONE,
+                            edge_count: 0,
+                            cont_epoch: 0,
+                            first_cont: NONE,
+                            non_linear: false,
+                        }}];
+                        let (tokens, _) = builder.into_tokens();
+                        return HybridResult::Done(Err(make_unexpected_error(
+                            source,
+                            &tokens,
+                            non_trivia,
+                            pos,
+                            &single_gss,
+                            &[0],
+                        )));
+                    }}
                     let (t, m) = builder.into_tokens();
-                    return DetResult::Fallback(t, m);
+                    return HybridResult::Fallback(t, m);
                 }}
             }}
         }}
@@ -2074,9 +2804,9 @@ mod glr_rt {{
         non_trivia: &[u32],
     ) -> Result<Tree<'src>, ParseError> {{
         if !HAS_AMBIGUOUS_EPS {{
-            match try_parse_deterministic(source, tokens, trivia_mask, non_trivia) {{
-                DetResult::Done(tree) => return Ok(tree),
-                DetResult::Fallback(t, m) => {{
+            match parse_hybrid(source, tokens, trivia_mask, non_trivia) {{
+                HybridResult::Done(res) => return res,
+                HybridResult::Fallback(t, m) => {{
                     tokens = t;
                     trivia_mask = m;
                 }}
@@ -2087,10 +2817,10 @@ mod glr_rt {{
         let mut engine = GlrEngine::new(total_toks);
         let mut pos = 0usize;
         let mut cur_col = col_at(&tokens, non_trivia, 0);
-        engine.seed_node_all_edges(0, cur_col);
+        engine.seed_node_all_edges(0, cur_col, &[], 0);
 
         loop {{
-            engine.process_reductions(pos, cur_col);
+            engine.process_reductions(pos, cur_col, &[], 0);
             if pos >= total_toks {{
                 break;
             }}
@@ -2164,10 +2894,10 @@ mod glr_rt {{
         let mut pos = 0usize;
         let mut cur_col = col_at(&tokens, non_trivia, 0);
         let mut skipped_tokens: Vec<u32> = Vec::new();
-        engine.seed_node_all_edges(0, cur_col);
+        engine.seed_node_all_edges(0, cur_col, &[], 0);
 
         loop {{
-            engine.process_reductions(pos, cur_col);
+            engine.process_reductions(pos, cur_col, &[], 0);
             if pos >= total_toks {{
                 break;
             }}
@@ -2810,5 +3540,437 @@ fn main() {{
 "#
         );
         run_driver(dir.path(), &lc_emitted, &driver, "glr_long_heap");
+    }
+
+    #[test]
+    fn hybrid_local_gss_collapse_in_place_prefix_and_ambiguity_soundness() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Repeated det -> glr -> det collapses across many statements, PLUS left-recursive
+        //    reductions that pop & wrap pre-conflict `DetSlice`s with field tags.
+        let hybrid_grammar = r#"
+            use std.ascii.IDENT
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+
+            start program = items:stmt* ;
+            stmt = value:expr ";" ;
+            expr = lhs:expr "+" rhs:term -> Add
+                 | term                  -> Term ;
+            term = "(" params ")" "=>" body:term -> Arrow
+                 | "(" group ")"                 -> Tuple
+                 | name:IDENT                    -> Var ;
+            params = args:IDENT ("," args:IDENT)* ;
+            group = elems:expr ("," elems:expr)* ;
+        "#;
+        let (hyb_compiled, hyb_emitted) = compile_and_emit(hybrid_grammar, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &hyb_emitted, "glr_hybrid_chain");
+
+        let mut medium_input = String::new();
+        for i in 0..40 {
+            medium_input.push_str(&format!(
+                "x{i} + y{i} + (a{i}, b{i}, c{i}) => (a{i}, b{i}) + (d{i}, e{i}) + z{i};\n"
+            ));
+        }
+        let expected_med = format_sexpr(
+            &interp_parse(&hyb_compiled, &medium_input).unwrap(),
+            &hyb_compiled.hir,
+            &hyb_compiled.schema,
+        );
+        let err_shift_ref = interp_parse(&hyb_compiled, "x + ;").unwrap_err();
+        let err_glr_ref = interp_parse(&hyb_compiled, "x + (a, b =>").unwrap_err();
+
+        let mut big_input = String::new();
+        for i in 0..300 {
+            big_input.push_str(&format!("(a{i}, b{i}, c{i}) => a{i}; (d{i}, e{i});\n"));
+        }
+
+        let driver1 = format!(
+            r#"
+fn main() {{
+    let p = parse({medium_input:?}).expect("40 mixed det/glr statements parse");
+    assert_eq!(p.tree().format_sexpr(), {expected_med:?});
+
+    let t0 = std::time::Instant::now();
+    let p_big = parse({big_input:?}).expect("600 alternating statements parse");
+    assert!(t0.elapsed().as_secs_f64() < 2.0, "hybrid GLR should scale linearly");
+    assert_eq!(p_big.root().items().count(), 600);
+
+    let e1 = parse("x + ;").unwrap_err();
+    assert_eq!(e1.code, {c1:?});
+    assert_eq!((e1.start, e1.end), ({s1}, {e1_end}));
+    assert_eq!(e1.expected.iter().map(String::as_str).collect::<Vec<_>>(), {exp1:?});
+    assert_eq!(e1.rules.iter().map(String::as_str).collect::<Vec<_>>(), {r1:?});
+
+    let e2 = parse("x + (a, b =>").unwrap_err();
+    assert_eq!(e2.code, {c2:?});
+    assert_eq!((e2.start, e2.end), ({s2}, {e2_end}));
+    assert_eq!(e2.expected.iter().map(String::as_str).collect::<Vec<_>>(), {exp2:?});
+    assert_eq!(e2.rules.iter().map(String::as_str).collect::<Vec<_>>(), {r2:?});
+}}
+"#,
+            c1 = err_shift_ref.code,
+            s1 = err_shift_ref.start,
+            e1_end = err_shift_ref.end,
+            exp1 = err_shift_ref.expected,
+            r1 = err_shift_ref.rules,
+            c2 = err_glr_ref.code,
+            s2 = err_glr_ref.start,
+            e2_end = err_glr_ref.end,
+            exp2 = err_glr_ref.expected,
+            r2 = err_glr_ref.rules,
+        );
+        run_driver(dir.path(), &hyb_emitted, &driver1, "glr_hybrid_chain");
+
+        // 2. Live ambiguity after deterministic prefix followed by deterministic suffix:
+        //    must NOT drop ambiguity when frontier collapses to 1 after `;`!
+        let mid_ambig = r#"
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+
+            start doc = ("ok" ";")* mid:ambig ";" ("ok" ";")* ;
+            ambig = ambig "+" ambig | "x" ;
+        "#;
+        let (ma_compiled, ma_emitted) = compile_and_emit(mid_ambig, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &ma_emitted, "glr_mid_ambig");
+        let ma_input = "ok; ok; x + x + x; ok; ok;";
+        let ma_err = interp_parse(&ma_compiled, ma_input).unwrap_err();
+        assert_eq!(ma_err.code, "E_PARSE_AMBIGUOUS");
+        run_driver(
+            dir.path(),
+            &ma_emitted,
+            &format!(
+                r#"
+fn main() {{
+    let ok = parse("ok; x + x; ok;").expect("single + is unambiguous");
+    assert!(ok.tree().format_sexpr().contains("Ambig"));
+    let err = parse({ma_input:?}).unwrap_err();
+    assert_eq!(err.code, {mc:?});
+    assert_eq!((err.start, err.end), ({ms}, {me}));
+    assert_eq!(err.rules.iter().map(String::as_str).collect::<Vec<_>>(), {mr:?});
+}}
+"#,
+                mc = ma_err.code,
+                ms = ma_err.start,
+                me = ma_err.end,
+                mr = ma_err.rules,
+            ),
+            "glr_mid_ambig",
+        );
+
+        // 3. Dead-branch ambiguity (`any_ambiguous_family == true` on pruned branch, unambiguous root):
+        //    must verify ambiguity cleanly without consuming `builder` and materialize `root_sppf`.
+        let dead_ambig = r#"
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+
+            start doc = ("p" ";")* body:choice ;
+            choice = a "1" -> Amb | b "2" -> Clean ;
+            a = a "+" a | "x" ;
+            b = "x" "+" "x" "+" "x" ;
+        "#;
+        let (da_compiled, da_emitted) = compile_and_emit(dead_ambig, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &da_emitted, "glr_dead_ambig");
+        let da_clean_input = "p; p; x + x + x 2";
+        let da_clean_sexpr = format_sexpr(
+            &interp_parse(&da_compiled, da_clean_input).unwrap(),
+            &da_compiled.hir,
+            &da_compiled.schema,
+        );
+        let da_amb_err = interp_parse(&da_compiled, "p; p; x + x + x 1").unwrap_err();
+        assert_eq!(da_amb_err.code, "E_PARSE_AMBIGUOUS");
+        run_driver(
+            dir.path(),
+            &da_emitted,
+            &format!(
+                r#"
+fn main() {{
+    let ok = parse({da_clean_input:?}).expect("dead-branch ambiguity must still accept");
+    assert_eq!(ok.tree().format_sexpr(), {da_clean_sexpr:?});
+    let err = parse("p; p; x + x + x 1").unwrap_err();
+    assert_eq!(err.code, "E_PARSE_AMBIGUOUS");
+    assert_eq!((err.start, err.end), ({ds}, {de}));
+}}
+"#,
+                ds = da_amb_err.start,
+                de = da_amb_err.end,
+            ),
+            "glr_dead_ambig",
+        );
+
+        // 4. Deterministic prefix followed by reduction-chain-into-unit-cycle conflict at EOF:
+        //    dry-run must hand off at the shift boundary BEFORE reducing `b -> "x"` so `cur_nt_table`
+        //    detects the `a <-> b` cycle and reports exact `E_PARSE_AMBIGUOUS`.
+        let pre_cycle = r#"
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+
+            start doc = "k" a ;
+            a = b ;
+            b = a | "x" ;
+        "#;
+        let (pc_compiled, pc_emitted) = compile_and_emit(pre_cycle, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &pc_emitted, "glr_pre_cycle");
+        let pc_err = interp_parse(&pc_compiled, "k x").unwrap_err();
+        assert_eq!(pc_err.code, "E_PARSE_AMBIGUOUS");
+        run_driver(
+            dir.path(),
+            &pc_emitted,
+            &format!(
+                r#"
+fn main() {{
+    let err = parse("k x").unwrap_err();
+    assert_eq!(err.code, "E_PARSE_AMBIGUOUS");
+    assert_eq!((err.start, err.end), ({ps}, {pe}));
+    assert_eq!(err.rules.iter().map(String::as_str).collect::<Vec<_>>(), {pr:?});
+}}
+"#,
+                ps = pc_err.start,
+                pe = pc_err.end,
+                pr = pc_err.rules,
+            ),
+            "glr_pre_cycle",
+        );
+
+        // 5. Deep right-recursive grammar with repeated local reduce/reduce conflicts:
+        //    lazy-base GSS anchor must keep total work O(N) instead of O(N^2) and match
+        //    interpret::glr CST identically.
+        let deep_rrec = r#"
+            start s = item s "!" | "z" ;
+            item = first "b" "c" | second "b" "d" ;
+            first = "a" ;
+            second = "a" ;
+        "#;
+        let (dr_compiled, dr_emitted) = compile_and_emit(deep_rrec, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &dr_emitted, "glr_deep_rrec");
+        let small_n = 15usize;
+        let small_in = format!("{}z{}", "abc".repeat(small_n), "!".repeat(small_n));
+        let small_sexpr = format_sexpr(
+            &interp_parse(&dr_compiled, &small_in).unwrap(),
+            &dr_compiled.hir,
+            &dr_compiled.schema,
+        );
+        let deep_n = 2000usize;
+        let deep_in = format!("{}z{}", "abc".repeat(deep_n), "!".repeat(deep_n));
+        // Instrument `pull_det_frame` and `extract_linear_chain` in a test-only copy to prove
+        // strictly linear promotion and extraction work independent of CPU speed.
+        let dr_inst = dr_emitted
+            .replacen(
+                "fn pull_det_frame(&mut self, det_stack: &[DetFrame], orig_pending_len: u32) {",
+                "fn pull_det_frame(&mut self, det_stack: &[DetFrame], orig_pending_len: u32) {\n            crate::PULL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);",
+                1,
+            )
+            .replacen(
+                "while cur != stop_at {",
+                "while cur != stop_at {\n                crate::EXTRACT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);",
+                1,
+            );
+        assert!(dr_inst.contains("PULL_COUNT") && dr_inst.contains("EXTRACT_STEPS"));
+        run_driver(
+            dir.path(),
+            &dr_inst,
+            &format!(
+                r#"
+static PULL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EXTRACT_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn main() {{
+    let p = parse({small_in:?}).expect("small right-recursive parses");
+    assert_eq!(p.tree().format_sexpr(), {small_sexpr:?});
+    PULL_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    EXTRACT_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let big = parse({deep_in:?}).expect("deep right-recursive parses");
+    let pulls = PULL_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let steps = EXTRACT_STEPS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        pulls <= {deep_n} * 4,
+        "expected linear lazy pulls for n={deep_n}, got {{pulls}}"
+    );
+    assert!(
+        steps <= {deep_n} * 8,
+        "expected linear chain extraction steps for n={deep_n}, got {{steps}}"
+    );
+    assert!(big.tree().format_sexpr().contains("First"));
+}}
+"#
+            ),
+            "glr_deep_rrec",
+        );
+
+        // 6. Dead-branch deep lazy pull + surviving shallow collapse + later deterministic use
+        //    of preserved stack prefix: at lookahead `"y"`, `tail` pops 2 frames while `deep` pops
+        //    4 frames (pulling `det_base_len` down to `"m"`), then `"1"` kills `deep` while `"2"`
+        //    kills `tail`, exercising asymmetric `det_pending_base` + `in_place_end` collapse.
+        let asym_pull = r#"
+            use std.ws.WHITESPACE
+            skip WHITESPACE
+
+            start doc = "k" "m" inner "!" ;
+            inner = "p" "q" tail "y" "1" -> One
+                  | deep "y" "2"         -> Two ;
+            deep = "p" "q" "a" "x" ;
+            tail = "a" "x" ;
+        "#;
+        let (ap_compiled, ap_emitted) = compile_and_emit(asym_pull, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &ap_emitted, "glr_asym_pull");
+        let ap_one = format_sexpr(
+            &interp_parse(&ap_compiled, "k m p q a x y 1 !").unwrap(),
+            &ap_compiled.hir,
+            &ap_compiled.schema,
+        );
+        let ap_two = format_sexpr(
+            &interp_parse(&ap_compiled, "k m p q a x y 2 !").unwrap(),
+            &ap_compiled.hir,
+            &ap_compiled.schema,
+        );
+        run_driver(
+            dir.path(),
+            &ap_emitted,
+            &format!(
+                r#"
+fn main() {{
+    assert_eq!(parse("k m p q a x y 1 !").unwrap().tree().format_sexpr(), {ap_one:?});
+    assert_eq!(parse("k m p q a x y 2 !").unwrap().tree().format_sexpr(), {ap_two:?});
+}}
+"#
+            ),
+            "glr_asym_pull",
+        );
+
+        // 7. Growing single-predecessor GSS suffix above a merged 2-edge branch node:
+        //    permanent `non_linear` memoization prevents O(N^2) failed `extract_linear_chain`
+        //    walks while still allowing clean collapse once the branch resolves at `"c"` / `"d"`.
+        let merged_suffix = r#"
+            start s = f "b" tail "c" | g "b" tail "d" ;
+            f = "a" ;
+            g = "a" ;
+            tail = "x" tail "!" | "z" ;
+        "#;
+        let (ms_compiled, ms_emitted) = compile_and_emit(merged_suffix, EngineKind::Glr);
+        assert!(ms_emitted.contains("non_linear"));
+        rustc_check_lib_and_empty_bin(dir.path(), &ms_emitted, "glr_merged_suffix");
+        let ms_s1 = format!("ab{}z{}c", "x".repeat(8), "!".repeat(8));
+        let ms_s2 = format!("ab{}z{}d", "x".repeat(8), "!".repeat(8));
+        let ms_exp1 = format_sexpr(
+            &interp_parse(&ms_compiled, &ms_s1).unwrap(),
+            &ms_compiled.hir,
+            &ms_compiled.schema,
+        );
+        let ms_exp2 = format_sexpr(
+            &interp_parse(&ms_compiled, &ms_s2).unwrap(),
+            &ms_compiled.hir,
+            &ms_compiled.schema,
+        );
+        let ms_small_n = 500usize;
+        let ms_small = format!("ab{}z{}c", "x".repeat(ms_small_n), "!".repeat(ms_small_n));
+        let ms_n = 3000usize;
+        let ms_big = format!("ab{}z{}c", "x".repeat(ms_n), "!".repeat(ms_n));
+        // Instrument traversal & marking visits in a test-only copy to prove O(|GSS|)
+        // amortized work independent of CPU speed (quadratic would exceed 4.5M visits).
+        let ms_inst = ms_emitted
+            .replacen(
+                "while cur != stop_at {",
+                "while cur != stop_at {\n                crate::VISIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);",
+                1,
+            )
+            .replacen(
+                "for _ in 0..out.len() {",
+                "for _ in 0..out.len() {\n                        crate::VISIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);",
+                1,
+            );
+        assert_eq!(ms_inst.matches("VISIT_COUNT").count(), 2);
+        run_driver(
+            dir.path(),
+            &ms_inst,
+            &format!(
+                r#"
+static VISIT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn main() {{
+    assert_eq!(parse({ms_s1:?}).unwrap().tree().format_sexpr(), {ms_exp1:?});
+    assert_eq!(parse({ms_s2:?}).unwrap().tree().format_sexpr(), {ms_exp2:?});
+    VISIT_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let _ = parse({ms_small:?}).expect("medium merged suffix parses");
+    let visits_small = VISIT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    VISIT_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let big = parse({ms_big:?}).expect("deep merged suffix parses");
+    let visits = VISIT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        visits <= {ms_n} * 9,
+        "expected linear non_linear-cached extraction visits for n={ms_n}, got {{visits}}"
+    );
+    assert!(
+        visits <= visits_small * 7,
+        "expected 6x input to scale linearly (small={{visits_small}}, big={{visits}})"
+    );
+    assert!(big.tree().format_sexpr().contains("F"));
+}}
+"#
+            ),
+            "glr_merged_suffix",
+        );
+
+        // 8. Zero-pop shift/reduce anchor conflict AND empty deterministic slice across conflict.
+        let zpop_anchor = r#"
+            start s = "k" choice "!" ;
+            choice = a "x" "1" | "x" "2" ;
+            a = () ;
+        "#;
+        let (zp_compiled, zp_emitted) = compile_and_emit(zpop_anchor, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &zp_emitted, "glr_zpop_anchor");
+        let zp_1 = format_sexpr(
+            &interp_parse(&zp_compiled, "kx1!").unwrap(),
+            &zp_compiled.hir,
+            &zp_compiled.schema,
+        );
+        let zp_2 = format_sexpr(
+            &interp_parse(&zp_compiled, "kx2!").unwrap(),
+            &zp_compiled.hir,
+            &zp_compiled.schema,
+        );
+        run_driver(
+            dir.path(),
+            &zp_emitted,
+            &format!(
+                r#"
+fn main() {{
+    assert_eq!(parse("kx1!").unwrap().tree().format_sexpr(), {zp_1:?});
+    assert_eq!(parse("kx2!").unwrap().tree().format_sexpr(), {zp_2:?});
+}}
+"#
+            ),
+            "glr_zpop_anchor",
+        );
+
+        let empty_slice = r#"
+            start s = "k" opt body "!" ;
+            opt = () ;
+            body = first "b" "c" | second "b" "d" ;
+            first = "a" ;
+            second = "a" ;
+        "#;
+        let (es_compiled, es_emitted) = compile_and_emit(empty_slice, EngineKind::Glr);
+        rustc_check_lib_and_empty_bin(dir.path(), &es_emitted, "glr_empty_slice");
+        let es_1 = format_sexpr(
+            &interp_parse(&es_compiled, "kabc!").unwrap(),
+            &es_compiled.hir,
+            &es_compiled.schema,
+        );
+        let es_2 = format_sexpr(
+            &interp_parse(&es_compiled, "kabd!").unwrap(),
+            &es_compiled.hir,
+            &es_compiled.schema,
+        );
+        run_driver(
+            dir.path(),
+            &es_emitted,
+            &format!(
+                r#"
+fn main() {{
+    assert_eq!(parse("kabc!").unwrap().tree().format_sexpr(), {es_1:?});
+    assert_eq!(parse("kabd!").unwrap().tree().format_sexpr(), {es_2:?});
+}}
+"#
+            ),
+            "glr_empty_slice",
+        );
     }
 }
