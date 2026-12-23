@@ -9,7 +9,7 @@ JSX_FRAG_OPEN  = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> push(JS
 JSX_OPEN_LT    = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> keep(1) push(JSX_OPEN_TAG)
 
 mode DIV_OK : DEFAULT {
-    NL             = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/ -> goto(DIV_OK_NL)
+    NL             = /\r\n|\r|\n|\u{2028}|\u{2029}/ -> goto(DIV_OK_NL)
     TSX_GENERIC_LT = /<[ \t\r\n]*[\p{ID_Start}$_][\p{ID_Continue}$]*[ \t\r\n]*(?:,|extends[ \t\r\n]|=|>[ \t\r\n]*\()/ -> as LT keep(1) goto(DEFAULT)
     JSX_FRAG_OPEN  = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> as LT keep(1) goto(DEFAULT)
     JSX_OPEN_LT    = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> as LT keep(1) goto(DEFAULT)
@@ -72,23 +72,27 @@ mode DIV_OK : DEFAULT {
     KW_ELSE        = "else" -> goto(DEFAULT)
     KW_DO          = "do" -> goto(DEFAULT)
     KW_EXTENDS     = "extends" -> goto(DEFAULT)
+    KW_IF          = "if" -> goto(EXPECT_HEADER_LPAREN_TOP)
+    KW_WHILE       = "while" -> goto(EXPECT_HEADER_LPAREN_TOP)
+    KW_FOR         = "for" -> goto(EXPECT_HEADER_LPAREN_TOP)
+    KW_WITH        = "with" -> goto(EXPECT_HEADER_LPAREN_TOP)
 }
 
 // After a newline in `DIV_OK`, division `/` remains disabled as regex (supporting
 // multiline `a\n / b`), while `<Tag` / `<>` re-enter JSX so ASI-separated JSX statements work.
 mode DIV_OK_NL : DIV_OK {
-    NL            = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    NL            = /\r\n|\r|\n|\u{2028}|\u{2029}/
     JSX_FRAG_OPEN = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> push(JSX_CHILDREN)
     JSX_OPEN_LT   = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> keep(1) push(JSX_OPEN_TAG)
 }
 
 mode JSX_OPEN_TAG {
     eof error
-    skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+    skip /[ \t\x0b\x0c\u{0085}\u{FEFF}\p{Zs}]+/
     skip /\/\/[^\r\n\u{2028}\u{2029}]*/
     skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
     skip "/*" -> push(BLOCK_COMMENT)
-    NL             = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    NL             = /\r\n|\r|\n|\u{2028}|\u{2029}/
     JSX_SELF_CLOSE = "/>" -> pop
     JSX_TAG_GT     = ">" -> goto(JSX_CHILDREN)
     JSX_TYPE_LT    = "<" -> push(JSX_TYPE_ARGS)
@@ -114,8 +118,8 @@ mode JSX_TYPE_ARGS : DEFAULT {
     SLASH          = "/"
     BIGINT_LIT     = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/
     NUM_LIT        = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/
-    STR_DQ         = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/
-    STR_SQ         = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/
+    STR_DQ         = /"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/
+    STR_SQ         = /'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'/
     PRIVATE_IDENT  = /#{ID_START}{ID_CONT}*/
     IDENT          = /{ID_START}{ID_CONT}*/
     RPAREN         = ")"
@@ -146,11 +150,11 @@ mode JSX_CHILDREN {
 
 mode JSX_CLOSE_TAG {
     eof error
-    skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+    skip /[ \t\x0b\x0c\u{0085}\u{FEFF}\p{Zs}]+/
     skip /\/\/[^\r\n\u{2028}\u{2029}]*/
     skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
     skip "/*" -> push(BLOCK_COMMENT)
-    NL         = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    NL         = /\r\n|\r|\n|\u{2028}|\u{2029}/
     JSX_TAG_GT = ">" -> pop
     DOT        = "."
     COLON      = ":"

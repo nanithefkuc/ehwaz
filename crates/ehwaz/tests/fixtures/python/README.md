@@ -19,25 +19,30 @@ This directory contains an Ehwaz v2 **Packrat + Pratt + Modal Off-Side Indentati
   - **PEP 758** unparenthesized multi-exception clauses (`except A, B:` and `except* A, B:`).
   - Exact Python operator precedence (`-2 ** -3 == -(2 ** (-3))` + Pratt tiers for all 6 binary arithmetic/bitwise levels), walrus `:=`, decorators, positional-only `/` & keyword-only `*` parameters, comprehensions/generators, `async`/`await`/`yield from`, soft keywords (`match`, `case`, `type`, `_`), and strict CPython assignment/`del` target validation (`t_primary`).
 
-## Verification Against Python 3.14 (`ast.parse` / `ast.dump`)
+## Verification Against Python 3.14 (`ast.parse` / `ast.dump` & Deep AST Parity)
 
 Verified with the generated Rust Packrat parser (`ehwaz generate crates/ehwaz/tests/fixtures/python/python.ehwaz --engine packrat`, compiled with `rustc --edition 2024 -O -D warnings`) against local **`python3 3.14.10`** (`ast.parse` + `ast.dump`) across three corpora:
 
-| Corpus | Files / Snippets (Size) | Agreement vs. `python3 3.14.10` | Recall on `ast.parse`-Valid | Throughput (Ehwaz vs. CPython `ast.parse+dump`) |
-|---|---|---|---|---|
-| Local `/usr/lib/python3.14` (full Python 3.14 stdlib + site-packages) | 9,908 (118.57 MB) | **9,908 / 9,908 (100.00%)** (`both_ok=9,908`, `err=0`) | **9,908 / 9,908 (100.00%)** | **23.6 MB/s** (`5.03s`) vs. `3.8 MB/s` (`31.42s`) (**6.2× faster**) |
-| CPython `3.14` (`0764d85`) `Lib/test` | 1,157 (23.90 MB) | **1,155 / 1,157 (99.83%)** (`both_ok=1,154`, `both_err=1`) | **1,154 / 1,154 (100.00%)** | **18.1 MB/s** (`1.32s`) vs. `2.9 MB/s` (`8.18s`) (**6.2× faster**) |
-| Extracted `Lib/test` positive + negative syntax snippets (`test_syntax`, `test_grammar`, `test_fstring`, `test_tstring`, `test_type_params`, `test_except_star`, `test_named_expressions`) | 269 (`103` valid + `166` invalid) | **266 / 269 (98.88%)** (`both_ok=102`, `both_err=164`) | **102 / 103 (99.03%)** | `<0.01s` |
+| Corpus | Total | TP (`both_ok`) | TN (`both_err`) | FR | FA | Recall | Specificity | Agreement | Deep AST Match |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local `/usr/lib/python3.14` (full stdlib + site-packages, 118.57 MB) | 9,908 | 9,908 | 0 | 0 | 0 | **100.00%** | — | **100.00%** | **9,908 / 9,908 (100.00%)** |
+| CPython `3.14` (`0764d85`) `Lib/test` (23.90 MB) | 1,157 | 1,154 | 1 | 0 | 2 | **100.00%** | 33.33% | **99.83%** | **1,151 / 1,154 (99.74%)** |
+| Extracted `Lib/test` syntax snippets (`test_syntax`, `test_grammar`, `test_fstring`, `test_tstring`, `test_type_params`, `test_except_star`, `test_named_expressions`) | 269 | 102 | 164 | 1 | 2 | **99.03%** | **98.80%** | **98.88%** | **102 / 102 (100.00%)** |
+| **Combined** | **11,334** | **11,164** | **165** | **1** | **4** | **99.99%** | **97.63%** | **99.96%** | **11,161 / 11,164 (99.97%)** |
 
-*(1 non-UTF-8 legacy encoding fixture `tokenizedata/bad_coding.py` in `Lib/test` that cannot be decoded to UTF-8 by `tokenize.open` is excluded before parsing.)*
+- **Throughput**: stdlib `23.6 MB/s` (`5.03s` vs. `31.42s`, **6.2× faster** than CPython `ast.parse+dump`); `Lib/test` `18.1 MB/s` (`1.32s` vs. `8.18s`, **6.2× faster**).
+- **CST-to-AST Structural Parity** (`175.4 MB` canonical S-expression output, all statements and recursive expressions incl. `Pow` right-assoc = 60,053, `MatMult` = 1,451, `Call` = 1,371,713, `Attr` = 1,356,541, `JoinedStr` = 20,112, `TemplateStr` = 73): **0 genuine grammar precedence, associativity, or off-side indentation bugs**.
+  - Normalizations: transparent `Group` paren unwrap, `BoolOp` flattening (`a and b and c`), `SimpleStmts` / `block` unwrapping, `elif` kept as nested `If` in `orelse`, docstrings retained, adjacent string/f-string/t-string literal chunk merging, starred subscript `Tuple(Starred)` wrap, literal values abstracted to kind only (`Int|Float|Complex|Str|Bytes|Bool|None|Ellipsis`). Omitted: `type_params`, parameter names/annotations/defaults, class kwargs, match `pattern` ASTs, string text contents.
+  - All 3 remaining AST mismatches (all in `Lib/test`): 2 Unicode NFKC identifier normalizations (`test_traceback.py` `ｗｉｄｔｈ` -> `width`, `test_unicode_identifiers.py` `µ` -> `μ`) and 1 triple-quoted f-string `\\\n` empty-chunk escape (`test_json/test_tool.py`).
+- *(1 non-UTF-8 legacy encoding fixture `tokenizedata/bad_coding.py` in `Lib/test` that cannot be decoded to UTF-8 by `tokenize.open` is excluded before parsing.)*
 
 ## Known Boundaries
 
 Every divergence across all **11,334** files/snippets is explicitly accounted for:
 
-1. **CPython `3.14` `Lib/test` (2 files `ehwaz_only_ok`)**:
+1. **CPython `3.14` `Lib/test` (`FA = 2`)**:
    - `tokenizedata/bad_coding2.py`: Tests a PEP 263 coding-cookie vs. UTF-8 BOM conflict (`invalid non-printable character U+FEFF`), which is an encoding-decoder error prior to UTF-8 lexing.
    - `test_patma.py`: Upstream `3.14` HEAD (`0764d85`) includes `case C(p, _=x, b=y):`, a post-3.14.10 fix that `python.ehwaz` accepts and `python3 3.14.10` still rejected.
-2. **Extracted `Lib/test` syntax snippets (3 of 269)**:
-   - `test_syntax.py:3349` & `test_syntax.py:3353`: The `from __future__ import barry_as_FLUFL` Easter egg (`1<>2` accepted, `1 != 2` rejected).
-   - `test_syntax.py:3128`: `"A.\u03bc\\\n"` — trailing `\` line continuation immediately followed by EOF with no following line.
+2. **Extracted `Lib/test` syntax snippets (`FR = 1`, `FA = 2`)**:
+   - `FR` (`1`): `test_syntax.py:3349` (`1<>2` under `from __future__ import barry_as_FLUFL`).
+   - `FA` (`2`): `test_syntax.py:3128` (`"A.\u03bc\\\n"` — trailing `\` line continuation immediately followed by EOF with no following line) and `test_syntax.py:3353` (`1 != 2` under `barry_as_FLUFL`).

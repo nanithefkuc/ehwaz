@@ -16,11 +16,11 @@ This fixture is a stress-test grammar for Ehwaz v2 targeting the **RNGLR over IE
 
 ## Grammar & Engine Metrics
 
-- **File**: `c.ehwaz` (101 rules, 169 terminals; width-100 formatted, zero diagnostics under `--engine glr`)
-- **IELR(1) / RNGLR table**: `1,084` states, `1,142` conflict ranges, hybrid deterministic fast-path collapse with iterative heap-stack SPPF materialization
-- **Compile time**: `~0.03s` (`ehwaz check --engine glr`), `~1.59s` (`rustc --release` under `#![deny(warnings)]`)
+- **File**: `c.ehwaz` (`101` rules, `164` terminals; width-100 formatted, zero diagnostics under `--engine glr`)
+- **IELR(1) / RNGLR table**: `1,074` states, hybrid deterministic fast-path collapse with iterative heap-stack SPPF materialization
+- **Compile time**: `~0.03s` (`ehwaz check --engine glr`), `~1.15s` (`rustc --release` under `#![deny(warnings)]`)
 
-## Oracle Verification
+## Oracle Verification & Deep AST Parity
 
 Verified against **Clang 23.1.7** (`-E -std=gnu23`, `-fsyntax-only -std=gnu23`, and `-Xclang -ast-dump=json`) and **GCC 16.2.1** (`-fsyntax-only -std=gnu17 -fpermissive` / `-std=gnu23`) across three external corpora:
 
@@ -28,17 +28,21 @@ Verified against **Clang 23.1.7** (`-E -std=gnu23`, `-fsyntax-only -std=gnu23`, 
 2. **GCC C Torture — Compile** (`gcc` commit `7a1ed45`, `gcc/testsuite/gcc.c-torture/compile`): 2,014 preprocessed files (`36.30 MB`).
 3. **GCC C Torture — Execute** (`gcc` commit `7a1ed45`, `gcc/testsuite/gcc.c-torture/execute`): 1,922 preprocessed files (`10.03 MB`).
 
-| Corpus | Oracle | Files | Size | Oracle-Valid Recall | Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `clang/test/Parser` | Clang 23.1.7 (`-std=gnu23`) | 116 | 0.09 MB | **34 / 34 (100.00%)** | 31.35 MB/s (`0.003s`) |
-| `gcc.c-torture/compile` | Clang 23.1.7 (`-std=gnu23`) | 2,014 | 36.30 MB | **1,524 / 1,524 (100.00%)** | 28.35 MB/s (`1.280s`) |
-| `gcc.c-torture/execute` | Clang 23.1.7 (`-std=gnu23`) | 1,922 | 10.03 MB | **1,701 / 1,701 (100.00%)** | 13.62 MB/s (`0.737s`) |
-| **Combined (Clang-valid)** | **Clang 23.1.7** | **4,052** | **46.42 MB** | **3,259 / 3,259 (100.00%)** | **23.0 MB/s (`2.02s`)** |
-| `gcc.c-torture/compile` | GCC 16.2.1 (`gnu17`/`gnu23`) | 2,014 | 36.30 MB | **1,988 / 1,992 (99.80%)** | 26.85 MB/s (`1.352s`) |
-| `gcc.c-torture/execute` | GCC 16.2.1 (`gnu17`/`gnu23`) | 1,922 | 10.03 MB | **1,848 / 1,848 (100.00%)** | 13.07 MB/s (`0.768s`) |
+| Corpus | Oracle | Total | TP | TN | FR | FA | Recall | Specificity | Agreement | Strict AST Match | Excl. Typedef-Only |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `clang/test/Parser` | Clang 23.1.7 | 116 | 34 | 54 | 0 | 28 | **100.00%** | 65.85% | 75.86% | **31 / 34 (91.18%)** | **31 / 34 (91.18%)** |
+| `gcc.c-torture/compile` | Clang 23.1.7 | 2,014 | 1,524 | 6 | 0 | 484 | **100.00%** | 1.22% | 75.97% | **1,428 / 1,523 (93.76%)** | **1,463 / 1,523 (96.06%)** |
+| `gcc.c-torture/execute` | Clang 23.1.7 | 1,922 | 1,701 | 0 | 0 | 221 | **100.00%** | 0.00% | 88.50% | **1,528 / 1,701 (89.83%)** | **1,674 / 1,701 (98.41%)** |
+| **Combined (Clang)** | **Clang 23.1.7** | **4,052** | **3,259** | **60** | **0** | **733** | **100.00%** | **7.57%** | **81.91%** | **2,987 / 3,258 (91.68%)** | **3,168 / 3,258 (97.24%)** |
+| `gcc.c-torture/compile` | GCC 16.2.1 | 2,014 | 1,988 | 2 | 4 | 20 | **99.80%** | 9.09% | 98.81% | — | — |
+| `gcc.c-torture/execute` | GCC 16.2.1 | 1,922 | 1,848 | 0 | 0 | 74 | **100.00%** | 0.00% | 96.15% | — | — |
 
-- **Zero `E_PARSE_AMBIGUOUS` errors** across all 4,052 files.
-- **Clang `-Xclang -ast-dump=json` structural parity**: **10 / 10** passed on canonical disambiguation, C23, and GNU extension cases (verifying outer-`IfOnly` / inner-`IfElse` dangling else, `VarDecl` vs. `CallExpr` on `T *p;` / `free(*p);` / `T (*fp)(int);`, `BinaryOperator` vs. `CStyleCastExpr` on `(a) - b`, `(a) + (b) - 1`, `(int) -b + (T) b + *(T *) p`, and `(a)(b)`).
+- **Zero `E_PARSE_AMBIGUOUS` errors** across all 4,052 files (`30.4–30.9 MB/s` on `clang/test/Parser` & `compile`).
+- **Corpus-wide Clang `-Xclang -ast-dump=json` structural parity** (`3,258 / 3,259` compared; 1 timeout `limits-caselabels.c >5s`; `3,066,957` total nodes compared, `632,391` in exact-match files):
+  - **0 genuine `c.ehwaz` grammar, keyword, precedence, associativity, or dangling-else bugs** (after removing hardcoded `_Float32`/`_Float64`/`_Float128`/`_Float32x`/`_Float64x` keywords that collided with glibc `typedef __float128 _Float128;` and moving `__extension__ cast_expr` to `unary_expr` for `extension.c`).
+  - **`181` documented context-free typedef disambiguation differences**: `86` `sizeof(ident)`, `82` `(T)(x)` call vs. cast, `6` `(T) op x` bin vs. cast, `4` typedef-fn-type var vs. func, `2` `alignof(ident)`, `1` `*(B *)&a`.
+  - **`90` Clang semantic/desugaring differences**: `50` context-sensitive forward `RecordDecl`/`EnumDecl`, `25` semantic `InitListExpr` (brace elision / designator reordering / GNU range expansion), `7` `__sync_*` byte-width renaming, `3` C23 `true`/`false`, `1` inline tag hoisted from `sizeof`/cast (`920928-4.c`), `1` `AtomicExpr` arg order, `1` `__transparent_union__` implicit compound lit, `1` `__builtin_convertvector` type arg, `1` `pr110386-2.c` (`a_typedef_call_vs_cast` on `__v2di`/`__m64`).
+  - *(Normalizations: skip implicit Clang builtins / `EmptyDecl` / `FileScopeAsmDecl` / attrs; unwrap `ImplicitCastExpr`/`ParenExpr`/`ConstantExpr`/`FullExpr`/`ExprWithCleanups`/`MaterializeTemporaryExpr`/`__extension__`/anon-record `MemberExpr`; unwrap `DeclStmt`; flatten compound labels/cases and drop C23 trailing-label `NullStmt`; wrap expr stmts; skip `ImplicitValueInitExpr`; normalize `a ?: b`, `PredefinedExpr`, `AtomicExpr`, `__real`/`__imag`, `alignof`/`__alignof__`.)*
 
 ## Documented Syntactic vs. Semantic Boundaries
 

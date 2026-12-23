@@ -2079,6 +2079,19 @@ fn control_flow(opt: Option<i32>, c: bool) -> i32 {
 "#,
         // Empty shebang vs multiline inner attribute, extern C-variadic, impl qpath
         "#!\nfn empty_shebang() {}\nimpl <*const u8>::Assoc {}\nimpl <A as B>::C {}\ntype Variadic = unsafe extern \"C\" fn(_: *const u8, _: ...) -> i32;\n",
+        // Regression checks from AST parity: deref-assign, range/add/sub precedence, dyn Fn() cast, block semi, raw str #
+        r###"fn ast_parity_regressions(target: &mut i32, a: i32, b: i32, c: i32, len: usize) {
+    *target = a.to_owned();
+    let r = 1 + 2..3 + 4;
+    let d = a - b + c;
+    let raw_dyn = &mut (|| ()) as &mut dyn Fn() as *mut dyn Fn();
+    unsafe { foo() };
+    for _ in 0..len - a as usize {}
+    m1!(r#"abc"##);
+    m2!(r#"abc"#);
+    let _ = (r, d, raw_dyn);
+}
+"###,
     ];
 
     let invalid_samples = [
@@ -2213,6 +2226,21 @@ export default class Service<const in out T = unknown> {
 }
 export const enum Flag { A = 1 << 0, B = 1 << 1 }
 "#,
+        // Regression checks from TS 6.0 FR audit & AST parity
+        "const ls = \"a\u{2028}b\";\n\
+         const tpl = `${source}`;\n\
+         @x! class Decorated {}\n\
+         const ImplCls = class implements Foo {};\n\
+         const isObj = Box<number> instanceof Object;\n\
+         const optInst = a<b>?.();\n\
+         do {;} while (false) false\n\
+         if (a) /re/.test(s);\n\
+         const condArrow = x ? y => ({ y }) : z => ({ z });\n\
+         type X<T> = T extends (infer U extends number ? 1 : 0) ? 1 : 0;\n\
+         const nn = new new Foo()();\n\
+         const noArgs = new SS<number>;\n\
+         const arrs = [[], [a,], [a,,]];\n\
+         function nel() { return\u{0085}0; }\n",
     ];
 
     let ts_invalid = [
@@ -2221,6 +2249,10 @@ export const enum Flag { A = 1 << 0, B = 1 << 1 }
         "let x = /* unclosed comment",
         "type Bad = I<>;",
         "const f = (a: number = 1) => ;",
+        "super;",
+        "super<T>();",
+        "for await (let x in y) {}",
+        "a?.b<c>.d;",
     ];
 
     let mut ts_expected = Vec::new();
@@ -2880,6 +2912,15 @@ done:
     return y + (int)r;
 }
 "#,
+        // 4. Regression checks from C AST parity: _Float128 typedef and __extension__ assign LHS
+        r#"
+typedef __float128 _Float128;
+_Float128 f128_v;
+void ext_assign(void) {
+    int j;
+    __extension__ j = 10LL;
+}
+"#,
     ];
 
     let mut expected_sexprs = Vec::new();
@@ -2913,6 +2954,13 @@ done:
         expected_sexprs[0].matches("(CastExprCast").count(),
         3,
         "only the 3 unambiguous casts `(int) -b`, `(T) b`, `(T *) p` must parse as Cast"
+    );
+    assert!(
+        expected_sexprs[3].contains("(UnlabeledStmt (ExprStmt")
+            && expected_sexprs[3].contains("(UnaryExprExtCast \"__extension__\"")
+            && !expected_sexprs[3].contains("BlockImplicitDecl"),
+        "`__extension__ j = 10LL;` must parse as ExprStmt(UnaryExprExtCast), not implicit-int decl: {}",
+        expected_sexprs[3]
     );
 
     let invalid_samples = [
@@ -3056,6 +3104,26 @@ fn conformance_postgresql_18_grammar_and_parity() {
     );
 
     let provider = FsSourceProvider;
+    let lalr_compiled = compile_source(
+        "postgresql",
+        "postgresql.ehwaz",
+        &source,
+        EngineKind::Lalr,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "postgresql.ehwaz LALR compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+    assert!(
+        lalr_compiled.warnings.is_empty(),
+        "postgresql.ehwaz must compile with zero warnings/conflicts under LALR:\n{}",
+        lalr_compiled
+            .warnings
+            .render_human(&lalr_compiled.hir.files, false)
+    );
     let compiled = compile_source(
         "postgresql",
         "postgresql.ehwaz",
@@ -3152,6 +3220,8 @@ GRANT SELECT, UPDATE (balance) ON TABLE accounts TO app_role WITH GRANT OPTION;
 COPY accounts (id, balance) FROM STDIN WITH (FORMAT csv, HEADER match, NULL '');
 COMMIT AND CHAIN;
 "#,
+        // 5. Legacy two-argument / array-argument json_object(...) function call
+        "SELECT json_object('{a,1}');",
     ];
 
     let invalid_samples = [
@@ -3160,6 +3230,10 @@ COMMIT AND CHAIN;
         "SELECT /* unclosed /* nested */ comment 1;",
         "CREATE TABLE (id int);",
         "INSERT INTO t VALUES (1, 2) ON CONFLICT DO;",
+        "COPY x TO stdout WHERE a = 1;",
+        "ALTER TABLE t SET WITH OIDS;",
+        "CREATE SCHEMA IF NOT EXISTS s CREATE TABLE t (a int);",
+        "ALTER DOMAIN d ADD CONSTRAINT c CHECK (value > 0) NOT ENFORCED;",
     ];
 
     let mut expected_sexprs = Vec::new();
@@ -3180,7 +3254,8 @@ COMMIT AND CHAIN;
             && expected_sexprs[3].contains("(TransactionStmt")
             && expected_sexprs[3].contains("(ExplainStmt")
             && expected_sexprs[3].contains("(GrantStmt")
-            && expected_sexprs[3].contains("(CopyStmt"),
+            && expected_sexprs[3].contains("(CopyStmt")
+            && expected_sexprs[4].contains("(JsonObjectAfterAExprLegacyFunc"),
         "expected top-level PostgreSQL statement CST nodes in interpreter output"
     );
 

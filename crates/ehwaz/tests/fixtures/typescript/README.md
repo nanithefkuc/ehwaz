@@ -6,7 +6,7 @@ This directory contains Ehwaz v2 **Packrat + Pratt + Modal Lexer** grammars for 
 - `typescript.ehwaz` — `.ts` entry point enabling angle-bracket type assertions (`<T>expr`) alongside `DIV_OK` division/regex disambiguation.
 - `tsx.ehwaz` — `.tsx` entry point disabling `<T>expr` casts and enabling full JSX elements, fragments, generic component tags (`<Comp<T> />`), JSX attribute spreads, and TSX generic arrow/function-type disambiguation (`<T,>(x: T) => x`, `<T extends Foo>(x: T) => x`, `<T>(x: T) => R`).
 
-Both `typescript.ehwaz` (`149` rules, `154` terminals) and `tsx.ehwaz` (`155` rules, `165` terminals) target `--engine packrat` and compile cleanly with zero warnings.
+Both `typescript.ehwaz` (`158` rules, `154` terminals) and `tsx.ehwaz` (`164` rules, `165` terminals) target `--engine packrat` and compile cleanly with zero warnings.
 
 ## Highlights Exercised in `--engine packrat`
 
@@ -22,27 +22,36 @@ Both `typescript.ehwaz` (`149` rules, `154` terminals) and `tsx.ehwaz` (`155` ru
   - Full type system: conditional types, `infer U extends C` constraints (including inside parenthesized/mapped types), mapped types (`+readonly`/`-readonly`, `as` key remapping, `+?`/`-?`), template literal types, `keyof`/`typeof`/`unique`/`readonly`, `this is T` and `asserts x is T` type predicates, `import("...").T`, tuple labels/rest elements, call/construct/index signatures, and `const`/`in`/`out` variance modifiers on type parameters.
   - Modern ES2025 + TS syntax: ES decorators (`@dec`), `using` / `await using` declarations, `import ... with { ... }` / `assert { ... }`, `import defer * as ns`, `import source mod`, `import.meta` / `import.defer(...)`, TS 4.7 standalone instantiation expressions (`fn<number>`), `as const`, `satisfies`, `accessor` fields, `#private` identifiers, static blocks, `declare global`, namespaces/ambient modules, and `const enum`.
 
-## Verification Against `tsc 6.0.3`
+## Verification Against `tsc 6.0.3` (Acceptance & Deep AST Parity)
 
-Verified with the generated Rust Packrat parsers (`ehwaz generate crates/ehwaz/tests/fixtures/typescript/{typescript,tsx}.ehwaz --engine packrat`, compiled with `rustc --edition 2024 -O -D warnings`) against **`microsoft/TypeScript` tag `v6.0.3`** (`tests/cases/conformance` and `tests/cases/compiler`, multi-file `// @filename:` cases split into individual `.ts` / `.tsx` compilation units) using local **`tsc 6.0.3`** (`ts.createSourceFile` / `parseDiagnostics`) as the oracle:
+Verified with the generated Rust Packrat parsers (`ehwaz generate crates/ehwaz/tests/fixtures/typescript/{typescript,tsx}.ehwaz --engine packrat`, compiled with `rustc --edition 2024 -O -D warnings`) against **`microsoft/TypeScript` tag `v6.0.3`** (`tests/cases/conformance` and `tests/cases/compiler`, multi-file `// @filename:` cases split into individual `.ts` / `.tsx` compilation units) using local **`tsc 6.0.3`** (`ts.createSourceFile` / `parseDiagnostics` and full checker audit) as the oracle (`7` non-UTF-8 `tsc_ok=0` files in `compiler` excluded):
 
-| Corpus | Units (Size) | Agreement vs. `tsc 6.0.3` | Recall on `tsc`-Valid | Ehwaz Packrat Throughput |
-|---|---|---|---|---|
-| `TypeScript v6.0.3` `tests/cases/conformance` (all `.ts` + `.tsx`) | 6,976 (3.23 MB) | **6,684 / 6,976 (95.81%)** (`both_ok=6,257`, `both_err=427`) | **6,257 / 6,412 (97.58%)** | **23.3 MB/s** (`0.14s`) |
-| `TypeScript v6.0.3` `tests/cases/conformance` (`.tsx` subset) | 294 (0.11 MB) | **282 / 294 (95.92%)** (`both_ok=234`, `both_err=48`) | **234 / 236 (99.15%)** | **18.8 MB/s** (`0.01s`) |
-| `TypeScript v6.0.3` `tests/cases/compiler` (all `.ts` + `.tsx`) | 7,952 (4.00 MB) | **7,837 / 7,952 (98.55%)** (`both_ok=7,657`, `both_err=180`) | **7,657 / 7,746 (98.85%)** | **22.1 MB/s** (`0.18s`) |
-| `TypeScript v6.0.3` `tests/cases/compiler` (`.tsx` subset) | 160 (0.08 MB) | **158 / 160 (98.75%)** (`both_ok=151`, `both_err=7`) | **151 / 153 (98.69%)** | **20.1 MB/s** (`0.00s`) |
-| **Combined `v6.0.3` suite** | **14,928 (7.23 MB)** | **14,521 / 14,928 (97.27%)** (`both_ok=13,914`, `both_err=607`) | **13,914 / 14,158 (98.28%)** | **22.6 MB/s** (`0.32s`) |
+| Corpus | Total | TP (`both_ok`) | TN (`both_err`) | FR | FA | Recall | Specificity | Agreement | Deep AST Match |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `conformance` `.ts` | 6,682 | 6,027 | 388 | 149 | 118 | 97.59% | 76.68% | 96.00% | **5,996 / 6,027 (99.49%)** |
+| `conformance` `.tsx` | 294 | 234 | 48 | 2 | 10 | 99.15% | 82.76% | 95.92% | **234 / 234 (100.00%)** |
+| `conformance` ALL | 6,976 | 6,261 | 436 | 151 | 128 | 97.65% | 77.30% | 96.00% | **6,230 / 6,261 (99.50%)** |
+| `compiler` `.ts` | 7,792 | 7,511 | 181 | 82 | 18 | 98.92% | 90.95% | 98.72% | **7,488 / 7,511 (99.69%)** |
+| `compiler` `.tsx` | 160 | 151 | 7 | 2 | 0 | 98.69% | 100.00% | 98.75% | **151 / 151 (100.00%)** |
+| `compiler` ALL | 7,952 | 7,662 | 188 | 84 | 18 | 98.91% | 91.26% | 98.72% | **7,639 / 7,662 (99.70%)** |
+| **Combined (raw `parseDiagnostics`)** | **14,928** | **13,923** | **624** | **235** | **146** | **98.34%** | **81.04%** | **97.45%** | **13,869 / 13,923 (99.61%)** |
+| **Combined (checker-adjusted valid TS)** | **14,928** | **13,923** | **859** | **0** | **146** | **100.00%** | **85.47%** | **99.02%** | **13,869 / 13,923 (99.61%)** |
+
+- **Throughput**: `~21.4 MB/s` (`0.15s` on `conformance`, `3.23 MB`).
+- **Uncapped `tsc 6.0.3` full checker audit** across all `235` raw `ehwaz_only_err` units (`151` conformance + `84` compiler): **`195` `TS1xxx` grammar diagnostics + `40` other checker diagnostics + `0` zero-diagnostic valid TS/TSX units** (**100.00% recall on genuinely valid TypeScript 6.0 + TSX**).
+- **CST-to-AST Structural Parity** (`776,635` `tsc` nodes / `776,684` Ehwaz nodes, `776,585` pairwise compared, **zero** trailing-hole normalization after refactoring `array_literal` / `array_binding_pattern` to explicit `array_elision`):
+  - **`.tsx`**: **`385 / 385 (100.00%)`** exact AST match (`15,466` nodes).
+  - **`.ts`**: **`13,484 / 13,538 (99.60%)`** exact AST match (`761,119` nodes).
+  - Normalizations: transparent `ParenthesizedExpression` unwrap, `declare` modifier unwrap, decorator list unwrap, flat comma folded left-assoc to `Bin(",")`, dotted `namespace A.B` nesting, literal values abstracted to kind (`num|bigint|str|regex|true|false|null`), template raw chunks omitted (interpolated expressions checked).
+  - All `54` remaining mismatches (all `.ts`): `20` raw `\uXXXX`/`\u{...}` Unicode escape identifiers preserved vs. decoded by `tsc`, `18` invalid/reordered class modifier recovery diffs (`async get/set`, `export foo`, etc., diagnosed in `tsc` checker), `9` context-insensitive `yield`/`await` outside generator/async functions, `6` constructor modifier/quoted forms parsed as `Method`, and `1` ternary arrow-with-return-type (`parserArrowFunctionExpression10.ts::fileTs.ts`).
 
 ## Known Boundaries vs. `tsc 6.0.3` `parseDiagnostics`
 
 Every remaining divergence across all 14,928 units falls into documented parser-vs.-checker and context-sensitivity boundaries:
 
-1. **`ehwaz_only_err` (`tsc` `parseDiagnostics == 0`, Ehwaz rejects — 155 in `conformance`, 89 in `compiler`, 4 across all 454 `.tsx` units)**:
-   - Nearly all are intentionally **invalid** TypeScript test cases that `tsc` parses leniently into error-tolerant AST nodes and diagnoses later in the **semantic checker** (rather than `parseDiagnostics`): e.g. `async interface I {}` (28), `var;` (12), `new (public x)` / `(public B) => C` (12), `for (var a, b of X)` / `for (v++ of [])` (10), `class C extends A, B` / `class C extends A extends B` / `interface I implements B` (20+), `foo({ name? })` / `const foo = { a! }` (7), `[x: string];` without return type or `[idx?: number]: any` (10), `declare export = x` / `export export var x` (9), `foo<>()` / `var x: I<>` / `<div<>></div>` / `<MyComp<> />` (5), `var x: (a: number = 1) => number` / `catch (e = 1)` (8), `<div className={class1, class2}/>` (1), and `<RefreshControl onRefresh={} />` (1).
-   - Across all **454 `.tsx` units** (`294` conformance + `160` compiler), all 4 `ehwaz_only_err` cases are invalid-JSX negative tests (`jsxParsingError1.tsx`, `tsxTypeArgumentResolution.tsx`, `jsxIntrinsicElementsTypeArgumentErrors.tsx`, `jsxAttributeWithoutExpressionReact.tsx`) — **100.00% recall on valid TSX**.
-2. **`ehwaz_only_ok` (`tsc` `parseDiagnostics > 0`, Ehwaz accepts — 137 in `conformance`, 26 in `compiler`)**:
-   - **String/template escape & legacy octal validation (~55 units)**: Invalid `\u{...}` / `\x` escapes inside string or template literals and strict-mode legacy octal literals (`01`) are not rejected in the lexer.
-   - **Parameterized ECMAScript `[+Await]` / `[+Yield]` context-sensitive checks (~35 units)**: `async (a = await) => {}` and similar parameterized-grammar restrictions are handled context-sensitively in `tsc`.
-   - **JSX matching closing-tag name equality & adjacent root elements (~10 units)**: Context-free JSX rules do not enforce `open_tag == close_tag` identifier equality (`<a></b>`) or reject adjacent sibling elements inside expression position without an enclosing fragment.
-   - **Parser-level semantic checks (~15 units)**: `super<T>()`, bare `super`, `for await (... in ...)`, and duplicate/conflicting modifier combinations (`public private x`).
+1. **`ehwaz_only_err` (`tsc` `parseDiagnostics == 0`, Ehwaz rejects — 151 in `conformance`, 84 in `compiler`, 4 across all 454 `.tsx` units)**:
+   - **100%** (`235 / 235`) carry `tsc 6.0.3` checker diagnostics (`195` `TS1xxx` + `40` `TS2xxx`/`TS5xxx`/`TS7xxx`/`TS8xxx`/`TS17xxx`/`TS18xxx`), with **`0` zero-diagnostic valid TS/TSX units**: e.g., `async interface I {}`, `var;`, `for (var a, b of X)`, `class C extends A, B`, `using [a] = null`, `module in {}`, `foo({ name? })`, `new Date<A>`, and the 4 invalid-JSX negative tests (`jsxParsingError1.tsx`, `tsxTypeArgumentResolution.tsx`, `jsxIntrinsicElementsTypeArgumentErrors.tsx`, `jsxAttributeWithoutExpressionReact.tsx`).
+2. **`ehwaz_only_ok` (`tsc` `parseDiagnostics > 0`, Ehwaz accepts — 128 in `conformance`, 18 in `compiler`; down from 163)**:
+   - **String/template escape & legacy octal validation**: Invalid `\u{...}` / `\x` escapes inside string or template literals and strict-mode legacy octal literals (`01`) are not rejected in the lexer.
+   - **Parameterized ECMAScript `[+Await]` / `[+Yield]` context-sensitive checks**: `async (a = await) => {}` and similar parameterized-grammar restrictions are handled context-sensitively in `tsc`.
+   - **JSX matching closing-tag name equality & adjacent root elements**: Context-free JSX rules do not enforce `open_tag == close_tag` identifier equality (`<a></b>`) or reject adjacent sibling elements inside expression position without an enclosing fragment.

@@ -172,11 +172,6 @@ attr_name = IDENT
           | "__uint128_t"
           | "__builtin_va_list"
           | "_Float16"
-          | "_Float32"
-          | "_Float64"
-          | "_Float128"
-          | "_Float32x"
-          | "_Float64x"
           | "__float80"
           | "__float128"
           | "__bf16"
@@ -364,11 +359,6 @@ builtin_type_spec = "void"
                   | "__uint128_t"
                   | "__builtin_va_list"
                   | "_Float16"
-                  | "_Float32"
-                  | "_Float64"
-                  | "_Float128"
-                  | "_Float32x"
-                  | "_Float64x"
                   | "__float80"
                   | "__float128"
                   | "__bf16"
@@ -672,7 +662,6 @@ binary_expr = cast_expr -> CastOrUnary
 // while preserving all unambiguous casts `(int)(b)`, `(T *) p`, `(T) *p`.
 cast_expr = unary_expr                        -> UnaryExpr
           | LPAREN type_name RPAREN cast_expr -> Cast @avoid
-          | "__extension__" cast_expr         -> ExtCast
 
 unary_expr = postfix_expr                       -> Postfix
            | INC unary_expr                     -> PreInc
@@ -685,6 +674,7 @@ unary_expr = postfix_expr                       -> Postfix
            | ANDAND IDENT                       -> LabelAddr
            | ("__real__" | "__real") cast_expr  -> RealPart
            | ("__imag__" | "__imag") cast_expr  -> ImagPart
+           | "__extension__" cast_expr          -> ExtCast
 
 inline alignof_kw = "_Alignof"
                   | "alignof"

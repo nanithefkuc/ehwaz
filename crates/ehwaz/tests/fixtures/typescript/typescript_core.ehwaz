@@ -16,7 +16,7 @@
 
 // === Whitespace, Comments & Newlines ===
 
-skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+skip /[ \t\x0b\x0c\u{0085}\u{FEFF}\p{Zs}]+/
 skip /#![^\r\n\u{2028}\u{2029}]*/ -> bof
 skip /\/\/[^\r\n\u{2028}\u{2029}]*/
 // Single-line block comments (no LineTerminator) do NOT trigger ASI.
@@ -24,7 +24,7 @@ skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{202
 // Multi-line block comments DO act as a LineTerminator (`NL`) for ASI.
 skip "/*" -> push(BLOCK_COMMENT)
 
-NL = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+NL = /\r\n|\r|\n|\u{2028}|\u{2029}/
 
 mode BLOCK_COMMENT {
     eof error
@@ -42,7 +42,7 @@ fragment REGEX_FIRST = /[^\/\\\r\n\u{2028}\u{2029}\[\*]|\\[^\r\n\u{2028}\u{2029}
 fragment REGEX_CHAR  = /[^\/\\\r\n\u{2028}\u{2029}\[]|\\[^\r\n\u{2028}\u{2029}]|\[(?:[^\]\\\r\n\u{2028}\u{2029}]|\\[^\r\n\u{2028}\u{2029}])*\]/
 
 // Regex literal in `DEFAULT` (expression-start) mode; overridden by `/` and `/=` in `DIV_OK`.
-REGEX_LIT = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[a-zA-Z]*/ -> goto(DIV_OK)
+REGEX_LIT = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[\p{ID_Continue}$]*/ -> goto(DIV_OK)
 
 TEMPLATE_START = "`" -> push(TEMPLATE)
 
@@ -57,8 +57,8 @@ mode TEMPLATE {
 BIGINT_LIT = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(DIV_OK)
 NUM_LIT    = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(DIV_OK)
 
-STR_DQ = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/ -> goto(DIV_OK)
-STR_SQ = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/ -> goto(DIV_OK)
+STR_DQ = /"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/ -> goto(DIV_OK)
+STR_SQ = /'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'/ -> goto(DIV_OK)
 
 PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> goto(DIV_OK)
 IDENT         = /{ID_START}{ID_CONT}*/ -> goto(DIV_OK)
@@ -148,33 +148,252 @@ KW_YIELD      = "yield"
 KW_ELSE       = "else"
 KW_DO         = "do"
 KW_EXTENDS    = "extends"
+KW_IF         = "if" -> push(EXPECT_HEADER_LPAREN)
+KW_WHILE      = "while" -> push(EXPECT_HEADER_LPAREN)
+KW_FOR        = "for" -> push(EXPECT_HEADER_LPAREN)
+KW_WITH       = "with" -> push(EXPECT_HEADER_LPAREN)
 
 // Property access mode: after `.` or `?.`, any identifier or keyword is a property name
 // and pops back to the enclosing mode (preserving `DIV_OK`, `TEMPLATE_EXPR_DIV`, `BRACE_DIV`, etc.).
 mode AFTER_DOT {
-    skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+    skip /[ \t\x0b\x0c\u{0085}\u{FEFF}\p{Zs}]+/
     skip /\/\/[^\r\n\u{2028}\u{2029}]*/
     skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
     skip "/*" -> push(BLOCK_COMMENT)
-    NL            = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    NL            = /\r\n|\r|\n|\u{2028}|\u{2029}/
     KW_TARGET     = "target" -> pop
     KW_META       = "meta" -> pop
     KW_DEFER      = "defer" -> pop
     KW_SOURCE     = "source" -> pop
+    KW_IF         = "if" -> pop
+    KW_WHILE      = "while" -> pop
+    KW_FOR        = "for" -> pop
+    KW_WITH       = "with" -> pop
     PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> pop
     IDENT         = /{ID_START}{ID_CONT}*/ -> pop
     skip /[^ \t\x0b\x0c\u{FEFF}\p{Zs}\r\n\u{0085}\u{2028}\u{2029}#\p{ID_Start}$_\\\/]/ -> keep(0) pop
+}
+
+// Track `if (...)` / `while (...)` / `for [await] (...)` / `with (...)` headers so the closing `)`
+// pops back to regex-enabled mode (`if (a) /re/.test(s)`).
+mode EXPECT_HEADER_LPAREN : DEFAULT {
+    KW_AWAIT = "await"
+    LPAREN   = "(" -> goto(HEADER_PAREN)
+    skip "{" -> keep(0) pop
+    skip ":" -> keep(0) pop
+    skip "," -> keep(0) pop
+    skip "}" -> keep(0) pop
+    skip ";" -> keep(0) pop
+    skip "=" -> keep(0) pop
+    skip "?" -> keep(0) pop
+    skip ")" -> keep(0) pop
+    skip "]" -> keep(0) pop
+}
+
+mode HEADER_PAREN : DEFAULT {
+    eof error
+    LPAREN        = "(" -> push(SUB_PAREN)
+    RPAREN        = ")" -> pop
+    REGEX_LIT     = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[\p{ID_Continue}$]*/ -> goto(HEADER_PAREN_DIV)
+    BIGINT_LIT    = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(HEADER_PAREN_DIV)
+    NUM_LIT       = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(HEADER_PAREN_DIV)
+    STR_DQ        = /"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/ -> goto(HEADER_PAREN_DIV)
+    STR_SQ        = /'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'/ -> goto(HEADER_PAREN_DIV)
+    PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> goto(HEADER_PAREN_DIV)
+    IDENT         = /{ID_START}{ID_CONT}*/ -> goto(HEADER_PAREN_DIV)
+    RBRACKET      = "]" -> goto(HEADER_PAREN_DIV)
+    INC           = "++" -> goto(HEADER_PAREN_DIV)
+    DEC           = "--" -> goto(HEADER_PAREN_DIV)
+    KW_THIS       = "this" -> goto(HEADER_PAREN_DIV)
+    KW_SUPER      = "super" -> goto(HEADER_PAREN_DIV)
+    KW_TRUE       = "true" -> goto(HEADER_PAREN_DIV)
+    KW_FALSE      = "false" -> goto(HEADER_PAREN_DIV)
+    KW_NULL       = "null" -> goto(HEADER_PAREN_DIV)
+    KW_UNDEFINED  = "undefined" -> goto(HEADER_PAREN_DIV)
+    KW_TARGET     = "target" -> goto(HEADER_PAREN_DIV)
+    KW_META       = "meta" -> goto(HEADER_PAREN_DIV)
+    KW_DEFER      = "defer" -> goto(HEADER_PAREN_DIV)
+    KW_SOURCE     = "source" -> goto(HEADER_PAREN_DIV)
+}
+
+mode HEADER_PAREN_DIV : HEADER_PAREN {
+    eof error
+    LPAREN        = "(" -> push(SUB_PAREN)
+    RPAREN        = ")" -> pop
+    REGEX_LIT     = /\/=/ -> as SLASHEQ goto(HEADER_PAREN)
+    SLASHEQ       = "/=" -> goto(HEADER_PAREN)
+    SLASH         = "/" -> goto(HEADER_PAREN)
+    LBRACKET      = "[" -> goto(HEADER_PAREN)
+    SEMI          = ";" -> goto(HEADER_PAREN)
+    COMMA         = "," -> goto(HEADER_PAREN)
+    COLON         = ":" -> goto(HEADER_PAREN)
+    QUESTION      = "?" -> goto(HEADER_PAREN)
+    ARROW         = "=>" -> goto(HEADER_PAREN)
+    EQ3           = "===" -> goto(HEADER_PAREN)
+    NEQ2          = "!==" -> goto(HEADER_PAREN)
+    EQ2           = "==" -> goto(HEADER_PAREN)
+    NEQ           = "!=" -> goto(HEADER_PAREN)
+    LE            = "<=" -> goto(HEADER_PAREN)
+    ANDAND        = "&&" -> goto(HEADER_PAREN)
+    OROR          = "||" -> goto(HEADER_PAREN)
+    QQ            = "??" -> goto(HEADER_PAREN)
+    ANDEQ2        = "&&=" -> goto(HEADER_PAREN)
+    OREQ2         = "||=" -> goto(HEADER_PAREN)
+    QQEQ          = "??=" -> goto(HEADER_PAREN)
+    POWEQ         = "**=" -> goto(HEADER_PAREN)
+    POW           = "**" -> goto(HEADER_PAREN)
+    PLUSEQ        = "+=" -> goto(HEADER_PAREN)
+    MINUSEQ       = "-=" -> goto(HEADER_PAREN)
+    STAREQ        = "*=" -> goto(HEADER_PAREN)
+    PERCENTEQ     = "%=" -> goto(HEADER_PAREN)
+    ANDEQ         = "&=" -> goto(HEADER_PAREN)
+    OREQ          = "|=" -> goto(HEADER_PAREN)
+    CARETEQ       = "^=" -> goto(HEADER_PAREN)
+    EQ            = "=" -> goto(HEADER_PAREN)
+    PLUS          = "+" -> goto(HEADER_PAREN)
+    MINUS         = "-" -> goto(HEADER_PAREN)
+    STAR          = "*" -> goto(HEADER_PAREN)
+    PERCENT       = "%" -> goto(HEADER_PAREN)
+    AMP           = "&" -> goto(HEADER_PAREN)
+    PIPE          = "|" -> goto(HEADER_PAREN)
+    CARET         = "^" -> goto(HEADER_PAREN)
+    TILDE         = "~" -> goto(HEADER_PAREN)
+    LT            = "<" -> goto(HEADER_PAREN)
+    GT            = ">" -> goto(HEADER_PAREN)
+    KW_RETURN     = "return" -> goto(HEADER_PAREN)
+    KW_THROW      = "throw" -> goto(HEADER_PAREN)
+    KW_CASE       = "case" -> goto(HEADER_PAREN)
+    KW_DEFAULT    = "default" -> goto(HEADER_PAREN)
+    KW_DELETE     = "delete" -> goto(HEADER_PAREN)
+    KW_VOID       = "void" -> goto(HEADER_PAREN)
+    KW_TYPEOF     = "typeof" -> goto(HEADER_PAREN)
+    KW_IN         = "in" -> goto(HEADER_PAREN)
+    KW_INSTANCEOF = "instanceof" -> goto(HEADER_PAREN)
+    KW_NEW        = "new" -> goto(HEADER_PAREN)
+    KW_OF         = "of" -> goto(HEADER_PAREN)
+    KW_AWAIT      = "await" -> goto(HEADER_PAREN)
+    KW_YIELD      = "yield" -> goto(HEADER_PAREN)
+    KW_ELSE       = "else" -> goto(HEADER_PAREN)
+    KW_DO         = "do" -> goto(HEADER_PAREN)
+    KW_EXTENDS    = "extends" -> goto(HEADER_PAREN)
+}
+
+mode SUB_PAREN : DEFAULT {
+    eof error
+    LPAREN        = "(" -> push(SUB_PAREN)
+    RPAREN        = ")" -> pop
+    REGEX_LIT     = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[\p{ID_Continue}$]*/ -> goto(SUB_PAREN_DIV)
+    BIGINT_LIT    = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(SUB_PAREN_DIV)
+    NUM_LIT       = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(SUB_PAREN_DIV)
+    STR_DQ        = /"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/ -> goto(SUB_PAREN_DIV)
+    STR_SQ        = /'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'/ -> goto(SUB_PAREN_DIV)
+    PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> goto(SUB_PAREN_DIV)
+    IDENT         = /{ID_START}{ID_CONT}*/ -> goto(SUB_PAREN_DIV)
+    RBRACKET      = "]" -> goto(SUB_PAREN_DIV)
+    INC           = "++" -> goto(SUB_PAREN_DIV)
+    DEC           = "--" -> goto(SUB_PAREN_DIV)
+    KW_THIS       = "this" -> goto(SUB_PAREN_DIV)
+    KW_SUPER      = "super" -> goto(SUB_PAREN_DIV)
+    KW_TRUE       = "true" -> goto(SUB_PAREN_DIV)
+    KW_FALSE      = "false" -> goto(SUB_PAREN_DIV)
+    KW_NULL       = "null" -> goto(SUB_PAREN_DIV)
+    KW_UNDEFINED  = "undefined" -> goto(SUB_PAREN_DIV)
+    KW_TARGET     = "target" -> goto(SUB_PAREN_DIV)
+    KW_META       = "meta" -> goto(SUB_PAREN_DIV)
+    KW_DEFER      = "defer" -> goto(SUB_PAREN_DIV)
+    KW_SOURCE     = "source" -> goto(SUB_PAREN_DIV)
+}
+
+mode SUB_PAREN_DIV : SUB_PAREN {
+    eof error
+    LPAREN        = "(" -> push(SUB_PAREN)
+    RPAREN        = ")" -> pop
+    REGEX_LIT     = /\/=/ -> as SLASHEQ goto(SUB_PAREN)
+    SLASHEQ       = "/=" -> goto(SUB_PAREN)
+    SLASH         = "/" -> goto(SUB_PAREN)
+    LBRACKET      = "[" -> goto(SUB_PAREN)
+    SEMI          = ";" -> goto(SUB_PAREN)
+    COMMA         = "," -> goto(SUB_PAREN)
+    COLON         = ":" -> goto(SUB_PAREN)
+    QUESTION      = "?" -> goto(SUB_PAREN)
+    ARROW         = "=>" -> goto(SUB_PAREN)
+    EQ3           = "===" -> goto(SUB_PAREN)
+    NEQ2          = "!==" -> goto(SUB_PAREN)
+    EQ2           = "==" -> goto(SUB_PAREN)
+    NEQ           = "!=" -> goto(SUB_PAREN)
+    LE            = "<=" -> goto(SUB_PAREN)
+    ANDAND        = "&&" -> goto(SUB_PAREN)
+    OROR          = "||" -> goto(SUB_PAREN)
+    QQ            = "??" -> goto(SUB_PAREN)
+    ANDEQ2        = "&&=" -> goto(SUB_PAREN)
+    OREQ2         = "||=" -> goto(SUB_PAREN)
+    QQEQ          = "??=" -> goto(SUB_PAREN)
+    POWEQ         = "**=" -> goto(SUB_PAREN)
+    POW           = "**" -> goto(SUB_PAREN)
+    PLUSEQ        = "+=" -> goto(SUB_PAREN)
+    MINUSEQ       = "-=" -> goto(SUB_PAREN)
+    STAREQ        = "*=" -> goto(SUB_PAREN)
+    PERCENTEQ     = "%=" -> goto(SUB_PAREN)
+    ANDEQ         = "&=" -> goto(SUB_PAREN)
+    OREQ          = "|=" -> goto(SUB_PAREN)
+    CARETEQ       = "^=" -> goto(SUB_PAREN)
+    EQ            = "=" -> goto(SUB_PAREN)
+    PLUS          = "+" -> goto(SUB_PAREN)
+    MINUS         = "-" -> goto(SUB_PAREN)
+    STAR          = "*" -> goto(SUB_PAREN)
+    PERCENT       = "%" -> goto(SUB_PAREN)
+    AMP           = "&" -> goto(SUB_PAREN)
+    PIPE          = "|" -> goto(SUB_PAREN)
+    CARET         = "^" -> goto(SUB_PAREN)
+    TILDE         = "~" -> goto(SUB_PAREN)
+    LT            = "<" -> goto(SUB_PAREN)
+    GT            = ">" -> goto(SUB_PAREN)
+    KW_RETURN     = "return" -> goto(SUB_PAREN)
+    KW_THROW      = "throw" -> goto(SUB_PAREN)
+    KW_CASE       = "case" -> goto(SUB_PAREN)
+    KW_DEFAULT    = "default" -> goto(SUB_PAREN)
+    KW_DELETE     = "delete" -> goto(SUB_PAREN)
+    KW_VOID       = "void" -> goto(SUB_PAREN)
+    KW_TYPEOF     = "typeof" -> goto(SUB_PAREN)
+    KW_IN         = "in" -> goto(SUB_PAREN)
+    KW_INSTANCEOF = "instanceof" -> goto(SUB_PAREN)
+    KW_NEW        = "new" -> goto(SUB_PAREN)
+    KW_OF         = "of" -> goto(SUB_PAREN)
+    KW_AWAIT      = "await" -> goto(SUB_PAREN)
+    KW_YIELD      = "yield" -> goto(SUB_PAREN)
+    KW_ELSE       = "else" -> goto(SUB_PAREN)
+    KW_DO         = "do" -> goto(SUB_PAREN)
+    KW_EXTENDS    = "extends" -> goto(SUB_PAREN)
+}
+
+mode EXPECT_HEADER_LPAREN_TOP : DEFAULT {
+    KW_AWAIT = "await"
+    LPAREN   = "(" -> goto(HEADER_PAREN_TOP)
+    skip "{" -> keep(0) goto(DEFAULT)
+    skip ":" -> keep(0) goto(DEFAULT)
+    skip "," -> keep(0) goto(DEFAULT)
+    skip "}" -> keep(0) goto(DEFAULT)
+    skip ";" -> keep(0) goto(DEFAULT)
+    skip "=" -> keep(0) goto(DEFAULT)
+    skip "?" -> keep(0) goto(DEFAULT)
+    skip ")" -> keep(0) goto(DEFAULT)
+    skip "]" -> keep(0) goto(DEFAULT)
+}
+
+mode HEADER_PAREN_TOP : HEADER_PAREN {
+    eof error
+    RPAREN = ")" -> goto(DEFAULT)
 }
 
 mode TEMPLATE_EXPR : DEFAULT {
     eof error
     LBRACE            = "{" -> push(BRACE_DEFAULT)
     TEMPLATE_EXPR_END = "}" -> pop
-    REGEX_LIT         = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[a-zA-Z]*/ -> goto(TEMPLATE_EXPR_DIV)
+    REGEX_LIT         = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[\p{ID_Continue}$]*/ -> goto(TEMPLATE_EXPR_DIV)
     BIGINT_LIT        = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(TEMPLATE_EXPR_DIV)
     NUM_LIT           = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(TEMPLATE_EXPR_DIV)
-    STR_DQ            = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/ -> goto(TEMPLATE_EXPR_DIV)
-    STR_SQ            = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/ -> goto(TEMPLATE_EXPR_DIV)
+    STR_DQ            = /"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/ -> goto(TEMPLATE_EXPR_DIV)
+    STR_SQ            = /'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'/ -> goto(TEMPLATE_EXPR_DIV)
     PRIVATE_IDENT     = /#{ID_START}{ID_CONT}*/ -> goto(TEMPLATE_EXPR_DIV)
     IDENT             = /{ID_START}{ID_CONT}*/ -> goto(TEMPLATE_EXPR_DIV)
     RPAREN            = ")" -> goto(TEMPLATE_EXPR_DIV)
@@ -187,6 +406,10 @@ mode TEMPLATE_EXPR : DEFAULT {
     KW_FALSE          = "false" -> goto(TEMPLATE_EXPR_DIV)
     KW_NULL           = "null" -> goto(TEMPLATE_EXPR_DIV)
     KW_UNDEFINED      = "undefined" -> goto(TEMPLATE_EXPR_DIV)
+    KW_TARGET         = "target" -> goto(TEMPLATE_EXPR_DIV)
+    KW_META           = "meta" -> goto(TEMPLATE_EXPR_DIV)
+    KW_DEFER          = "defer" -> goto(TEMPLATE_EXPR_DIV)
+    KW_SOURCE         = "source" -> goto(TEMPLATE_EXPR_DIV)
 }
 
 mode TEMPLATE_EXPR_DIV : TEMPLATE_EXPR {
@@ -256,11 +479,11 @@ mode BRACE_DEFAULT : DEFAULT {
     eof error
     LBRACE        = "{" -> push(BRACE_DEFAULT)
     RBRACE        = "}" -> pop
-    REGEX_LIT     = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[a-zA-Z]*/ -> goto(BRACE_DIV)
+    REGEX_LIT     = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[\p{ID_Continue}$]*/ -> goto(BRACE_DIV)
     BIGINT_LIT    = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(BRACE_DIV)
     NUM_LIT       = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(BRACE_DIV)
-    STR_DQ        = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/ -> goto(BRACE_DIV)
-    STR_SQ        = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/ -> goto(BRACE_DIV)
+    STR_DQ        = /"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/ -> goto(BRACE_DIV)
+    STR_SQ        = /'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'/ -> goto(BRACE_DIV)
     PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> goto(BRACE_DIV)
     IDENT         = /{ID_START}{ID_CONT}*/ -> goto(BRACE_DIV)
     RPAREN        = ")" -> goto(BRACE_DIV)
@@ -273,6 +496,10 @@ mode BRACE_DEFAULT : DEFAULT {
     KW_FALSE      = "false" -> goto(BRACE_DIV)
     KW_NULL       = "null" -> goto(BRACE_DIV)
     KW_UNDEFINED  = "undefined" -> goto(BRACE_DIV)
+    KW_TARGET     = "target" -> goto(BRACE_DIV)
+    KW_META       = "meta" -> goto(BRACE_DIV)
+    KW_DEFER      = "defer" -> goto(BRACE_DIV)
+    KW_SOURCE     = "source" -> goto(BRACE_DIV)
 }
 
 mode BRACE_DIV : BRACE_DEFAULT {
@@ -417,9 +644,9 @@ inline reserved_kw = "break"
                    | KW_EXTENDS
                    | KW_FALSE
                    | "finally"
-                   | "for"
+                   | KW_FOR
                    | "function"
-                   | "if"
+                   | KW_IF
                    | "import"
                    | KW_IN
                    | KW_INSTANCEOF
@@ -435,8 +662,8 @@ inline reserved_kw = "break"
                    | KW_TYPEOF
                    | "var"
                    | KW_VOID
-                   | "while"
-                   | "with"
+                   | KW_WHILE
+                   | KW_WITH
 
 ident_name = IDENT
            | contextual_kw
@@ -485,6 +712,7 @@ block_ended_stmt = SEMI
                  | block
                  | if_stmt
                  | while_stmt
+                 | do_while_stmt
                  | for_stmt
                  | switch_stmt
                  | try_stmt
@@ -508,7 +736,6 @@ semi_ended_stmt = import_decl
                 | function_overload_decl
                 | using_decl
                 | var_stmt
-                | do_while_stmt
                 | return_stmt
                 | throw_stmt
                 | break_stmt
@@ -550,7 +777,7 @@ import_specifier = "type" no_nl nl (ident_name | str_lit) nl "as" nl binding_ide
                  | "type" no_nl nl binding_ident
                  | binding_ident
 
-import_attrs = nl ("with" | "assert") nl LBRACE nl
+import_attrs = nl (KW_WITH | "assert") nl LBRACE nl
                    (import_attr (nl COMMA nl import_attr)* (nl COMMA)?)? nl RBRACE
 
 import_attr = (ident_name | str_lit) nl COLON nl str_lit
@@ -624,7 +851,8 @@ declare_semi_decl = "declare" no_nl nl
                             | "global" nl SEMI
                         )
 
-namespace_decl = ("namespace" | "module") no_nl nl (str_lit | entity_name) nl block
+namespace_decl = ("namespace" | "module") no_nl nl (str_lit | binding_ident (nl DOT nl ident_name)*)
+                     nl block
 
 interface_decl = "interface" no_nl nl binding_ident (nl type_params)?
                      (nl KW_EXTENDS nl type_ref_list)? nl object_type
@@ -644,22 +872,27 @@ var_decl_list = var_decl (nl COMMA nl var_decl)*
 
 var_decl = binding_pattern (nl BANG)? (nl COLON nl ts_type)? (nl EQ nl assign_expr)?
 
-using_decl = (KW_AWAIT no_nl nl)? "using" no_nl nl var_decl_list
+using_decl = (KW_AWAIT no_nl nl)? "using" no_nl nl using_decl_list
+
+using_decl_list = using_binding (nl COMMA nl using_binding)*
+
+using_binding = binding_ident (nl COLON nl ts_type)? (nl EQ nl assign_expr)?
 
 // === Control-Flow Statements ===
 
-if_stmt = "if" nl LPAREN nl expr nl RPAREN nl stmt (nl KW_ELSE nl stmt)?
+if_stmt = KW_IF nl LPAREN nl expr nl RPAREN nl stmt (nl KW_ELSE nl stmt)?
 
-while_stmt = "while" nl LPAREN nl expr nl RPAREN nl stmt
+while_stmt = KW_WHILE nl LPAREN nl expr nl RPAREN nl stmt
 
-do_while_stmt = KW_DO nl stmt nl "while" nl LPAREN nl expr nl RPAREN
+do_while_stmt = KW_DO nl stmt nl KW_WHILE nl LPAREN nl expr nl RPAREN (nl SEMI)?
 
-for_stmt = "for" nl (KW_AWAIT nl)? LPAREN nl for_header nl RPAREN nl stmt
+for_stmt = KW_FOR nl KW_AWAIT nl LPAREN nl for_each_lhs nl KW_OF nl expr nl RPAREN nl stmt
+         | KW_FOR nl LPAREN nl for_header nl RPAREN nl stmt
 
 for_header = for_each_lhs nl (KW_IN | KW_OF) nl expr
            | for_init? nl SEMI nl expr? nl SEMI nl expr?
 
-for_each_lhs = (KW_AWAIT no_nl nl)? "using" no_nl nl binding_pattern (nl COLON nl ts_type)?
+for_each_lhs = (KW_AWAIT no_nl nl)? "using" no_nl nl binding_ident (nl COLON nl ts_type)?
              | ("var" | "let" | "const") nl binding_pattern (nl COLON nl ts_type)?
              | lhs_expr
 
@@ -675,7 +908,7 @@ try_stmt = "try" nl block (nl catch_clause)? (nl "finally" nl block)?
 
 catch_clause = "catch" (nl LPAREN nl binding_pattern (nl COLON nl ts_type)? nl RPAREN)? nl block
 
-with_stmt = "with" nl LPAREN nl expr nl RPAREN nl stmt
+with_stmt = KW_WITH nl LPAREN nl expr nl RPAREN nl stmt
 
 labeled_stmt = binding_ident nl COLON nl stmt
 
@@ -723,15 +956,19 @@ decorator_list = decorator (nl decorator)*
 
 decorator = AT nl decorator_expr
 
-decorator_expr = LPAREN nl expr nl RPAREN
-               | ident (nl DOT nl ident_name)* (nl type_args)? (nl call_args)?
+decorator_expr = (LPAREN nl expr nl RPAREN | ident) decorator_suffix*
+
+decorator_suffix = nl DOT nl (PRIVATE_IDENT | ident_name)
+                 | nl (type_args nl)? call_args
+                 | no_nl BANG
 
 class_decl = "class" nl binding_ident (nl type_params)? class_heritage? nl class_body
 
 abstract_class_decl = "abstract" no_nl nl class_decl
 
-class_decl_anon_or_named = "class" (nl binding_ident)? (nl type_params)? class_heritage? nl
-                               class_body
+class_decl_anon_or_named = "class"
+                               (nl !("implements" nl !(LBRACE | LT | KW_EXTENDS)) binding_ident)?
+                               (nl type_params)? class_heritage? nl class_body
 
 abstract_class_decl_anon_or_named = "abstract" no_nl nl class_decl_anon_or_named
 
@@ -762,8 +999,8 @@ class_member_mod = (
 class_member_body = index_signature (nl SEMI)?
                   | "constructor" nl LPAREN nl param_list? nl RPAREN (nl COLON nl return_type)? nl
                         (block | semi_in_body?)
-                  | ("get" | "set") no_nl nl property_name (nl type_params)? nl LPAREN nl
-                        param_list? nl RPAREN (nl COLON nl return_type)? nl (block | semi_in_body?)
+                  | ("get" | "set") nl property_name (nl type_params)? nl LPAREN nl param_list? nl
+                        RPAREN (nl COLON nl return_type)? nl (block | semi_in_body?)
                   | ("async" no_nl nl)? (STAR nl)? property_name (nl QUESTION)? (nl type_params)? nl
                         LPAREN nl param_list? nl RPAREN (nl COLON nl return_type)? nl
                         (block | semi_in_body?)
@@ -791,13 +1028,15 @@ object_binding_elem = DOTDOTDOT nl binding_pattern
                     | property_name nl COLON nl binding_pattern (nl EQ nl assign_expr)?
                     | binding_ident (nl EQ nl assign_expr)?
 
-array_binding_pattern = LBRACKET nl
-                            (array_binding_elem (nl COMMA nl array_binding_elem)* (nl COMMA)?)? nl
-                            RBRACKET
+array_binding_pattern = LBRACKET nl (array_elision nl)*
+                            (
+                                array_binding_item
+                                    (nl COMMA nl (array_elision nl)* array_binding_item)*
+                                    (nl COMMA nl (array_elision nl)*)?
+                            )? nl RBRACKET
 
-array_binding_elem = DOTDOTDOT nl binding_pattern
+array_binding_item = DOTDOTDOT nl binding_pattern
                    | binding_pattern (nl EQ nl assign_expr)?
-                   | &(nl (COMMA | RBRACKET))
 
 // === TypeScript 6.0 Type Grammar ===
 
@@ -818,7 +1057,9 @@ type_param_list_fn = type_fn_param (nl COMMA nl type_fn_param)* (nl COMMA)?
 type_fn_param = (DOTDOTDOT nl)? (KW_THIS | binding_pattern) (nl QUESTION)? nl COLON nl ts_type
               | (DOTDOTDOT nl)? (KW_THIS | binding_pattern) (nl QUESTION)?
 
-conditional_type = union_type
+conditional_type = "infer" no_nl nl binding_ident nl KW_EXTENDS nl cond_extends_type nl QUESTION nl
+                       ts_type nl COLON nl ts_type
+                 | union_type
                        (
                            nl KW_EXTENDS nl cond_extends_type nl QUESTION nl ts_type nl COLON nl
                                ts_type
@@ -832,11 +1073,7 @@ union_type = (PIPE nl)? intersection_type (nl PIPE nl intersection_type)*
 intersection_type = (AMP nl)? type_operator (nl AMP nl type_operator)*
 
 type_operator = ("keyof" | "unique" | "readonly") no_nl nl type_operator
-              | "infer" no_nl nl binding_ident
-                    (
-                        nl KW_EXTENDS nl intersection_type
-                            !(nl QUESTION nl ts_type nl COLON nl ts_type nl (RPAREN | RBRACKET))
-                    )?
+              | "infer" no_nl nl binding_ident (nl KW_EXTENDS nl intersection_type)?
               | postfix_type
 
 postfix_type = primary_type postfix_type_op*
@@ -973,7 +1210,26 @@ arrow_fn = binding_ident no_nl nl ARROW nl (block | assign_expr)
                (nl COLON nl return_type)? no_nl nl ARROW nl (block | assign_expr)
          | "async" no_nl nl binding_ident no_nl nl ARROW nl (block | assign_expr)
 
-cond_expr = binary_expr (nl QUESTION nl assign_expr nl COLON nl assign_expr)?
+cond_expr = binary_expr (nl QUESTION nl cond_then_branch nl COLON nl assign_expr)?
+
+cond_then_branch = assign_expr &(nl COLON)
+                 | assign_expr_no_ret_arrow
+
+assign_expr_no_ret_arrow = yield_expr
+                         | arrow_fn_no_ret
+                         | cond_expr_no_ret_arrow (nl assign_op nl assign_expr_no_ret_arrow)?
+
+cond_expr_no_ret_arrow = binary_expr
+                             (
+                                 nl QUESTION nl assign_expr_no_ret_arrow nl COLON nl
+                                     assign_expr_no_ret_arrow
+                             )?
+
+arrow_fn_no_ret = binding_ident no_nl nl ARROW nl (block | assign_expr_no_ret_arrow)
+                | ("async" no_nl nl)? (type_params nl)? LPAREN nl param_list? nl RPAREN no_nl nl
+                      ARROW nl (block | assign_expr_no_ret_arrow)
+                | "async" no_nl nl binding_ident no_nl nl ARROW nl
+                      (block | assign_expr_no_ret_arrow)
 
 binary_expr = unary_expr -> Unary
             > right
@@ -1014,8 +1270,7 @@ binary_expr = unary_expr -> Unary
               lhs:binary_expr nl ANDAND nl rhs:binary_expr -> LogAnd
             > left
               lhs:binary_expr nl OROR nl rhs:binary_expr -> LogOr
-            > left
-              lhs:binary_expr nl QQ nl rhs:binary_expr -> Nullish
+            | lhs:binary_expr nl QQ nl rhs:binary_expr   -> Nullish
 
 as_target = "const"
           | ts_type
@@ -1027,23 +1282,28 @@ unary_expr = (KW_DELETE | KW_VOID | KW_TYPEOF | KW_AWAIT | PLUS | MINUS | TILDE 
 
 update_expr = lhs_expr (no_nl (INC | DEC))?
 
-lhs_expr = new_expr
-         | call_expr
+lhs_expr = call_expr
+         | new_expr
 
-new_expr = KW_NEW nl DOT nl KW_TARGET postfix_op*
-         | KW_NEW nl (new_expr | member_expr) (nl type_args)? (nl call_args)? postfix_op*
+new_expr = KW_NEW nl !(DOT nl KW_TARGET) new_expr (nl type_args)?
+         | member_expr
 
-call_expr = primary_expr postfix_op*
+call_expr = member_expr postfix_op*
 
-member_expr = primary_expr member_op*
+member_expr = member_atom member_op*
 
-member_op = nl (DOT | QDOT) nl (PRIVATE_IDENT | ident_name)
-          | nl (QDOT nl)? LBRACKET nl expr nl RBRACKET
-          | template_literal
+member_atom = KW_NEW nl DOT nl KW_TARGET
+            | KW_NEW nl member_expr (nl type_args)? nl call_args
+            | primary_expr
+
+member_op = nl DOT nl (PRIVATE_IDENT | ident_name)
+          | nl LBRACKET nl expr nl RBRACKET
+          | nl template_literal
 
 postfix_op = nl (DOT | QDOT) nl (PRIVATE_IDENT | ident_name)
            | nl (QDOT nl)? LBRACKET nl expr nl RBRACKET
            | nl (QDOT nl)? (type_args nl)? call_args
+           | nl type_args nl QDOT nl call_args
            | nl type_args nl template_literal
            | no_nl nl type_args
                  &(
@@ -1057,14 +1317,20 @@ postfix_op = nl (DOT | QDOT) nl (PRIVATE_IDENT | ident_name)
                              | COLON
                              | QUESTION
                              | EQ
-                             | DOT
-                             | QDOT
+                             | EQ3
+                             | NEQ2
+                             | EQ2
+                             | NEQ
+                             | ANDAND
+                             | OROR
+                             | QQ
+                             | KW_INSTANCEOF
                              | NL
                              | "as"
                              | "satisfies"
                          )
                  )
-           | template_literal
+           | nl template_literal
            | no_nl BANG
 
 call_args = LPAREN nl (call_arg (nl COMMA nl call_arg)* (nl COMMA)?)? nl RPAREN
@@ -1077,7 +1343,7 @@ primary_expr = ts_primary_ext
              | function_expr
              | class_expr
              | KW_THIS
-             | KW_SUPER
+             | KW_SUPER &(nl (DOT | LBRACKET | LPAREN))
              | KW_TRUE
              | KW_FALSE
              | KW_NULL
@@ -1095,8 +1361,9 @@ primary_expr = ts_primary_ext
 function_expr = ("async" no_nl nl)? "function" (nl STAR)? (nl binding_ident)? (nl type_params)? nl
                     LPAREN nl param_list? nl RPAREN (nl COLON nl return_type)? nl block
 
-class_expr = decorator_list? nl "class" (nl binding_ident)? (nl type_params)? class_heritage? nl
-                 class_body
+class_expr = decorator_list? nl "class"
+                 (nl !("implements" nl !(LBRACE | LT | KW_EXTENDS)) binding_ident)?
+                 (nl type_params)? class_heritage? nl class_body
 
 str_lit = STR_DQ
         | STR_SQ
@@ -1105,11 +1372,16 @@ template_literal = TEMPLATE_START
                        (TEMPLATE_CHUNK | TEMPLATE_EXPR_START nl expr nl TEMPLATE_EXPR_END)*
                        TEMPLATE_END
 
-array_literal = LBRACKET nl (array_elem (nl COMMA nl array_elem)* (nl COMMA)?)? nl RBRACKET
+array_literal = LBRACKET nl (array_elision nl)*
+                    (
+                        array_item (nl COMMA nl (array_elision nl)* array_item)*
+                            (nl COMMA nl (array_elision nl)*)?
+                    )? nl RBRACKET
 
-array_elem = DOTDOTDOT nl assign_expr
+array_elision = COMMA
+
+array_item = DOTDOTDOT nl assign_expr
            | assign_expr
-           | &(nl (COMMA | RBRACKET))
 
 object_literal = LBRACE nl (object_prop (nl COMMA nl object_prop)* (nl COMMA)?)? nl RBRACE
 

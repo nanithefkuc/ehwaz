@@ -29,10 +29,38 @@ mode AFTER_DOT {
     skip /[^ \t\r\n\x0b\x0c\u{0085}\u{200E}\u{200F}\u{2028}\u{2029}0-9]/ -> keep(0) goto(DEFAULT)
 }
 
-// Raw strings with >= 1 `#` delimiters (arbitrary N matched via `match_count`).
-RAW_STR_START      = /r#+"/ -> push(RAW_STR, len_sub(2))
-RAW_BYTE_STR_START = /br#+"/ -> push(RAW_STR, len_sub(3))
-RAW_C_STR_START    = /cr#+"/ -> push(RAW_STR, len_sub(3))
+// Raw strings with >= 1 `#` delimiters: exact modes for 1–3 `#` prevent greedy `/#+/`
+// from over-consuming closing delimiters like `r#"abc"##`, with `match_count` for >= 4.
+RAW_STR_START_1      = /r#"/ -> as RAW_STR_START push(RAW_STR_1)
+RAW_STR_START_2      = /r##"/ -> as RAW_STR_START push(RAW_STR_2)
+RAW_STR_START_3      = /r###"/ -> as RAW_STR_START push(RAW_STR_3)
+RAW_STR_START        = /r#{4,}"/ -> push(RAW_STR, len_sub(2))
+RAW_BYTE_STR_START_1 = /br#"/ -> as RAW_BYTE_STR_START push(RAW_STR_1)
+RAW_BYTE_STR_START_2 = /br##"/ -> as RAW_BYTE_STR_START push(RAW_STR_2)
+RAW_BYTE_STR_START_3 = /br###"/ -> as RAW_BYTE_STR_START push(RAW_STR_3)
+RAW_BYTE_STR_START   = /br#{4,}"/ -> push(RAW_STR, len_sub(3))
+RAW_C_STR_START_1    = /cr#"/ -> as RAW_C_STR_START push(RAW_STR_1)
+RAW_C_STR_START_2    = /cr##"/ -> as RAW_C_STR_START push(RAW_STR_2)
+RAW_C_STR_START_3    = /cr###"/ -> as RAW_C_STR_START push(RAW_STR_3)
+RAW_C_STR_START      = /cr#{4,}"/ -> push(RAW_STR, len_sub(3))
+
+mode RAW_STR_1 {
+    eof error
+    RAW_STR_END_1 = /"#(?:[a-zA-Z_][a-zA-Z0-9_]*)?/ -> as RAW_STR_END pop
+    RAW_STR_TEXT  = /[^"]+|"/
+}
+
+mode RAW_STR_2 {
+    eof error
+    RAW_STR_END_2 = /"##(?:[a-zA-Z_][a-zA-Z0-9_]*)?/ -> as RAW_STR_END pop
+    RAW_STR_TEXT  = /[^"]+|"/
+}
+
+mode RAW_STR_3 {
+    eof error
+    RAW_STR_END_3 = /"###(?:[a-zA-Z_][a-zA-Z0-9_]*)?/ -> as RAW_STR_END pop
+    RAW_STR_TEXT  = /[^"]+|"/
+}
 
 mode RAW_STR {
     eof error
@@ -722,6 +750,47 @@ type_param_bound_cast = LIFETIME
                             )
                       | path_type_cast
 
+// Full cast target type for stratified statement/let tails where `(` cannot follow as a Call:
+// allows `Fn(Args) -> Ret` bounds after `dyn` / `impl` (e.g. `x as &mut dyn Fn() as *mut dyn Fn()`).
+ty_cast_dyn = "(" ty_tuple_tail? ")"
+            | "[" ty (";" expr)? "]"
+            | "!"
+            | "_"
+            | "*" ("const" | "mut") ty_cast_dyn
+            | "&" LIFETIME? "mut"? ty_cast_dyn
+            | ANDAND LIFETIME? "mut"? ty_cast_dyn
+            | "dyn" type_param_bound_cast_dyn
+            | "impl" type_param_bound_cast_dyn
+            | "fn" "(" fn_ptr_params? ")" (RARROW ty_cast_dyn)?
+            | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast_dyn)?
+            | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast_dyn)?
+            | for_lifetimes ty_cast_dyn_after_for
+            | qpath_type_cast
+            | path_type_cast_or_macro
+
+type_param_bound_cast_dyn = LIFETIME
+                          | "use" "<" use_bound_arg_list? ">"
+                          | "?" "const"? path_type_bound_cast
+                          | "~" "const" path_type_bound_cast
+                          | "[" "const" "]" path_type_bound_cast
+                          | "const" path_type_bound_cast
+                          | "async" path_type_bound_cast
+                          | "(" type_param_bound ")"
+                          | for_lifetimes
+                                (
+                                    "(" type_param_bound ")"
+                                    | "[" "const" "]" path_type_bound_cast
+                                    | path_type_bound_cast
+                                )
+                          | path_type_bound_cast
+
+ty_cast_dyn_after_for = "fn" "(" fn_ptr_params? ")" (RARROW ty_cast_dyn)?
+                      | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast_dyn)?
+                      | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast_dyn)?
+                      | path_type_cast
+
+path_type_bound_cast = path_type_cast ("(" ty_list? ")" (RARROW ty_cast_dyn)?)?
+
 ty_cast_after_for = "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
                   | "unsafe" ("extern" abi?)? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
                   | "extern" abi? "fn" "(" fn_ptr_params? ")" (RARROW ty_cast)?
@@ -908,16 +977,18 @@ block = "{" inner_attr* block_stmts? "}"
 // - `expr_without_block` MUST be followed by `;` (to continue) or `}` (tail expr).
 // - `expr_with_block` does NOT need `;` unless continued with `.` or `?`.
 block_stmts = ";" block_stmts?
-            | outer_attr+ block_after_attrs
-            | let_stmt block_stmts?
-            | "super" let_stmt block_stmts?
-            | item_stmt_plain block_stmts?
-            | "const" const_stmt_after_kw
-            | "unsafe" unsafe_stmt_after_kw
-            | "async" async_stmt_after_kw
-            | "gen" gen_stmt_after_kw
-            | expr_with_block_stmt
-            | expr_stmt_no_block
+            | block_stmt_item
+
+block_stmt_item = outer_attr+ block_after_attrs
+                | let_stmt block_stmts?
+                | "super" let_stmt block_stmts?
+                | item_stmt_plain block_stmts?
+                | "const" const_stmt_after_kw
+                | "unsafe" unsafe_stmt_after_kw
+                | "async" async_stmt_after_kw
+                | "gen" gen_stmt_after_kw
+                | expr_with_block_stmt
+                | expr_stmt_no_block
 
 block_after_attrs = let_stmt block_stmts?
                   | "super" let_stmt block_stmts?
@@ -930,19 +1001,20 @@ block_after_attrs = let_stmt block_stmts?
                   | expr_stmt_no_block
 
 expr_stmt_no_block = expr_path expr_stmt_after_path
-                   | expr_no_block_nonpath_atom expr_tail_ops? (";" block_stmts?)?
+                   | expr_no_block_nonpath_atom logic_tail_from_postfix (";" block_stmts?)?
                    | expr_without_block_prefix (";" block_stmts?)?
 
 expr_stmt_after_path = "!"
                            (
                                "{" tt* "}" expr_block_stmt_cont
-                               | ("(" tt* ")" | "[" tt* "]") expr_tail_ops? (";" block_stmts?)?
+                               | ("(" tt* ")" | "[" tt* "]") logic_tail_from_postfix
+                                   (";" block_stmts?)?
                            )
-                     | ("{" struct_expr_fields? "}")? expr_tail_ops? (";" block_stmts?)?
+                     | ("{" struct_expr_fields? "}")? logic_tail_from_postfix (";" block_stmts?)?
 
 // Per RFC 3137 (`let-else`), a bare trailing `}` (`expr_with_block` or struct literal)
-// cannot precede `else` in `let ... else`; tracking block-vs-nonblock endings via two
-// right-linear tail states keeps `else` out of `FOLLOW(if_expr)`.
+// cannot precede `else` in `let ... else`; tracking block-vs-nonblock endings via
+// stratified tails keeps `else` out of `FOLLOW(if_expr)` and matches Rust precedence.
 let_stmt = "let" pat (":" ty)? ("=" let_init)? ";"
 
 let_init = outer_attr* let_init_body
@@ -961,16 +1033,15 @@ let_init_body = expr_with_block_core let_after_block
               | "static" "move"? let_closure_after_mods
               | for_lifetimes "async"? "move"? let_closure_after_mods
               | let_closure_after_mods
-              | "-" let_init
-              | "!" let_init
-              | "*" let_init
-              | "&" ref_mod let_init
-              | ANDAND ref_mod let_init
-              | "return" let_init?
-              | "break" LIFETIME? let_init?
+              | ref_closure_sig (RARROW ty block let_after_block | let_init)
+              | "&" ref_mod (DOTDOT range_rhs? | DOTDOTEQ range_rhs) ("else" block)?
+              | ANDAND ref_mod (DOTDOT range_rhs? | DOTDOTEQ range_rhs) ("else" block)?
+              | unary_no_block_prefix logic_tail_from_cast ("else" block)?
+              | "return" expr? ("else" block)?
+              | "break" LIFETIME? expr? ("else" block)?
               | "continue" LIFETIME? let_after_nonblock
-              | DOTDOT let_init?
-              | DOTDOTEQ let_init
+              | DOTDOT range_rhs? ("else" block)?
+              | DOTDOTEQ range_rhs ("else" block)?
               | expr_path let_after_path
               | qpath_expr ("{" struct_expr_fields? "}" let_after_block | let_after_nonblock)
               | expr_no_block_simple_atom let_after_nonblock
@@ -982,49 +1053,11 @@ let_after_path = "!" ("{" tt* "}" let_after_block | ("(" tt* ")" | "[" tt* "]") 
 let_closure_after_mods = OROR (RARROW ty block let_after_block | let_init)
                        | "|" closure_param_list? "|" (RARROW ty block let_after_block | let_init)
 
-let_after_block = expr_stmt_cont_postfix let_after_nonblock
-                | let_bin_cont
+let_after_block = expr_stmt_cont_postfix logic_tail_from_postfix ("else" block)?
+                | logic_tail_from_cast_nonempty ("else" block)?
                 | ()
 
-let_after_nonblock = expr_stmt_cont_postfix let_after_nonblock
-                   | let_bin_cont
-                   | "else" block
-                   | ()
-
-let_bin_cont = "as" ty_cast let_after_nonblock
-             | (
-                   "*"
-                   | "/"
-                   | "%"
-                   | "+" ~ "="
-                   | "+"
-                   | "-"
-                   | SHLEQ
-                   | SHL
-                   | ">" ~ ">" ~ "="
-                   | ">" ~ ">"
-                   | "&"
-                   | "^"
-                   | "|"
-                   | EQEQ
-                   | NE
-                   | "<"
-                   | LE
-                   | ">" ~ "="
-                   | ">"
-                   | ANDAND
-                   | OROR
-                   | DOTDOTEQ
-                   | "="
-                   | MINUSEQ
-                   | STAREQ
-                   | SLASHEQ
-                   | PERCENTEQ
-                   | ANDEQ
-                   | OREQ
-                   | CARETEQ
-               ) let_init
-             | DOTDOT let_init?
+let_after_nonblock = logic_tail_from_postfix ("else" block)?
 
 item_stmt_plain = vis item_after_vis
                 | fn_item
@@ -1083,49 +1116,104 @@ gen_stmt_after_kw = block expr_block_stmt_cont
 expr_with_block_stmt = expr_with_block_core expr_block_stmt_cont
 
 expr_block_stmt_cont = expr_dot_or_qmark_tail (";" block_stmts?)?
-                     | block_stmts?
+                     | ";" block_stmts?
+                     | block_stmt_item?
 
-expr_dot_or_qmark_tail = (DOT field_or_method | "?") expr_stmt_cont_postfix* expr_stmt_cont_bin?
+expr_dot_or_qmark_tail = (DOT field_or_method | "?") logic_tail_from_postfix
 
 expr_stmt_cont_postfix = DOT field_or_method
                        | "?"
                        | "(" expr_list? ")"
                        | "[" expr "]"
 
-expr_stmt_cont_bin = "as" ty_cast expr_stmt_cont_postfix* expr_stmt_cont_bin?
-                   | (
-                         "*"
-                         | "/"
-                         | "%"
-                         | "+" ~ "="
-                         | "+"
-                         | "-"
-                         | SHLEQ
-                         | SHL
-                         | ">" ~ ">" ~ "="
-                         | ">" ~ ">"
-                         | "&"
-                         | "^"
-                         | "|"
-                         | EQEQ
-                         | NE
-                         | "<"
-                         | LE
-                         | ">" ~ "="
-                         | ">"
-                         | ANDAND
-                         | OROR
-                         | DOTDOTEQ
-                         | "="
-                         | MINUSEQ
-                         | STAREQ
-                         | SLASHEQ
-                         | PERCENTEQ
-                         | ANDEQ
-                         | OREQ
-                         | CARETEQ
-                     ) expr
-                   | DOTDOT expr?
+rhs_atom = literal_atom
+         | tuple_or_group_expr
+         | array_expr
+         | expr_with_block_core
+         | "const" block
+         | "unsafe" block
+         | "async" "move"? block
+         | "gen" "move"? block
+         | "continue" LIFETIME?
+         | "return"
+               !("-" | "*" | "&" | ANDAND | "(" | "[" | "<" | "|" | OROR | SHL | DOTDOT | DOTDOTEQ)
+         | "_"
+         | qpath_expr ("{" struct_expr_fields? "}")?
+         | expr_path ("!" delim_tt | "{" struct_expr_fields? "}")?
+
+rhs_postfix = rhs_atom expr_stmt_cont_postfix*
+
+rhs_prefix = "-" rhs_prefix
+           | "!" rhs_prefix
+           | "*" rhs_prefix
+           | "&" ref_mod rhs_prefix
+           | ANDAND ref_mod rhs_prefix
+           | rhs_postfix
+
+rhs_cast = rhs_prefix ("as" ty_cast_dyn)*
+
+rhs_mul = rhs_cast (("*" | "/" | "%") rhs_cast)*
+
+rhs_add = rhs_mul (("+" | "-") rhs_mul)*
+
+rhs_shift = rhs_add ((SHL | ">" ~ ">") rhs_add)*
+
+rhs_bitand = rhs_shift ("&" rhs_shift)*
+
+rhs_bitxor = rhs_bitand ("^" rhs_bitand)*
+
+rhs_bitor = rhs_bitxor ("|" rhs_bitxor)*
+
+rhs_cmp = rhs_bitor ((EQEQ | NE | "<" | LE | ">" ~ "=" | ">") rhs_bitor)?
+
+rhs_let = "let" pat "=" rhs_cmp
+        | rhs_cmp
+
+rhs_and = rhs_let (ANDAND rhs_let)*
+
+logic_tail_from_postfix = expr_stmt_cont_postfix* logic_tail_from_cast
+
+logic_tail_from_cast = cast_tail mul_tail add_tail shift_tail bitand_tail bitxor_tail bitor_tail
+                           cmp_tail and_tail or_tail expr_top_tail?
+
+logic_tail_from_cast_nonempty = "as" ty_cast_dyn cast_tail mul_tail add_tail shift_tail bitand_tail
+                                    bitxor_tail bitor_tail cmp_tail and_tail or_tail expr_top_tail?
+                              | ("*" | "/" | "%") rhs_cast mul_tail add_tail shift_tail bitand_tail
+                                    bitxor_tail bitor_tail cmp_tail and_tail or_tail expr_top_tail?
+                              | ("+" | "-") rhs_mul add_tail shift_tail bitand_tail bitxor_tail
+                                    bitor_tail cmp_tail and_tail or_tail expr_top_tail?
+                              | (SHL | ">" ~ ">") rhs_add shift_tail bitand_tail bitxor_tail
+                                    bitor_tail cmp_tail and_tail or_tail expr_top_tail?
+                              | "&" rhs_shift bitand_tail bitxor_tail bitor_tail cmp_tail and_tail
+                                    or_tail expr_top_tail?
+                              | "^" rhs_bitand bitxor_tail bitor_tail cmp_tail and_tail or_tail
+                                    expr_top_tail?
+                              | "|" rhs_bitxor bitor_tail cmp_tail and_tail or_tail expr_top_tail?
+                              | (EQEQ | NE | "<" | LE | ">" ~ "=" | ">") rhs_bitor and_tail or_tail
+                                    expr_top_tail?
+                              | ANDAND rhs_let and_tail or_tail expr_top_tail?
+                              | OROR rhs_and or_tail expr_top_tail?
+                              | expr_top_tail
+
+cast_tail = ("as" ty_cast_dyn)*
+
+mul_tail = (("*" | "/" | "%") rhs_cast)*
+
+add_tail = (("+" | "-") rhs_mul)*
+
+shift_tail = ((SHL | ">" ~ ">") rhs_add)*
+
+bitand_tail = ("&" rhs_shift)*
+
+bitxor_tail = ("^" rhs_bitand)*
+
+bitor_tail = ("|" rhs_bitxor)*
+
+cmp_tail = ((EQEQ | NE | "<" | LE | ">" ~ "=" | ">") rhs_bitor)?
+
+and_tail = (ANDAND rhs_let)*
+
+or_tail = (OROR rhs_and)*
 
 // === Expressions (Pratt Precedence, `expr` vs `expr_no_struct`) ===
 
@@ -1174,7 +1262,7 @@ labeled_block_or_loop = block
                       | while_expr
                       | for_expr
 
-if_expr = "if" expr_no_struct block ("else" (if_expr | block))?
+if_expr = "if" expr_no_struct block ("else" (if_expr | block) | !"else")
 
 while_expr = "while" expr_no_struct block
 
@@ -1336,23 +1424,26 @@ logic_expr = literal_atom          -> Lit
 inline ref_mod = ("raw" ("const" | "mut") | "mut")?
 
 // Expressions without leading block-like forms (used in `match_arm_tail` and `block_stmts`).
-expr_without_block = expr_no_block_atom expr_tail_ops?
+expr_without_block = expr_no_block_atom logic_tail_from_postfix
                    | expr_without_block_prefix
 
 expr_without_block_prefix = "move" closure_after_mods
                           | "static" "move"? closure_after_mods
                           | for_lifetimes "async"? "move"? closure_after_mods
                           | closure_after_mods
-                          | "-" expr
-                          | "!" expr
-                          | "*" expr
-                          | "&" ref_mod expr
-                          | ANDAND ref_mod expr
+                          | ref_closure_sig closure_body
+                          | unary_no_block_prefix logic_tail_from_cast
                           | "return" expr?
                           | "break" LIFETIME? expr?
-                          | "continue" LIFETIME?
-                          | DOTDOT expr?
-                          | DOTDOTEQ expr
+                          | "continue" LIFETIME? logic_tail_from_postfix
+                          | DOTDOT range_rhs?
+                          | DOTDOTEQ range_rhs
+
+unary_no_block_prefix = "-" rhs_prefix
+                      | "!" rhs_prefix
+                      | "*" rhs_prefix
+                      | "&" ref_mod rhs_prefix
+                      | ANDAND ref_mod rhs_prefix
 
 expr_no_block_simple_atom = literal_atom
                           | tuple_or_group_expr
@@ -1364,9 +1455,6 @@ expr_no_block_nonpath_atom = expr_no_block_simple_atom
 
 expr_no_block_atom = expr_no_block_nonpath_atom
                    | expr_path ("!" delim_tt | "{" struct_expr_fields? "}")?
-
-expr_tail_ops = expr_stmt_cont_postfix+ expr_stmt_cont_bin?
-              | expr_stmt_cont_bin
 
 // Expressions with struct literals disallowed (`if`/`while`/`for`/`match` headers, followed by `{`).
 // Per `rustc`, `return` eats `{}` (no bare unit `return` directly before `{`), whereas
@@ -1423,75 +1511,62 @@ expr_with_block_no_brace = if_expr
                          | "try" block
 
 // Same as `logic_expr_no_struct` without leading bare `{ ... }` block atom.
-logic_expr_no_struct_nb = (
-                              literal_atom
-                              | tuple_or_group_expr
-                              | array_expr
-                              | expr_with_block_no_brace
-                              | "const" block
-                              | "unsafe" block
-                              | "async" "move"? block
-                              | "gen" "move"? block
-                              | "continue" LIFETIME?
-                              | "_"
-                              | qpath_expr
-                              | expr_path ("!" delim_tt)?
-                          ) logic_expr_no_struct_tail*
-                        | "-" logic_expr_no_struct
-                        | "!" logic_expr_no_struct
-                        | "*" logic_expr_no_struct
-                        | "&" ref_mod logic_expr_no_struct
-                        | ANDAND ref_mod logic_expr_no_struct
-                        | "let" pat "=" logic_expr_no_struct
-                        | "return" logic_expr_no_struct
-
-logic_expr_no_struct_tail = DOT field_or_method
-                          | "?"
-                          | "(" expr_list? ")"
-                          | "[" expr "]"
-                          | "as" ty_cast
-                          | (
-                                "*"
-                                | "/"
-                                | "%"
-                                | "+"
-                                | "-"
-                                | SHL
-                                | ">" ~ ">"
-                                | "&"
-                                | "^"
-                                | "|"
-                                | EQEQ
-                                | NE
-                                | "<"
-                                | LE
-                                | ">" ~ "="
-                                | ">"
-                                | ANDAND
-                                | OROR
-                            ) logic_expr_no_struct_nb_rhs
-
-logic_expr_no_struct_nb_rhs = (
-                                  literal_atom
-                                  | tuple_or_group_expr
-                                  | array_expr
-                                  | expr_with_block_core
-                                  | "const" block
-                                  | "unsafe" block
-                                  | "async" "move"? block
-                                  | "gen" "move"? block
-                                  | "continue" LIFETIME?
-                                  | "_"
-                                  | qpath_expr
-                                  | expr_path ("!" delim_tt)?
-                              )
-                            | "-" logic_expr_no_struct_nb_rhs
-                            | "!" logic_expr_no_struct_nb_rhs
-                            | "*" logic_expr_no_struct_nb_rhs
-                            | "&" ref_mod logic_expr_no_struct_nb_rhs
-                            | ANDAND ref_mod logic_expr_no_struct_nb_rhs
-                            | "let" pat "=" logic_expr_no_struct_nb_rhs
-                            | "return" logic_expr_no_struct_nb_rhs
+logic_expr_no_struct_nb = literal_atom              -> Lit
+                        | tuple_or_group_expr       -> ParenOrTuple
+                        | array_expr                -> Array
+                        | expr_with_block_no_brace  -> BlockLike
+                        | "const" block             -> ConstBlock
+                        | "unsafe" block            -> UnsafeBlock
+                        | "async" "move"? block     -> AsyncBlock
+                        | "gen" "move"? block       -> GenBlock
+                        | "continue" LIFETIME?      -> Continue
+                        | "_"                       -> Underscore
+                        | qpath_expr                -> QPath
+                        | expr_path ("!" delim_tt)? -> PathOrMacro
+                        > postfix
+                          lhs:logic_expr_no_struct_nb DOT field_or_method -> FieldOrMethod
+                        | lhs:logic_expr_no_struct_nb "?"                 -> Try
+                        | lhs:logic_expr_no_struct_nb "(" expr_list? ")"  -> Call
+                        | lhs:logic_expr_no_struct_nb "[" idx:expr "]"    -> Index
+                        > prefix
+                          "-" operand:logic_expr_no_struct_nb            -> Neg
+                        | "!" operand:logic_expr_no_struct_nb            -> Not
+                        | "*" operand:logic_expr_no_struct_nb            -> Deref
+                        | "&" ref_mod operand:logic_expr_no_struct_nb    -> Ref
+                        | ANDAND ref_mod operand:logic_expr_no_struct_nb -> Ref2
+                        > postfix
+                          lhs:logic_expr_no_struct_nb "as" ty:ty_cast -> Cast
+                        > left
+                          lhs:logic_expr_no_struct_nb "*" rhs:logic_expr_no_struct_nb -> Mul
+                        | lhs:logic_expr_no_struct_nb "/" rhs:logic_expr_no_struct_nb -> Div
+                        | lhs:logic_expr_no_struct_nb "%" rhs:logic_expr_no_struct_nb -> Rem
+                        > left
+                          lhs:logic_expr_no_struct_nb "+" rhs:logic_expr_no_struct_nb -> Add
+                        | lhs:logic_expr_no_struct_nb "-" rhs:logic_expr_no_struct_nb -> Sub
+                        > left
+                          lhs:logic_expr_no_struct_nb SHL rhs:logic_expr_no_struct_nb -> Shl
+                        | lhs:logic_expr_no_struct_nb ">" ~ ">" rhs:logic_expr_no_struct_nb -> Shr
+                        > left
+                          lhs:logic_expr_no_struct_nb "&" rhs:logic_expr_no_struct_nb -> BitAnd
+                        > left
+                          lhs:logic_expr_no_struct_nb "^" rhs:logic_expr_no_struct_nb -> BitXor
+                        > left
+                          lhs:logic_expr_no_struct_nb "|" rhs:logic_expr_no_struct_nb -> BitOr
+                        > nonassoc
+                          lhs:logic_expr_no_struct_nb EQEQ rhs:logic_expr_no_struct_nb -> Eq
+                        | lhs:logic_expr_no_struct_nb NE rhs:logic_expr_no_struct_nb -> Ne
+                        | lhs:logic_expr_no_struct_nb "<" rhs:logic_expr_no_struct_nb -> Lt
+                        | lhs:logic_expr_no_struct_nb LE rhs:logic_expr_no_struct_nb -> Le
+                        | lhs:logic_expr_no_struct_nb ">" ~ "=" rhs:logic_expr_no_struct_nb -> Ge
+                        | lhs:logic_expr_no_struct_nb ">" rhs:logic_expr_no_struct_nb -> Gt
+                        > prefix
+                          "let" pat "=" operand:logic_expr_no_struct_nb -> LetExpr
+                        > left
+                          lhs:logic_expr_no_struct_nb ANDAND rhs:logic_expr_no_struct_nb -> And
+                        > left
+                          lhs:logic_expr_no_struct_nb OROR rhs:logic_expr_no_struct_nb -> Or
+                        > prefix
+                          "return" operand:logic_expr_no_struct_nb -> Return
 
 logic_expr_no_struct = literal_atom              -> Lit
                      | tuple_or_group_expr       -> ParenOrTuple

@@ -63,6 +63,10 @@ mode DIV_OK : DEFAULT {
     KW_ELSE       = "else" -> goto(DEFAULT)
     KW_DO         = "do" -> goto(DEFAULT)
     KW_EXTENDS    = "extends" -> goto(DEFAULT)
+    KW_IF         = "if" -> goto(EXPECT_HEADER_LPAREN_TOP)
+    KW_WHILE      = "while" -> goto(EXPECT_HEADER_LPAREN_TOP)
+    KW_FOR        = "for" -> goto(EXPECT_HEADER_LPAREN_TOP)
+    KW_WITH       = "with" -> goto(EXPECT_HEADER_LPAREN_TOP)
 }
 
 start source_file = stmt_list

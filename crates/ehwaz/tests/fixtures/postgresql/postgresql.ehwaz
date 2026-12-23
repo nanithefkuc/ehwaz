@@ -564,7 +564,8 @@ create_body = create_temp_prefix create_after_temp
             | "AGGREGATE"i create_aggr_rest
             | "OPERATOR"i create_operator_rest
             | "COLLATION"i if_not_exists_qname (LPAREN definition RPAREN | "FROM"i qualified_name)
-            | "DEFAULT"i? "CONVERSION"i qualified_name "FOR"i sconst "TO"i sconst "FROM"i func_name
+            | "DEFAULT"i? "CONVERSION"i qualified_name "FOR"i sconst "TO"i sconst "FROM"i
+                  qualified_name
             | "CAST"i LPAREN typename "AS"i typename RPAREN cast_impl
                   ("AS"i ("ASSIGNMENT"i | "IMPLICIT"i))?
             | "TRANSFORM"i "FOR"i typename "LANGUAGE"i col_id LPAREN transform_elem_list RPAREN
@@ -573,7 +574,7 @@ create_body = create_temp_prefix create_after_temp
             | "FOREIGN"i "TABLE"i if_not_exists_qname create_foreign_table_body
             | "SERVER"i if_not_exists_ident ("TYPE"i sconst)? ("VERSION"i sconst)? "FOREIGN"i
                   "DATA"i "WRAPPER"i col_id ("OPTIONS"i LPAREN create_generic_options RPAREN)?
-            | "ACCESS"i "METHOD"i col_id "TYPE"i ("TABLE"i | "INDEX"i) "HANDLER"i func_name
+            | "ACCESS"i "METHOD"i col_id "TYPE"i ("TABLE"i | "INDEX"i) "HANDLER"i qualified_name
             | "TABLESPACE"i col_id ("OWNER"i role_spec)? "LOCATION"i sconst
                   ("WITH"i LPAREN reloptions RPAREN)?
             | "TEXT"i "SEARCH"i ("CONFIGURATION"i | "DICTIONARY"i | "PARSER"i | "TEMPLATE"i)
@@ -841,7 +842,6 @@ seq_opt_elem = "AS"i simple_typename
 
 create_schema_rest = "IF"i "NOT"i "EXISTS"i
                          (col_id ("AUTHORIZATION"i role_spec)? | "AUTHORIZATION"i role_spec)
-                         schema_stmt*
                    | col_id_not_if ("AUTHORIZATION"i role_spec)? schema_stmt*
                    | "AUTHORIZATION"i role_spec schema_stmt*
 
@@ -960,7 +960,7 @@ create_func_opt_base = "AS"i sconst (COMMA sconst)?
                      | "PARALLEL"i non_reserved_word
                      | "COST"i numeric_only
                      | "ROWS"i numeric_only
-                     | "SUPPORT"i func_name
+                     | "SUPPORT"i qualified_name
 
 func_transform_type = "FOR"i "TYPE"i typename
 
@@ -1097,21 +1097,26 @@ pub_all_obj_list = pub_all_obj (COMMA pub_all_obj)*
 pub_all_obj = "TABLES"i
             | "SEQUENCES"i
 
-pub_obj_list = pub_obj_first (COMMA pub_obj_next)*
+pub_obj_list = pub_in_table
+             | pub_in_schema
 
-pub_obj_first = "TABLE"i pub_table_spec
-              | "TABLES"i "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
+pub_in_table = "TABLE"i pub_table_spec
+             | pub_in_table COMMA pub_table_cont
+             | pub_in_schema COMMA "TABLE"i pub_table_spec
 
-pub_obj_next = "TABLE"i pub_table_spec
-             | "TABLES"i
-                   (
-                       "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
-                       | attrs? STAR? opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
-                   )
-             | "ONLY"i (qualified_name | LPAREN qualified_name RPAREN) opt_column_list?
-                   ("WHERE"i LPAREN a_expr RPAREN)?
-             | "CURRENT_SCHEMA"i
-             | col_id_not_tables attrs? STAR? opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
+pub_in_schema = "TABLES"i "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
+              | pub_in_schema COMMA pub_schema_cont
+              | pub_in_table COMMA "TABLES"i "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
+
+pub_table_cont = "TABLE"i pub_table_spec
+               | "TABLES"i attrs? STAR? opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
+               | "ONLY"i (qualified_name | LPAREN qualified_name RPAREN) opt_column_list?
+                     ("WHERE"i LPAREN a_expr RPAREN)?
+               | col_id_not_tables attrs? STAR? opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
+
+pub_schema_cont = "TABLES"i "IN"i "SCHEMA"i (col_id | "CURRENT_SCHEMA"i)
+                | "CURRENT_SCHEMA"i
+                | col_id_not_tables
 
 pub_table_spec = relation_expr opt_column_list? ("WHERE"i LPAREN a_expr RPAREN)?
 
@@ -1124,20 +1129,36 @@ stats_expr = col_id
 create_aggr_rest = func_name aggr_args LPAREN definition RPAREN
                  | func_name LPAREN old_aggr_def RPAREN
 
-old_aggr_def = col_label EQ def_elem_arg (COMMA def_elem)*
+old_aggr_def = (IDENT | QIDENT) EQ def_elem_arg (COMMA def_elem)*
 
 aggr_args = LPAREN
                 (
                     STAR
-                    | "ORDER"i "BY"i func_arg_types
-                    | func_arg_types ("ORDER"i "BY"i func_arg_types)?
+                    | "ORDER"i "BY"i aggr_arg_types
+                    | aggr_arg_types ("ORDER"i "BY"i aggr_arg_types)?
                 )? RPAREN
+
+aggr_arg_types = aggr_arg_type (COMMA aggr_arg_type)*
+
+aggr_arg_type = func_arg_mode aggr_arg_body
+              | aggr_arg_body
+
+aggr_arg_body = "SETOF"i func_simple_typename opt_array_bounds?
+              | non_generic_typename opt_array_bounds?
+              | type_func_name aggr_arg_after_name?
+
+aggr_arg_after_name = func_arg_mode func_type
+                    | func_type
+                    | attrs (PERCENT "TYPE"i | opt_type_modifiers? opt_array_bounds?)
+                    | PERCENT "TYPE"i
+                    | opt_type_modifiers opt_array_bounds?
+                    | opt_array_bounds
 
 opclass_item_list = opclass_item (COMMA opclass_item)*
 
 opclass_item = "OPERATOR"i ICONST any_operator (LPAREN typename (COMMA typename)? RPAREN)?
                    ("FOR"i ("SEARCH"i | "ORDER"i "BY"i qualified_name))?
-             | "FUNCTION"i ICONST (LPAREN typename (COMMA typename)? RPAREN)? func_name
+             | "FUNCTION"i ICONST (LPAREN typename (COMMA typename)? RPAREN)? qualified_name
                    (LPAREN func_arg_types? RPAREN)?
              | "STORAGE"i typename
 
@@ -1149,9 +1170,9 @@ transform_elem_list = transform_elem (COMMA transform_elem)?
 
 transform_elem = ("FROM"i "SQL"i | "TO"i "SQL"i) "WITH"i "FUNCTION"i function_with_argtypes
 
-fdw_opt = "HANDLER"i func_name
+fdw_opt = "HANDLER"i qualified_name
         | "NO"i "HANDLER"i
-        | "VALIDATOR"i func_name
+        | "VALIDATOR"i qualified_name
         | "NO"i "VALIDATOR"i
 
 create_generic_options = create_generic_opt_elem (COMMA create_generic_opt_elem)*
@@ -1172,7 +1193,8 @@ foreign_table_elem = table_constraint
                    | col_id_not_exclude typename ("OPTIONS"i LPAREN create_generic_options RPAREN)?
                          opt_collate_clause? col_constraint*
 
-create_lang_opts = "HANDLER"i func_name ("INLINE"i func_name)? ("VALIDATOR"i func_name)?
+create_lang_opts = "HANDLER"i qualified_name ("INLINE"i qualified_name)?
+                       ("VALIDATOR"i qualified_name)?
 
 // === DDL: DROP Statements ===
 
@@ -1368,7 +1390,6 @@ alter_table_cmd = "ADD"i "COLUMN"i if_not_exists_col_def
                 | ("DISABLE"i | "ENABLE"i | "FORCE"i | "NO"i "FORCE"i) "ROW"i "LEVEL"i "SECURITY"i
                 | "CLUSTER"i "ON"i col_id
                 | "SET"i "WITHOUT"i ("CLUSTER"i | "OIDS"i)
-                | "SET"i "WITH"i "OIDS"i
                 | "SET"i ("LOGGED"i | "UNLOGGED"i)
                 | "SET"i "ACCESS"i "METHOD"i (col_id | "DEFAULT"i)
                 | "SET"i "TABLESPACE"i col_id
@@ -1446,9 +1467,12 @@ alter_domain_action = alter_obj_common
 
 domain_constraint = ("CONSTRAINT"i col_id)?
                         (
-                            "CHECK"i LPAREN a_expr RPAREN table_constraint_attr*
-                            | "NOT"i "NULL"i table_constraint_attr*
+                            "CHECK"i LPAREN a_expr RPAREN domain_constraint_attr*
+                            | "NOT"i "NULL"i domain_constraint_attr*
                         )
+
+domain_constraint_attr = "NOT"i "VALID"i
+                       | "NO"i "INHERIT"i
 
 alter_func_action = "RENAME"i "TO"i col_id
                   | "OWNER"i "TO"i role_spec
@@ -1594,8 +1618,9 @@ if_exists_role_list_not_mapping = "IF"i "EXISTS"i role_list
                                 | col_id_not_if_mapping (COMMA role_id)*
 
 if_exists_func_list = "IF"i "EXISTS"i function_with_argtypes_list
-                    | func_name_not_if (LPAREN func_arg_types? RPAREN)?
-                          (COMMA function_with_argtypes)*
+                    | func_name_not_if LPAREN func_arg_types? RPAREN (COMMA function_with_argtypes)*
+                    | type_func_name_keyword (COMMA function_with_argtypes)*
+                    | col_id_not_if attrs? (COMMA function_with_argtypes)*
 
 if_exists_aggr_list = "IF"i "EXISTS"i aggr_with_argtypes_list
                     | func_name_not_if aggr_args (COMMA aggr_with_argtypes)*
@@ -1743,10 +1768,12 @@ refresh_matview_stmt = "REFRESH"i "MATERIALIZED"i "VIEW"i "CONCURRENTLY"i? quali
 
 // === COPY / TRUNCATE / LOCK ===
 
-copy_stmt = "COPY"i "BINARY"i? qualified_name opt_column_list? ("FROM"i | "TO"i) "PROGRAM"i?
-                (sconst | "STDIN"i | "STDOUT"i) copy_opt_list? where_clause?
+copy_stmt = "COPY"i "BINARY"i? qualified_name opt_column_list? copy_dir
           | "COPY"i LPAREN preparable_stmt RPAREN "TO"i "PROGRAM"i? (sconst | "STDOUT"i)
                 copy_opt_list?
+
+copy_dir = "FROM"i "PROGRAM"i? (sconst | "STDIN"i | "STDOUT"i) copy_opt_list? where_clause?
+         | "TO"i "PROGRAM"i? (sconst | "STDIN"i | "STDOUT"i) copy_opt_list?
 
 copy_opt_list = "WITH"i? LPAREN copy_generic_opt_list RPAREN
               | "WITH"i copy_legacy_opt*
@@ -1869,7 +1896,9 @@ grant_role_opt = ("ADMIN"i | "INHERIT"i | "SET"i) ("OPTION"i | "TRUE"i | "FALSE"
 
 function_with_argtypes_list = function_with_argtypes (COMMA function_with_argtypes)*
 
-function_with_argtypes = func_name (LPAREN func_arg_types? RPAREN)?
+function_with_argtypes = func_name LPAREN func_arg_types? RPAREN
+                       | type_func_name_keyword
+                       | col_id attrs?
 
 func_arg_types = func_arg_type (COMMA func_arg_type)*
 
@@ -2334,12 +2363,12 @@ json_expr = "JSON"i LPAREN b_expr json_format? json_key_uniqueness? RPAREN
 json_object_body = json_returning
                  | c_expr "VALUE"i b_expr json_format? (COMMA json_name_and_value)*
                        json_null_clause? json_key_uniqueness? json_returning?
-                 | a_expr
-                       (
-                           COLON b_expr json_format? (COMMA json_name_and_value)* json_null_clause?
+                 | a_expr json_object_after_a_expr
+
+json_object_after_a_expr = COLON b_expr json_format? (COMMA json_name_and_value)* json_null_clause?
                                json_key_uniqueness? json_returning?
-                           | (COMMA a_expr)*
-                       )
+                               -> Colon
+                         | (COMMA a_expr)* -> LegacyFunc
 
 json_agg_expr = "JSON_OBJECTAGG"i LPAREN json_name_and_value json_null_clause? json_key_uniqueness?
                     json_returning? RPAREN
@@ -2386,7 +2415,9 @@ json_table = "JSON_TABLE"i LPAREN a_expr json_format? COMMA a_expr ("AS"i col_id
 json_table_col_list = json_table_col (COMMA json_table_col)*
 
 json_table_col = col_id_not_nested "FOR"i "ORDINALITY"i
-               | col_id_not_nested typename json_format? "EXISTS"i? ("PATH"i sconst)? json_wrapper?
+               | col_id_not_nested typename json_format? "EXISTS"i ("PATH"i sconst)? json_wrapper?
+                     json_quotes? json_on_error?
+               | col_id_not_nested typename json_format? ("PATH"i sconst)? json_wrapper?
                      json_quotes? json_behavior_clause*
                | "NESTED"i "PATH"i? sconst ("AS"i col_id)? "COLUMNS"i LPAREN json_table_col_list
                      RPAREN
@@ -2502,7 +2533,10 @@ numeric_only = FCONST
 
 col_id = IDENT
        | QIDENT
-       | unreserved_keyword
+       | "OPERATOR"i
+       | "ROLLUP"i
+       | "CUBE"i
+       | unreserved_keyword_shared
        | col_name_keyword
 
 col_id_not_recursive = IDENT
@@ -2552,7 +2586,10 @@ col_id_not_domain = IDENT
 
 col_id_not_if = IDENT
               | QIDENT
-              | unreserved_keyword_not_if
+              | "OPERATOR"i
+              | "ROLLUP"i
+              | "CUBE"i
+              | unreserved_keyword_shared_not_if
               | col_name_keyword
 
 col_id_not_exclude = IDENT
@@ -2602,12 +2639,12 @@ col_id_not_tables = IDENT
 
 type_func_name = IDENT
                | QIDENT
-               | unreserved_keyword_type_func
+               | unreserved_keyword_shared
                | type_func_name_keyword
 
 type_func_name_not_if = IDENT
                       | QIDENT
-                      | unreserved_keyword_type_func_not_if
+                      | unreserved_keyword_shared_not_if
                       | type_func_name_keyword
 
 non_reserved_word = IDENT
@@ -2655,44 +2692,48 @@ bare_col_label = IDENT
                | QIDENT
                | bare_label_keyword
 
-unreserved_keyword = "ABSOLUTE"i
-                   | "ADD"i
-                   | "BACKWARD"i
-                   | "CLASS"i
-                   | "CONNECTION"i
-                   | "CUBE"i
-                   | "DOMAIN"i
-                   | "DROP"i
-                   | "EXCLUDE"i
-                   | "FAMILY"i
-                   | "FIRST"i
-                   | "FORWARD"i
-                   | "GROUPS"i
-                   | "IF"i
-                   | "LAST"i
-                   | "MAPPING"i
-                   | "NESTED"i
-                   | "NEXT"i
-                   | "NULLS"i
-                   | "OPERATOR"i
-                   | "OWNER"i
-                   | "PARTITION"i
-                   | "PREPARE"i
-                   | "PRIOR"i
-                   | "RANGE"i
-                   | "RECURSIVE"i
-                   | "REFRESH"i
-                   | "RELATIVE"i
-                   | "RENAME"i
-                   | "RESET"i
+unreserved_keyword_shared_not_if = "ABSOLUTE"i
+                                 | "ADD"i
+                                 | "BACKWARD"i
+                                 | "CLASS"i
+                                 | "CONNECTION"i
+                                 | "DOMAIN"i
+                                 | "DROP"i
+                                 | "EXCLUDE"i
+                                 | "FAMILY"i
+                                 | "FIRST"i
+                                 | "FORWARD"i
+                                 | "GROUPS"i
+                                 | "LAST"i
+                                 | "MAPPING"i
+                                 | "NESTED"i
+                                 | "NEXT"i
+                                 | "NULLS"i
+                                 | "OWNER"i
+                                 | "PARTITION"i
+                                 | "PREPARE"i
+                                 | "PRIOR"i
+                                 | "RANGE"i
+                                 | "RECURSIVE"i
+                                 | "REFRESH"i
+                                 | "RELATIVE"i
+                                 | "RENAME"i
+                                 | "RESET"i
+                                 | "ROWS"i
+                                 | "SAVEPOINT"i
+                                 | "SCHEMA"i
+                                 | "SET"i
+                                 | "TABLES"i
+                                 | "TABLESPACE"i
+                                 | unreserved_keyword_core
+
+unreserved_keyword_shared = "IF"i
+                          | unreserved_keyword_shared_not_if
+
+unreserved_keyword = "OPERATOR"i
                    | "ROLLUP"i
-                   | "ROWS"i
-                   | "SAVEPOINT"i
-                   | "SCHEMA"i
-                   | "SET"i
-                   | "TABLES"i
-                   | "TABLESPACE"i
-                   | unreserved_keyword_core
+                   | "CUBE"i
+                   | unreserved_keyword_shared
 
 unreserved_keyword_not_recursive = "ABSOLUTE"i
                                  | "ADD"i
@@ -2769,77 +2810,6 @@ unreserved_keyword_not_set = "ABSOLUTE"i
                            | "TABLES"i
                            | "TABLESPACE"i
                            | unreserved_keyword_core
-
-unreserved_keyword_type_func = "ABSOLUTE"i
-                             | "ADD"i
-                             | "BACKWARD"i
-                             | "CLASS"i
-                             | "CONNECTION"i
-                             | "DOMAIN"i
-                             | "DROP"i
-                             | "EXCLUDE"i
-                             | "FAMILY"i
-                             | "FIRST"i
-                             | "FORWARD"i
-                             | "GROUPS"i
-                             | "IF"i
-                             | "LAST"i
-                             | "MAPPING"i
-                             | "NESTED"i
-                             | "NEXT"i
-                             | "NULLS"i
-                             | "OWNER"i
-                             | "PARTITION"i
-                             | "PREPARE"i
-                             | "PRIOR"i
-                             | "RANGE"i
-                             | "RECURSIVE"i
-                             | "REFRESH"i
-                             | "RELATIVE"i
-                             | "RENAME"i
-                             | "RESET"i
-                             | "ROWS"i
-                             | "SAVEPOINT"i
-                             | "SCHEMA"i
-                             | "SET"i
-                             | "TABLES"i
-                             | "TABLESPACE"i
-                             | unreserved_keyword_core
-
-unreserved_keyword_type_func_not_if = "ABSOLUTE"i
-                                    | "ADD"i
-                                    | "BACKWARD"i
-                                    | "CLASS"i
-                                    | "CONNECTION"i
-                                    | "DOMAIN"i
-                                    | "DROP"i
-                                    | "EXCLUDE"i
-                                    | "FAMILY"i
-                                    | "FIRST"i
-                                    | "FORWARD"i
-                                    | "GROUPS"i
-                                    | "LAST"i
-                                    | "MAPPING"i
-                                    | "NESTED"i
-                                    | "NEXT"i
-                                    | "NULLS"i
-                                    | "OWNER"i
-                                    | "PARTITION"i
-                                    | "PREPARE"i
-                                    | "PRIOR"i
-                                    | "RANGE"i
-                                    | "RECURSIVE"i
-                                    | "REFRESH"i
-                                    | "RELATIVE"i
-                                    | "RENAME"i
-                                    | "RESET"i
-                                    | "ROWS"i
-                                    | "SAVEPOINT"i
-                                    | "SCHEMA"i
-                                    | "SET"i
-                                    | "TABLES"i
-                                    | "TABLESPACE"i
-                                    | unreserved_keyword_core
 
 unreserved_keyword_window = "ABSOLUTE"i
                           | "ADD"i
@@ -3096,44 +3066,6 @@ unreserved_keyword_not_domain = "ABSOLUTE"i
                               | "TABLES"i
                               | "TABLESPACE"i
                               | unreserved_keyword_core
-
-unreserved_keyword_not_if = "ABSOLUTE"i
-                          | "ADD"i
-                          | "BACKWARD"i
-                          | "CLASS"i
-                          | "CONNECTION"i
-                          | "CUBE"i
-                          | "DOMAIN"i
-                          | "DROP"i
-                          | "EXCLUDE"i
-                          | "FAMILY"i
-                          | "FIRST"i
-                          | "FORWARD"i
-                          | "GROUPS"i
-                          | "LAST"i
-                          | "MAPPING"i
-                          | "NESTED"i
-                          | "NEXT"i
-                          | "NULLS"i
-                          | "OPERATOR"i
-                          | "OWNER"i
-                          | "PARTITION"i
-                          | "PREPARE"i
-                          | "PRIOR"i
-                          | "RANGE"i
-                          | "RECURSIVE"i
-                          | "REFRESH"i
-                          | "RELATIVE"i
-                          | "RENAME"i
-                          | "RESET"i
-                          | "ROLLUP"i
-                          | "ROWS"i
-                          | "SAVEPOINT"i
-                          | "SCHEMA"i
-                          | "SET"i
-                          | "TABLES"i
-                          | "TABLESPACE"i
-                          | unreserved_keyword_core
 
 unreserved_keyword_not_exclude = "ABSOLUTE"i
                                | "ADD"i

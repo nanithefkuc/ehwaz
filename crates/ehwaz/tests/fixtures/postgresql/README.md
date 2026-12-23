@@ -1,6 +1,6 @@
 # PostgreSQL 18 SQL Grammar Fixture
 
-This fixture is a stress-test grammar for Ehwaz v2 targeting the **IELR(1)** engine (`--engine ielr`) — demonstrating real-world **LR(1) \ LALR(1)** state splitting, ASCII case-insensitive keyword literals (`"SELECT"i`), tag-matched modal dollar-quoted string delimiters (`push(DOLLAR_STR, tag)` / `match_tag(else: skip) pop`), nested `/* /* ... */ */` block comments, and exact row-deduplicated CombTable compression.
+This fixture is a stress-test grammar for Ehwaz v2 targeting **both LALR(1) and IELR(1)** (`--engine lalr` / `--engine ielr`) — conflict-free under both engines just like PostgreSQL's official `gram.y` (`%expect 0`) — with ASCII case-insensitive keyword literals (`"SELECT"i`), tag-matched modal dollar-quoted string delimiters (`push(DOLLAR_STR, tag)` / `match_tag(else: skip) pop`), nested `/* /* ... */ */` block comments, and exact row-deduplicated CombTable compression.
 
 ## Scope
 
@@ -22,35 +22,41 @@ This fixture is a stress-test grammar for Ehwaz v2 targeting the **IELR(1)** eng
 
 ## Grammar & Engine Metrics
 
-- **File**: `postgresql.ehwaz` (575 rules, 530 terminals; width-100 formatted, zero diagnostics under `--engine ielr`)
-- **IELR(1) vs. LALR(1)**:
-  - `--engine lalr`: **13,518** `LR(1) \ LALR(1)` conflicts (due to shared keyword subsets like `col_id`, `type_func_name`, and `col_label` appearing in distinct DDL/DML lookahead contexts).
-  - `--engine ielr`: **0 conflicts, 0 warnings** (`11,561` states, `531` terminal columns, `1,701` nonterminals).
+- **File**: `postgresql.ehwaz` (`583` rules, `530` terminals; width-100 formatted, zero diagnostics under both `--engine lalr` and `--engine ielr`)
+- **LALR(1) & IELR(1) — Conflict-Free Parity with `gram.y` (`%expect 0`)**:
+  - Sharing `unreserved_keyword_shared` / `unreserved_keyword_shared_not_if` between `col_id` and `type_func_name` (fixing 13,370 R/R conflicts), factoring `function_with_argtypes` / `if_exists_func_list` and 6 `qualified_name` callers per `gram.y:8440–8470` (fixing 76 R/R conflicts), and matching `old_aggr_def` / `aggr_arg_types` per `gram.y:6560` (fixing 72 R/R conflicts) eliminated all **13,518** prior LALR(1) conflicts.
+  - `--engine lalr`: **0 conflicts, 0 warnings** (`7,981` states, `531` terminal columns, `1,723` nonterminals).
+  - `--engine ielr`: **0 conflicts, 0 warnings** (`7,981` states, **`split_states: 0`**).
 - **Exact CombTable compression (`emit::rust::lr_compress`)**:
-  - `ACTION`: `6,138,891` dense cells (`24.56 MB`) -> `10,371` unique rows, `1,549,501` comb cells (`9.36 MB`, **2.6× smaller**).
-  - `GOTO`: `19,665,261` dense cells (`39.33 MB`) -> `2,049` unique rows, `39,268` comb cells (`0.19 MB`, **208.8× smaller**).
-  - **Combined static tables**: `63.89 MB` -> **`9.55 MB`** (**6.7× smaller**).
-- **Compile times**: `0.53s` (`ehwaz check --engine ielr`), `1.28s` (`ehwaz generate --engine ielr`), `4.31s` (`rustc --release` under `#![deny(warnings)]`).
+  - Combined static tables shrink **7.9×** (`44.45 MB` dense -> `5.62 MB` comb; `GOTO` `38,771` data cells), cutting generated `pg_parser.rs` in half (`28 MB` -> `14 MB`).
 
-## Oracle Verification
+## Oracle Verification & Deep AST Parity
 
 Verified against **`libpg_query 18.1.0`** (`pg_query = "18.1.0"` crate, compiled from PostgreSQL 18.1's real C Bison/Flex parser) across all **237** SQL regression test files in **`postgres/postgres` `REL_18_STABLE`** (commit `aafb084`, `src/test/regress/sql/*.sql`): **52,275** extracted SQL statements (`4.45 MB`), classified by `libpg_query 18.1.0` into **51,555 valid** and **720 invalid** statements across **106** statement kinds.
 
 | Metric | Result |
 | --- | --- |
 | Total statements (`src/test/regress/sql/*.sql`) | **52,275** (`4.45 MB`, 237 files) |
-| Oracle (`libpg_query 18.1.0`) classification time | `0.469s` (`9.50 MB/s`) |
-| Ehwaz IELR(1) generated Rust parse time | **`0.115s` (`38.75 MB/s`, 4.1× faster than `libpg_query`)** |
-| **Recall on `libpg_query`-valid statements** | **51,551 / 51,555 (99.99%)** |
-| **Negative rejection on `libpg_query`-invalid statements** | **654 / 720 (90.83%)** |
-| **Overall agreement (`both_ok + both_err`)** | **52,205 / 52,275 (99.87%)** |
-| **Top-level structural AST kind parity vs. `libpg_query`** | **51,428 / 51,428 (100.00%)** |
+| Confusion Matrix (`TP` / `TN` / `FR` / `FA`) | `51,551` / `664` / `4` / `56` |
+| Precision / Recall / Specificity (TNR) / F1 | **99.89%** / **99.99%** / **92.22%** / **99.94%** |
+| Overall agreement (`both_ok + both_err`) | **52,215 / 52,275 (99.89%)** |
+| Ehwaz LALR(1) generated Rust parse time | **`0.121s` (`36.88 MB/s`)** (`~4×` faster than C `libpg_query`) |
+| Top-level statement kind parity (all 106 PG kinds) | **51,551 / 51,551 (100.00%)** |
+| **Deep CST-to-AST Skeleton Parity (`both_ok`)** | **51,381 / 51,551 (99.67%)** (`PG=339,507`, `EH=339,474` nodes) |
 
-Per-statement-kind recall reaches **100.00%** on **105 of 106** PostgreSQL statement kinds (including `InsertStmt` 5,737/5,737, `CreateStmt` 4,407/4,407, `DropStmt` 3,297/3,297, `AlterTableStmt` 2,567/2,567, `VariableSetStmt` 2,459/2,459, `ExplainStmt` 2,213/2,213, `TransactionStmt` 1,739/1,739, `CreateFunctionStmt` 1,047/1,047, `UpdateStmt` 958/958, `IndexStmt` 818/818, `VacuumStmt` 502/502, `ViewStmt` 478/478, `DeleteStmt` 475/475, `GrantStmt` 404/404, `CreateTrigStmt` 386/386, `DefineStmt` 350/350, `CopyStmt` 308/308, `FetchStmt` 291/291, and `MergeStmt` 272/272) and **99.98%** (`18,132 / 18,136`) on `SelectStmt`.
+- **Deep AST parity breakdown by category**: `SelectStmt` `17,984 / 18,132 (99.18%)`, `DML` `7,436 / 7,442 (99.92%)`, `DDL` `16,505 / 16,505 (100.00%)`, `Other` `9,456 / 9,472 (99.83%)` — covering `Select=29,924`, `SetOp=586`, `WithCTE=389`, `Join=1,698`, `SubLink=631`, `Explain=2,213`, `Bin=12,675`, `Bool=1,587`, `Not=228`, `Is=568`, `Unary=174`, `TypeCast=8,850`, `FuncCall=13,599`, `Case=118`, `Insert=5,805`, `Update=1,020`, `Delete=506`, `Merge=301`, `CreateTable=4,407`, `AlterTable=2,318`, `Drop=3,297`.
+- **Exhaustive classification of all 170 remaining deep AST mismatches (0 genuine grammar bugs)**:
+  - `133`: `libpg_query` lexer promotes integer literals `> i32::MAX` to `AConst(Float)`.
+  - `20`: `gram.y` lowers `x NOT IN (SELECT ...)` to `Not(SubLink(Any, x, q))`.
+  - `14`: `gram.y` wraps unescaped `SIMILAR TO pat` in `similar_to_escape(pat)`.
+  - `2`: `gram.y` unwraps double-parenthesized subqueries in `= ANY((SELECT ...))` / `IN ((VALUES ...))` to `SubLink(Any)`.
+  - `1`: projector diff (`U&"real\00A7_name"` Unicode escape decoding omitted in `norm_ident`, `encoding.sql:74`).
+- *(Normalizations: transparent parens unwrap, unquoted ident lowercasing / quoted unescaping, associative `AND`/`OR` flattening, `!=` -> `<>` and `pg_catalog.` stripping, `TABLE r` -> `SimpleSelect`, `DROP` default `Restrict`, `PARTITION OF` `inh=1`, `doNegate()` numeric sign folding, PG special-form rewrites for `AT TIME ZONE`/`POSITION`/`SUBSTRING`/`TRIM`/`OVERLAPS`/`LIKE ESCAPE`/`SIMILAR TO ESCAPE`/`IS NORMALIZED`, typed string literals -> `TypeCast(Lit Str)`, subscript `Indir`, `ALTER ... OWNER TO`/`SET LOGGED` -> `AlterTableStmt`, `CROSS JOIN` normalization, plain `GROUP BY` unwrap.)*
+- Per-statement-kind recall reaches **100.00%** on **105 of 106** PostgreSQL statement kinds and **99.98%** (`18,132 / 18,136`) on `SelectStmt`.
 
 ## Documented Syntactic vs. Hand-Coded C Boundaries
 
 - **The 4 `libpg_query`-valid misses (out of 51,555)**:
   1. `create_operator.sql:14` (`SELECT 2 !=/**/ 1`) and `create_operator.sql:15` (`SELECT 2 !=-- comment ...`): PostgreSQL's `scan.l` runs a C `yyless()` hook to split `/*` and `--` off the end of an operator token after maximal-munch scanning; a pure lookahead-free byte DFA matches `!=/` or `!=-` as an `OP` token.
   2. `subselect.sql:8` (`SELECT ((SELECT 2) UNION SELECT 2)`) and `subselect.sql:9` (`SELECT (((SELECT 2)) UNION SELECT 2)`): PostgreSQL's `gram.y` (lines 12798–12814) resolves the shift/reduce conflict between scalar `(expr)` and parenthesized set-op `((SELECT ...) UNION ...)` via a `%prec UMINUS` precedence override on `)` inside `c_expr`.
-- **The 66 `ehwaz_only_ok` negative tests (out of 720)**: Mostly semantic/validation errors enforced in C inside PostgreSQL's `gram.y` semantic actions or `scan.l` C hooks rather than the CFG itself (e.g., `PARTITION BY MAGIC`, `SET WITH OIDS`, `ALTER INDEX ... ALTER COLUMN 0`, `ENFORCED NOT ENFORCED`, `SKIP LOCKED` combined with `WITH TIES`, `COPY ... TO stdout WHERE ...`, `CREATE SCHEMA IF NOT EXISTS ... CREATE TABLE ...`, and unspaced trailing identifier after numeric literal `123abc` / `0x0o`).
+- **The 56 `ehwaz_only_ok` negative tests (out of 720, down from 66 after tightening `COPY`, `ALTER TABLE SET WITH OIDS`, `CREATE SCHEMA IF NOT EXISTS`, `ALTER DOMAIN`, `PUBLICATION`, and `JSON_TABLE EXISTS`)**: Mostly semantic/validation errors enforced in C inside PostgreSQL's `gram.y` semantic actions or `scan.l` C hooks rather than the CFG itself (e.g., `PARTITION BY MAGIC`, `ALTER INDEX ... ALTER COLUMN 0`, `ENFORCED NOT ENFORCED`, `SKIP LOCKED` combined with `WITH TIES`, and unspaced trailing identifier after numeric literal `123abc` / `0x0o`).
