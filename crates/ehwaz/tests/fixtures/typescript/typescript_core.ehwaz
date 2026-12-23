@@ -1,0 +1,1122 @@
+// TypeScript 6.0 / ES2025 Core Grammar for Ehwaz v2 (Packrat + Pratt + Modal Lexer)
+//
+// Shared by `typescript.ehwaz` (`.ts`, angle-bracket type assertions) and
+// `tsx.ehwaz` (`.tsx`, JSX elements & fragments).
+//
+// Lexer highlights:
+// - Regex vs. division disambiguation via `DEFAULT` (regex allowed) and `DIV_OK`
+//   (division allowed), plus `AFTER_DOT` so keyword property names (`obj.in / 2`)
+//   transition to `DIV_OK`.
+// - Full template literal nesting (`` `...${ { a: x / 2 } }...` ``) via paired
+//   `TEMPLATE` / `TEMPLATE_EXPR` / `TEMPLATE_EXPR_DIV` / `BRACE_DEFAULT` / `BRACE_DIV`.
+// - ECMAScript block-comment LineTerminator rule: single-line `/* ... */` is skipped,
+//   while multi-line `/* ...\n... */` emits `NL` on `*/` so ASI behaves per spec.
+// - Single `>` token combined with `~` for `>=`, `>>`, `>>>`, `>>=`, `>>>=` so
+//   arbitrarily nested generic types (`Map<K, Array<V>>`) never collide with shifts.
+
+// === Whitespace, Comments & Newlines ===
+
+skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+skip /#![^\r\n\u{2028}\u{2029}]*/ -> bof
+skip /\/\/[^\r\n\u{2028}\u{2029}]*/
+// Single-line block comments (no LineTerminator) do NOT trigger ASI.
+skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
+// Multi-line block comments DO act as a LineTerminator (`NL`) for ASI.
+skip "/*" -> push(BLOCK_COMMENT)
+
+NL = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+
+mode BLOCK_COMMENT {
+    eof error
+    NL_COMMENT_END = "*/" -> as NL pop
+    skip /[^*]+|\*/
+}
+
+// === Literals, Regexes, Templates & Identifiers ===
+
+fragment ID_START    = /[\p{ID_Start}$_]|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})/
+fragment ID_CONT     = /[\p{ID_Continue}$\u{200C}\u{200D}]|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})/
+fragment DEC_DIG     = /[0-9](?:_?[0-9])*/
+fragment EXP         = /[eE][+-]?{DEC_DIG}/
+fragment REGEX_FIRST = /[^\/\\\r\n\u{2028}\u{2029}\[\*]|\\[^\r\n\u{2028}\u{2029}]|\[(?:[^\]\\\r\n\u{2028}\u{2029}]|\\[^\r\n\u{2028}\u{2029}])+\]/
+fragment REGEX_CHAR  = /[^\/\\\r\n\u{2028}\u{2029}\[]|\\[^\r\n\u{2028}\u{2029}]|\[(?:[^\]\\\r\n\u{2028}\u{2029}]|\\[^\r\n\u{2028}\u{2029}])*\]/
+
+// Regex literal in `DEFAULT` (expression-start) mode; overridden by `/` and `/=` in `DIV_OK`.
+REGEX_LIT = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[a-zA-Z]*/ -> goto(DIV_OK)
+
+TEMPLATE_START = "`" -> push(TEMPLATE)
+
+mode TEMPLATE {
+    eof error
+    TEMPLATE_END        = "`" -> pop
+    TEMPLATE_EXPR_START = "${" -> push(TEMPLATE_EXPR)
+    TEMPLATE_ESC        = /\\[\s\S]/ -> as TEMPLATE_CHUNK
+    TEMPLATE_CHUNK      = /[^`\\$]+|\$/
+}
+
+BIGINT_LIT = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(DIV_OK)
+NUM_LIT    = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(DIV_OK)
+
+STR_DQ = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/ -> goto(DIV_OK)
+STR_SQ = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/ -> goto(DIV_OK)
+
+PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> goto(DIV_OK)
+IDENT         = /{ID_START}{ID_CONT}*/ -> goto(DIV_OK)
+
+// === Punctuation & Mode Transitions ===
+// Expression-ending delimiters switch to `DIV_OK`; expression-starting operators switch to `DEFAULT`.
+
+DOT       = "." -> push(AFTER_DOT)
+QDOT      = "?." -> push(AFTER_DOT)
+DOTDOTDOT = "..."
+SEMI      = ";"
+COMMA     = ","
+LPAREN    = "("
+RPAREN    = ")" -> goto(DIV_OK)
+LBRACKET  = "["
+RBRACKET  = "]" -> goto(DIV_OK)
+LBRACE    = "{"
+RBRACE    = "}"
+COLON     = ":"
+QUESTION  = "?"
+AT        = "@"
+ARROW     = "=>"
+EQ3       = "==="
+NEQ2      = "!=="
+EQ2       = "=="
+NEQ       = "!="
+LE        = "<="
+ANDAND    = "&&"
+OROR      = "||"
+QQ        = "??"
+ANDEQ2    = "&&="
+OREQ2     = "||="
+QQEQ      = "??="
+POWEQ     = "**="
+POW       = "**"
+INC       = "++" -> goto(DIV_OK)
+DEC       = "--" -> goto(DIV_OK)
+PLUSEQ    = "+="
+MINUSEQ   = "-="
+STAREQ    = "*="
+PERCENTEQ = "%="
+ANDEQ     = "&="
+OREQ      = "|="
+CARETEQ   = "^="
+EQ        = "="
+PLUS      = "+"
+MINUS     = "-"
+STAR      = "*"
+SLASHEQ   = "/="
+SLASH     = "/"
+PERCENT   = "%"
+AMP       = "&"
+PIPE      = "|"
+CARET     = "^"
+BANG      = "!"
+TILDE     = "~"
+LT        = "<"
+GT        = ">"
+
+// Keywords that end a primary expression (`this / 2`, `true / 2`, etc.) switch to `DIV_OK`.
+KW_THIS      = "this" -> goto(DIV_OK)
+KW_SUPER     = "super" -> goto(DIV_OK)
+KW_TRUE      = "true" -> goto(DIV_OK)
+KW_FALSE     = "false" -> goto(DIV_OK)
+KW_NULL      = "null" -> goto(DIV_OK)
+KW_UNDEFINED = "undefined" -> goto(DIV_OK)
+KW_TARGET    = "target" -> goto(DIV_OK)
+KW_META      = "meta" -> goto(DIV_OK)
+KW_DEFER     = "defer" -> goto(DIV_OK)
+KW_SOURCE    = "source" -> goto(DIV_OK)
+// Keywords that can precede a regex literal (`return /re/`, `typeof /re/`, `case /re/:`, etc.)
+// are named so `DIV_OK`, `TEMPLATE_EXPR_DIV`, and `BRACE_DIV` can transition back to regex mode
+// without introducing distinct anonymous terminal IDs.
+KW_RETURN     = "return"
+KW_THROW      = "throw"
+KW_CASE       = "case"
+KW_DEFAULT    = "default"
+KW_DELETE     = "delete"
+KW_VOID       = "void"
+KW_TYPEOF     = "typeof"
+KW_IN         = "in"
+KW_INSTANCEOF = "instanceof"
+KW_NEW        = "new"
+KW_OF         = "of"
+KW_AWAIT      = "await"
+KW_YIELD      = "yield"
+KW_ELSE       = "else"
+KW_DO         = "do"
+KW_EXTENDS    = "extends"
+
+// Property access mode: after `.` or `?.`, any identifier or keyword is a property name
+// and pops back to the enclosing mode (preserving `DIV_OK`, `TEMPLATE_EXPR_DIV`, `BRACE_DIV`, etc.).
+mode AFTER_DOT {
+    skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+    skip /\/\/[^\r\n\u{2028}\u{2029}]*/
+    skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
+    skip "/*" -> push(BLOCK_COMMENT)
+    NL            = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    KW_TARGET     = "target" -> pop
+    KW_META       = "meta" -> pop
+    KW_DEFER      = "defer" -> pop
+    KW_SOURCE     = "source" -> pop
+    PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> pop
+    IDENT         = /{ID_START}{ID_CONT}*/ -> pop
+    skip /[^ \t\x0b\x0c\u{FEFF}\p{Zs}\r\n\u{0085}\u{2028}\u{2029}#\p{ID_Start}$_\\\/]/ -> keep(0) pop
+}
+
+mode TEMPLATE_EXPR : DEFAULT {
+    eof error
+    LBRACE            = "{" -> push(BRACE_DEFAULT)
+    TEMPLATE_EXPR_END = "}" -> pop
+    REGEX_LIT         = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[a-zA-Z]*/ -> goto(TEMPLATE_EXPR_DIV)
+    BIGINT_LIT        = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(TEMPLATE_EXPR_DIV)
+    NUM_LIT           = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(TEMPLATE_EXPR_DIV)
+    STR_DQ            = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/ -> goto(TEMPLATE_EXPR_DIV)
+    STR_SQ            = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/ -> goto(TEMPLATE_EXPR_DIV)
+    PRIVATE_IDENT     = /#{ID_START}{ID_CONT}*/ -> goto(TEMPLATE_EXPR_DIV)
+    IDENT             = /{ID_START}{ID_CONT}*/ -> goto(TEMPLATE_EXPR_DIV)
+    RPAREN            = ")" -> goto(TEMPLATE_EXPR_DIV)
+    RBRACKET          = "]" -> goto(TEMPLATE_EXPR_DIV)
+    INC               = "++" -> goto(TEMPLATE_EXPR_DIV)
+    DEC               = "--" -> goto(TEMPLATE_EXPR_DIV)
+    KW_THIS           = "this" -> goto(TEMPLATE_EXPR_DIV)
+    KW_SUPER          = "super" -> goto(TEMPLATE_EXPR_DIV)
+    KW_TRUE           = "true" -> goto(TEMPLATE_EXPR_DIV)
+    KW_FALSE          = "false" -> goto(TEMPLATE_EXPR_DIV)
+    KW_NULL           = "null" -> goto(TEMPLATE_EXPR_DIV)
+    KW_UNDEFINED      = "undefined" -> goto(TEMPLATE_EXPR_DIV)
+}
+
+mode TEMPLATE_EXPR_DIV : TEMPLATE_EXPR {
+    eof error
+    LBRACE            = "{" -> push(BRACE_DEFAULT)
+    TEMPLATE_EXPR_END = "}" -> pop
+    REGEX_LIT         = /\/=/ -> as SLASHEQ goto(TEMPLATE_EXPR)
+    SLASHEQ           = "/=" -> goto(TEMPLATE_EXPR)
+    SLASH             = "/" -> goto(TEMPLATE_EXPR)
+    LPAREN            = "(" -> goto(TEMPLATE_EXPR)
+    LBRACKET          = "[" -> goto(TEMPLATE_EXPR)
+    SEMI              = ";" -> goto(TEMPLATE_EXPR)
+    COMMA             = "," -> goto(TEMPLATE_EXPR)
+    COLON             = ":" -> goto(TEMPLATE_EXPR)
+    QUESTION          = "?" -> goto(TEMPLATE_EXPR)
+    ARROW             = "=>" -> goto(TEMPLATE_EXPR)
+    EQ3               = "===" -> goto(TEMPLATE_EXPR)
+    NEQ2              = "!==" -> goto(TEMPLATE_EXPR)
+    EQ2               = "==" -> goto(TEMPLATE_EXPR)
+    NEQ               = "!=" -> goto(TEMPLATE_EXPR)
+    LE                = "<=" -> goto(TEMPLATE_EXPR)
+    ANDAND            = "&&" -> goto(TEMPLATE_EXPR)
+    OROR              = "||" -> goto(TEMPLATE_EXPR)
+    QQ                = "??" -> goto(TEMPLATE_EXPR)
+    ANDEQ2            = "&&=" -> goto(TEMPLATE_EXPR)
+    OREQ2             = "||=" -> goto(TEMPLATE_EXPR)
+    QQEQ              = "??=" -> goto(TEMPLATE_EXPR)
+    POWEQ             = "**=" -> goto(TEMPLATE_EXPR)
+    POW               = "**" -> goto(TEMPLATE_EXPR)
+    PLUSEQ            = "+=" -> goto(TEMPLATE_EXPR)
+    MINUSEQ           = "-=" -> goto(TEMPLATE_EXPR)
+    STAREQ            = "*=" -> goto(TEMPLATE_EXPR)
+    PERCENTEQ         = "%=" -> goto(TEMPLATE_EXPR)
+    ANDEQ             = "&=" -> goto(TEMPLATE_EXPR)
+    OREQ              = "|=" -> goto(TEMPLATE_EXPR)
+    CARETEQ           = "^=" -> goto(TEMPLATE_EXPR)
+    EQ                = "=" -> goto(TEMPLATE_EXPR)
+    PLUS              = "+" -> goto(TEMPLATE_EXPR)
+    MINUS             = "-" -> goto(TEMPLATE_EXPR)
+    STAR              = "*" -> goto(TEMPLATE_EXPR)
+    PERCENT           = "%" -> goto(TEMPLATE_EXPR)
+    AMP               = "&" -> goto(TEMPLATE_EXPR)
+    PIPE              = "|" -> goto(TEMPLATE_EXPR)
+    CARET             = "^" -> goto(TEMPLATE_EXPR)
+    TILDE             = "~" -> goto(TEMPLATE_EXPR)
+    LT                = "<" -> goto(TEMPLATE_EXPR)
+    GT                = ">" -> goto(TEMPLATE_EXPR)
+    KW_RETURN         = "return" -> goto(TEMPLATE_EXPR)
+    KW_THROW          = "throw" -> goto(TEMPLATE_EXPR)
+    KW_CASE           = "case" -> goto(TEMPLATE_EXPR)
+    KW_DEFAULT        = "default" -> goto(TEMPLATE_EXPR)
+    KW_DELETE         = "delete" -> goto(TEMPLATE_EXPR)
+    KW_VOID           = "void" -> goto(TEMPLATE_EXPR)
+    KW_TYPEOF         = "typeof" -> goto(TEMPLATE_EXPR)
+    KW_IN             = "in" -> goto(TEMPLATE_EXPR)
+    KW_INSTANCEOF     = "instanceof" -> goto(TEMPLATE_EXPR)
+    KW_NEW            = "new" -> goto(TEMPLATE_EXPR)
+    KW_OF             = "of" -> goto(TEMPLATE_EXPR)
+    KW_AWAIT          = "await" -> goto(TEMPLATE_EXPR)
+    KW_YIELD          = "yield" -> goto(TEMPLATE_EXPR)
+    KW_ELSE           = "else" -> goto(TEMPLATE_EXPR)
+    KW_DO             = "do" -> goto(TEMPLATE_EXPR)
+    KW_EXTENDS        = "extends" -> goto(TEMPLATE_EXPR)
+}
+
+mode BRACE_DEFAULT : DEFAULT {
+    eof error
+    LBRACE        = "{" -> push(BRACE_DEFAULT)
+    RBRACE        = "}" -> pop
+    REGEX_LIT     = /\/{REGEX_FIRST}{REGEX_CHAR}*\/[a-zA-Z]*/ -> goto(BRACE_DIV)
+    BIGINT_LIT    = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/ -> goto(BRACE_DIV)
+    NUM_LIT       = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/ -> goto(BRACE_DIV)
+    STR_DQ        = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/ -> goto(BRACE_DIV)
+    STR_SQ        = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/ -> goto(BRACE_DIV)
+    PRIVATE_IDENT = /#{ID_START}{ID_CONT}*/ -> goto(BRACE_DIV)
+    IDENT         = /{ID_START}{ID_CONT}*/ -> goto(BRACE_DIV)
+    RPAREN        = ")" -> goto(BRACE_DIV)
+    RBRACKET      = "]" -> goto(BRACE_DIV)
+    INC           = "++" -> goto(BRACE_DIV)
+    DEC           = "--" -> goto(BRACE_DIV)
+    KW_THIS       = "this" -> goto(BRACE_DIV)
+    KW_SUPER      = "super" -> goto(BRACE_DIV)
+    KW_TRUE       = "true" -> goto(BRACE_DIV)
+    KW_FALSE      = "false" -> goto(BRACE_DIV)
+    KW_NULL       = "null" -> goto(BRACE_DIV)
+    KW_UNDEFINED  = "undefined" -> goto(BRACE_DIV)
+}
+
+mode BRACE_DIV : BRACE_DEFAULT {
+    eof error
+    LBRACE        = "{" -> push(BRACE_DEFAULT)
+    RBRACE        = "}" -> pop
+    REGEX_LIT     = /\/=/ -> as SLASHEQ goto(BRACE_DEFAULT)
+    SLASHEQ       = "/=" -> goto(BRACE_DEFAULT)
+    SLASH         = "/" -> goto(BRACE_DEFAULT)
+    LPAREN        = "(" -> goto(BRACE_DEFAULT)
+    LBRACKET      = "[" -> goto(BRACE_DEFAULT)
+    SEMI          = ";" -> goto(BRACE_DEFAULT)
+    COMMA         = "," -> goto(BRACE_DEFAULT)
+    COLON         = ":" -> goto(BRACE_DEFAULT)
+    QUESTION      = "?" -> goto(BRACE_DEFAULT)
+    ARROW         = "=>" -> goto(BRACE_DEFAULT)
+    EQ3           = "===" -> goto(BRACE_DEFAULT)
+    NEQ2          = "!==" -> goto(BRACE_DEFAULT)
+    EQ2           = "==" -> goto(BRACE_DEFAULT)
+    NEQ           = "!=" -> goto(BRACE_DEFAULT)
+    LE            = "<=" -> goto(BRACE_DEFAULT)
+    ANDAND        = "&&" -> goto(BRACE_DEFAULT)
+    OROR          = "||" -> goto(BRACE_DEFAULT)
+    QQ            = "??" -> goto(BRACE_DEFAULT)
+    ANDEQ2        = "&&=" -> goto(BRACE_DEFAULT)
+    OREQ2         = "||=" -> goto(BRACE_DEFAULT)
+    QQEQ          = "??=" -> goto(BRACE_DEFAULT)
+    POWEQ         = "**=" -> goto(BRACE_DEFAULT)
+    POW           = "**" -> goto(BRACE_DEFAULT)
+    PLUSEQ        = "+=" -> goto(BRACE_DEFAULT)
+    MINUSEQ       = "-=" -> goto(BRACE_DEFAULT)
+    STAREQ        = "*=" -> goto(BRACE_DEFAULT)
+    PERCENTEQ     = "%=" -> goto(BRACE_DEFAULT)
+    ANDEQ         = "&=" -> goto(BRACE_DEFAULT)
+    OREQ          = "|=" -> goto(BRACE_DEFAULT)
+    CARETEQ       = "^=" -> goto(BRACE_DEFAULT)
+    EQ            = "=" -> goto(BRACE_DEFAULT)
+    PLUS          = "+" -> goto(BRACE_DEFAULT)
+    MINUS         = "-" -> goto(BRACE_DEFAULT)
+    STAR          = "*" -> goto(BRACE_DEFAULT)
+    PERCENT       = "%" -> goto(BRACE_DEFAULT)
+    AMP           = "&" -> goto(BRACE_DEFAULT)
+    PIPE          = "|" -> goto(BRACE_DEFAULT)
+    CARET         = "^" -> goto(BRACE_DEFAULT)
+    TILDE         = "~" -> goto(BRACE_DEFAULT)
+    LT            = "<" -> goto(BRACE_DEFAULT)
+    GT            = ">" -> goto(BRACE_DEFAULT)
+    KW_RETURN     = "return" -> goto(BRACE_DEFAULT)
+    KW_THROW      = "throw" -> goto(BRACE_DEFAULT)
+    KW_CASE       = "case" -> goto(BRACE_DEFAULT)
+    KW_DEFAULT    = "default" -> goto(BRACE_DEFAULT)
+    KW_DELETE     = "delete" -> goto(BRACE_DEFAULT)
+    KW_VOID       = "void" -> goto(BRACE_DEFAULT)
+    KW_TYPEOF     = "typeof" -> goto(BRACE_DEFAULT)
+    KW_IN         = "in" -> goto(BRACE_DEFAULT)
+    KW_INSTANCEOF = "instanceof" -> goto(BRACE_DEFAULT)
+    KW_NEW        = "new" -> goto(BRACE_DEFAULT)
+    KW_OF         = "of" -> goto(BRACE_DEFAULT)
+    KW_AWAIT      = "await" -> goto(BRACE_DEFAULT)
+    KW_YIELD      = "yield" -> goto(BRACE_DEFAULT)
+    KW_ELSE       = "else" -> goto(BRACE_DEFAULT)
+    KW_DO         = "do" -> goto(BRACE_DEFAULT)
+    KW_EXTENDS    = "extends" -> goto(BRACE_DEFAULT)
+}
+
+// === Helpers: Newlines, ASI & Identifiers ===
+
+inline nl = NL*
+
+inline no_nl = !NL
+
+inline semi_in_body = nl SEMI
+                    | NL+
+                    | &(nl (RBRACE | KW_ELSE))
+
+// Strict/contextual identifier categories per ECMAScript 2025 + TypeScript 6.0.
+inline contextual_kw = "abstract"
+                     | "accessor"
+                     | "any"
+                     | "as"
+                     | "assert"
+                     | "asserts"
+                     | "async"
+                     | KW_AWAIT
+                     | "bigint"
+                     | "boolean"
+                     | "constructor"
+                     | "declare"
+                     | KW_DEFER
+                     | "from"
+                     | "get"
+                     | "global"
+                     | "implements"
+                     | "infer"
+                     | "interface"
+                     | "intrinsic"
+                     | "is"
+                     | "keyof"
+                     | "let"
+                     | KW_META
+                     | "module"
+                     | "namespace"
+                     | "never"
+                     | "number"
+                     | "object"
+                     | KW_OF
+                     | "out"
+                     | "override"
+                     | "package"
+                     | "private"
+                     | "protected"
+                     | "public"
+                     | "readonly"
+                     | "require"
+                     | "satisfies"
+                     | "set"
+                     | KW_SOURCE
+                     | "static"
+                     | "string"
+                     | "symbol"
+                     | KW_TARGET
+                     | "type"
+                     | KW_UNDEFINED
+                     | "unique"
+                     | "unknown"
+                     | "using"
+                     | KW_YIELD
+
+inline reserved_kw = "break"
+                   | KW_CASE
+                   | "catch"
+                   | "class"
+                   | "const"
+                   | "continue"
+                   | "debugger"
+                   | KW_DEFAULT
+                   | KW_DELETE
+                   | KW_DO
+                   | KW_ELSE
+                   | "enum"
+                   | "export"
+                   | KW_EXTENDS
+                   | KW_FALSE
+                   | "finally"
+                   | "for"
+                   | "function"
+                   | "if"
+                   | "import"
+                   | KW_IN
+                   | KW_INSTANCEOF
+                   | KW_NEW
+                   | KW_NULL
+                   | KW_RETURN
+                   | KW_SUPER
+                   | "switch"
+                   | KW_THIS
+                   | KW_THROW
+                   | KW_TRUE
+                   | "try"
+                   | KW_TYPEOF
+                   | "var"
+                   | KW_VOID
+                   | "while"
+                   | "with"
+
+ident_name = IDENT
+           | contextual_kw
+           | reserved_kw
+
+ident = IDENT
+      | contextual_kw
+
+binding_ident = IDENT
+              | contextual_kw
+
+// === Statement Lists & ASI ===
+
+stmt_list = nl stmt_list_entry*
+
+stmt_list_entry = block_ended_stmt nl
+                | semi_ended_stmt (nl SEMI nl | NL+ nl | &(nl RBRACE) | !stmt_list_entry_start)
+
+// Note: `stmt_list` stops cleanly when the next token is `}` or EOF without consuming it;
+// for two adjacent semi-ended statements on the same line (`const a = 1 const b = 2`),
+// `!stmt_list_entry_start` fails at `const`, forcing the enclosing rule/EOF check to reject.
+stmt_list_entry_start = ident_name
+                      | PRIVATE_IDENT
+                      | NUM_LIT
+                      | BIGINT_LIT
+                      | STR_DQ
+                      | STR_SQ
+                      | REGEX_LIT
+                      | TEMPLATE_START
+                      | LPAREN
+                      | LBRACKET
+                      | LBRACE
+                      | AT
+                      | PLUS
+                      | MINUS
+                      | INC
+                      | DEC
+                      | BANG
+                      | TILDE
+                      | LT
+                      | SEMI
+
+// === Top-Level & Block Statements ===
+
+block_ended_stmt = SEMI
+                 | block
+                 | if_stmt
+                 | while_stmt
+                 | for_stmt
+                 | switch_stmt
+                 | try_stmt
+                 | with_stmt
+                 | labeled_stmt
+                 | decorator_list nl (export_decl | class_decl | abstract_class_decl)
+                 | export_block_decl
+                 | declare_block_decl
+                 | "global" no_nl nl block
+                 | interface_decl
+                 | namespace_decl
+                 | enum_decl
+                 | class_decl
+                 | abstract_class_decl
+                 | function_decl_with_body
+
+semi_ended_stmt = import_decl
+                | export_semi_decl
+                | declare_semi_decl
+                | type_alias_decl
+                | function_overload_decl
+                | using_decl
+                | var_stmt
+                | do_while_stmt
+                | return_stmt
+                | throw_stmt
+                | break_stmt
+                | continue_stmt
+                | debugger_stmt
+                | expr_stmt
+
+stmt = block_ended_stmt
+     | semi_ended_stmt semi_in_body?
+
+block = LBRACE stmt_list RBRACE
+
+// === Imports & Exports ===
+
+import_decl = "import" nl import_after_kw
+
+import_after_kw = "type" no_nl nl import_clause_or_equals
+                | KW_DEFER no_nl nl STAR nl "as" nl binding_ident nl "from" nl str_lit import_attrs?
+                | KW_SOURCE no_nl nl binding_ident nl "from" nl str_lit import_attrs?
+                | import_clause_or_equals
+
+import_clause_or_equals = binding_ident nl EQ nl import_equals_rhs
+                        | str_lit import_attrs?
+                        | import_clause nl "from" nl str_lit import_attrs?
+
+import_equals_rhs = "require" nl LPAREN nl str_lit nl RPAREN
+                  | entity_name
+
+import_clause = binding_ident (nl COMMA nl (namespace_import | named_imports))?
+              | namespace_import
+              | named_imports
+
+namespace_import = STAR nl "as" nl binding_ident
+
+named_imports = LBRACE nl (import_specifier (nl COMMA nl import_specifier)* (nl COMMA)?)? nl RBRACE
+
+import_specifier = "type" no_nl nl (ident_name | str_lit) nl "as" nl binding_ident
+                 | (ident_name | str_lit) nl "as" nl binding_ident
+                 | "type" no_nl nl binding_ident
+                 | binding_ident
+
+import_attrs = nl ("with" | "assert") nl LBRACE nl
+                   (import_attr (nl COMMA nl import_attr)* (nl COMMA)?)? nl RBRACE
+
+import_attr = (ident_name | str_lit) nl COLON nl str_lit
+
+export_decl = export_block_decl
+            | export_semi_decl
+
+export_block_decl = "export" nl
+                        (
+                            declare_block_decl
+                            | interface_decl
+                            | namespace_decl
+                            | enum_decl
+                            | decorator_list? nl (class_decl | abstract_class_decl)
+                            | function_decl_with_body
+                            | KW_DEFAULT nl
+                                (
+                                    decorator_list? nl
+                                        (
+                                            class_decl_anon_or_named
+                                            | abstract_class_decl_anon_or_named
+                                        )
+                                    | interface_decl
+                                    | function_decl_anon_or_named_body
+                                )
+                        )
+
+export_semi_decl = "export" nl
+                       (
+                           declare_semi_decl
+                           | type_alias_decl
+                           | function_overload_decl
+                           | using_decl
+                           | var_stmt
+                           | KW_DEFAULT nl (function_overload_anon_or_named | assign_expr)
+                           | "as" nl "namespace" nl binding_ident
+                           | EQ nl assign_expr
+                           | ("type" no_nl nl)? STAR (nl "as" nl (ident_name | str_lit))? nl "from"
+                               nl str_lit import_attrs?
+                           | ("type" no_nl nl)? named_exports (nl "from" nl str_lit import_attrs?)?
+                           | "import" nl ("type" no_nl nl)? binding_ident nl EQ nl import_equals_rhs
+                       )
+
+named_exports = LBRACE nl (export_specifier (nl COMMA nl export_specifier)* (nl COMMA)?)? nl RBRACE
+
+export_specifier = "type" no_nl nl (ident_name | str_lit) nl "as" nl (ident_name | str_lit)
+                 | (ident_name | str_lit) nl "as" nl (ident_name | str_lit)
+                 | "type" no_nl nl (ident_name | str_lit)
+                 | (ident_name | str_lit)
+
+// === Ambient (`declare`), Namespaces, Interfaces, Types, Enums ===
+
+declare_block_decl = "declare" no_nl nl
+                         (
+                             "global" nl block
+                             | interface_decl
+                             | namespace_decl
+                             | enum_decl
+                             | class_decl
+                             | abstract_class_decl
+                             | function_decl_with_body
+                         )
+
+declare_semi_decl = "declare" no_nl nl
+                        (
+                            type_alias_decl
+                            | function_overload_decl
+                            | var_stmt
+                            | using_decl
+                            | ("module" | "namespace") no_nl nl str_lit
+                            | "global" nl SEMI
+                        )
+
+namespace_decl = ("namespace" | "module") no_nl nl (str_lit | entity_name) nl block
+
+interface_decl = "interface" no_nl nl binding_ident (nl type_params)?
+                     (nl KW_EXTENDS nl type_ref_list)? nl object_type
+
+type_alias_decl = "type" no_nl nl binding_ident (nl type_params)? nl EQ nl ts_type
+
+enum_decl = ("const" nl)? "enum" nl binding_ident nl LBRACE nl
+                (enum_member (nl COMMA nl enum_member)* (nl COMMA)?)? nl RBRACE
+
+enum_member = property_name (nl EQ nl assign_expr)?
+
+// === Variable & Resource Declarations ===
+
+var_stmt = ("var" | "let" | "const") nl var_decl_list
+
+var_decl_list = var_decl (nl COMMA nl var_decl)*
+
+var_decl = binding_pattern (nl BANG)? (nl COLON nl ts_type)? (nl EQ nl assign_expr)?
+
+using_decl = (KW_AWAIT no_nl nl)? "using" no_nl nl var_decl_list
+
+// === Control-Flow Statements ===
+
+if_stmt = "if" nl LPAREN nl expr nl RPAREN nl stmt (nl KW_ELSE nl stmt)?
+
+while_stmt = "while" nl LPAREN nl expr nl RPAREN nl stmt
+
+do_while_stmt = KW_DO nl stmt nl "while" nl LPAREN nl expr nl RPAREN
+
+for_stmt = "for" nl (KW_AWAIT nl)? LPAREN nl for_header nl RPAREN nl stmt
+
+for_header = for_each_lhs nl (KW_IN | KW_OF) nl expr
+           | for_init? nl SEMI nl expr? nl SEMI nl expr?
+
+for_each_lhs = (KW_AWAIT no_nl nl)? "using" no_nl nl binding_pattern (nl COLON nl ts_type)?
+             | ("var" | "let" | "const") nl binding_pattern (nl COLON nl ts_type)?
+             | lhs_expr
+
+for_init = using_decl
+         | var_stmt
+         | expr
+
+switch_stmt = "switch" nl LPAREN nl expr nl RPAREN nl LBRACE nl case_clause* nl RBRACE
+
+case_clause = (KW_CASE nl expr | KW_DEFAULT) nl COLON stmt_list
+
+try_stmt = "try" nl block (nl catch_clause)? (nl "finally" nl block)?
+
+catch_clause = "catch" (nl LPAREN nl binding_pattern (nl COLON nl ts_type)? nl RPAREN)? nl block
+
+with_stmt = "with" nl LPAREN nl expr nl RPAREN nl stmt
+
+labeled_stmt = binding_ident nl COLON nl stmt
+
+return_stmt = KW_RETURN (no_nl nl expr)?
+
+throw_stmt = KW_THROW no_nl nl expr
+
+break_stmt = "break" (no_nl nl binding_ident)?
+
+continue_stmt = "continue" (no_nl nl binding_ident)?
+
+debugger_stmt = "debugger"
+
+expr_stmt = !(LBRACE | "function" | "class" | "async" no_nl nl "function") expr
+
+// === Functions & Parameters ===
+
+function_decl_with_body = ("async" no_nl nl)? "function" (nl STAR)? nl binding_ident
+                              (nl type_params)? nl LPAREN nl param_list? nl RPAREN
+                              (nl COLON nl return_type)? nl block
+
+function_overload_decl = ("async" no_nl nl)? "function" (nl STAR)? nl binding_ident
+                             (nl type_params)? nl LPAREN nl param_list? nl RPAREN
+                             (nl COLON nl return_type)?
+
+function_decl_anon_or_named_body = ("async" no_nl nl)? "function" (nl STAR)? (nl binding_ident)?
+                                       (nl type_params)? nl LPAREN nl param_list? nl RPAREN
+                                       (nl COLON nl return_type)? nl block
+
+function_overload_anon_or_named = ("async" no_nl nl)? "function" (nl STAR)? (nl binding_ident)?
+                                      (nl type_params)? nl LPAREN nl param_list? nl RPAREN
+                                      (nl COLON nl return_type)?
+
+param_list = param (nl COMMA nl param)* (nl COMMA)?
+
+param = decorator_list? nl param_mod* (DOTDOTDOT nl)? (KW_THIS | binding_pattern) (nl QUESTION)?
+            (nl COLON nl ts_type)? (nl EQ nl assign_expr)?
+
+param_mod = ("public" | "private" | "protected" | "readonly" | "override")
+                !(nl (COMMA | RPAREN | COLON | EQ | QUESTION)) no_nl nl
+
+// === Classes & Decorators ===
+
+decorator_list = decorator (nl decorator)*
+
+decorator = AT nl decorator_expr
+
+decorator_expr = LPAREN nl expr nl RPAREN
+               | ident (nl DOT nl ident_name)* (nl type_args)? (nl call_args)?
+
+class_decl = "class" nl binding_ident (nl type_params)? class_heritage? nl class_body
+
+abstract_class_decl = "abstract" no_nl nl class_decl
+
+class_decl_anon_or_named = "class" (nl binding_ident)? (nl type_params)? class_heritage? nl
+                               class_body
+
+abstract_class_decl_anon_or_named = "abstract" no_nl nl class_decl_anon_or_named
+
+class_heritage = nl KW_EXTENDS nl class_extends_clause (nl "implements" nl type_ref_list)?
+               | nl "implements" nl type_ref_list
+
+class_extends_clause = lhs_expr (nl type_args)?
+
+class_body = LBRACE nl (class_member nl)* RBRACE
+
+class_member = SEMI
+             | "static" nl block
+             | decorator_list? nl class_member_mod* class_member_body
+
+class_member_mod = (
+                       "declare"
+                       | "public"
+                       | "private"
+                       | "protected"
+                       | "static"
+                       | "readonly"
+                       | "abstract"
+                       | "override"
+                       | "accessor"
+                   ) !(nl (LPAREN | COLON | EQ | LT | QUESTION | BANG | SEMI | RBRACE | LBRACE))
+                       no_nl nl
+
+class_member_body = index_signature (nl SEMI)?
+                  | "constructor" nl LPAREN nl param_list? nl RPAREN (nl COLON nl return_type)? nl
+                        (block | semi_in_body?)
+                  | ("get" | "set") no_nl nl property_name (nl type_params)? nl LPAREN nl
+                        param_list? nl RPAREN (nl COLON nl return_type)? nl (block | semi_in_body?)
+                  | ("async" no_nl nl)? (STAR nl)? property_name (nl QUESTION)? (nl type_params)? nl
+                        LPAREN nl param_list? nl RPAREN (nl COLON nl return_type)? nl
+                        (block | semi_in_body?)
+                  | property_name (nl (QUESTION | BANG))? (nl COLON nl return_type)?
+                        (nl EQ nl assign_expr)? semi_in_body?
+
+property_name = LBRACKET nl assign_expr nl RBRACKET
+              | PRIVATE_IDENT
+              | str_lit
+              | NUM_LIT
+              | BIGINT_LIT
+              | ident_name
+
+// === Destructuring Binding Patterns ===
+
+binding_pattern = object_binding_pattern
+                | array_binding_pattern
+                | binding_ident
+
+object_binding_pattern = LBRACE nl
+                             (object_binding_elem (nl COMMA nl object_binding_elem)* (nl COMMA)?)?
+                             nl RBRACE
+
+object_binding_elem = DOTDOTDOT nl binding_pattern
+                    | property_name nl COLON nl binding_pattern (nl EQ nl assign_expr)?
+                    | binding_ident (nl EQ nl assign_expr)?
+
+array_binding_pattern = LBRACKET nl
+                            (array_binding_elem (nl COMMA nl array_binding_elem)* (nl COMMA)?)? nl
+                            RBRACKET
+
+array_binding_elem = DOTDOTDOT nl binding_pattern
+                   | binding_pattern (nl EQ nl assign_expr)?
+                   | &(nl (COMMA | RBRACKET))
+
+// === TypeScript 6.0 Type Grammar ===
+
+return_type = type_predicate
+            | ts_type
+
+type_predicate = "asserts" no_nl nl (KW_THIS | ident) (no_nl nl "is" no_nl nl ts_type)?
+               | (KW_THIS | ident) no_nl nl "is" no_nl nl ts_type
+
+ts_type = function_or_ctor_type
+        | conditional_type
+
+function_or_ctor_type = ("abstract" no_nl nl)? (KW_NEW no_nl nl)? (type_params nl)? LPAREN nl
+                            type_param_list_fn? nl RPAREN nl ARROW nl return_type
+
+type_param_list_fn = type_fn_param (nl COMMA nl type_fn_param)* (nl COMMA)?
+
+type_fn_param = (DOTDOTDOT nl)? (KW_THIS | binding_pattern) (nl QUESTION)? nl COLON nl ts_type
+              | (DOTDOTDOT nl)? (KW_THIS | binding_pattern) (nl QUESTION)?
+
+conditional_type = union_type
+                       (
+                           nl KW_EXTENDS nl cond_extends_type nl QUESTION nl ts_type nl COLON nl
+                               ts_type
+                       )?
+
+cond_extends_type = function_or_ctor_type
+                  | union_type
+
+union_type = (PIPE nl)? intersection_type (nl PIPE nl intersection_type)*
+
+intersection_type = (AMP nl)? type_operator (nl AMP nl type_operator)*
+
+type_operator = ("keyof" | "unique" | "readonly") no_nl nl type_operator
+              | "infer" no_nl nl binding_ident
+                    (
+                        nl KW_EXTENDS nl intersection_type
+                            !(nl QUESTION nl ts_type nl COLON nl ts_type nl (RPAREN | RBRACKET))
+                    )?
+              | postfix_type
+
+postfix_type = primary_type postfix_type_op*
+
+postfix_type_op = no_nl LBRACKET nl ts_type? nl RBRACKET
+                | !(
+                      NL+ LBRACKET nl
+                          (
+                              binding_ident nl COLON
+                              | assign_expr nl RBRACKET nl
+                                  (
+                                      QUESTION nl (COLON | LPAREN | LT | SEMI | COMMA | RBRACE | NL)
+                                      | COLON
+                                      | LPAREN
+                                      | LT
+                                  )
+                          )
+                  ) NL+ LBRACKET nl ts_type? nl RBRACKET
+
+primary_type = LPAREN nl ts_type nl RPAREN
+             | object_type
+             | tuple_type
+             | import_type
+             | typeof_type
+             | template_literal_type
+             | literal_type
+             | primitive_type
+             | type_ref
+
+primitive_type = "any"
+               | "unknown"
+               | "never"
+               | KW_VOID
+               | KW_UNDEFINED
+               | KW_NULL
+               | "boolean"
+               | "number"
+               | "string"
+               | "symbol"
+               | "bigint"
+               | "object"
+               | KW_THIS
+               | "intrinsic"
+
+literal_type = str_lit
+             | MINUS nl (NUM_LIT | BIGINT_LIT)
+             | NUM_LIT
+             | BIGINT_LIT
+             | KW_TRUE
+             | KW_FALSE
+
+template_literal_type = TEMPLATE_START
+                            (TEMPLATE_CHUNK | TEMPLATE_EXPR_START nl ts_type nl TEMPLATE_EXPR_END)*
+                            TEMPLATE_END
+
+typeof_type = KW_TYPEOF no_nl nl (import_type | entity_name (no_nl nl type_args)?)
+
+import_type = "import" nl LPAREN nl ts_type (nl COMMA nl object_type)? nl RPAREN
+                  (nl DOT nl entity_name)? (nl type_args)?
+
+type_ref = entity_name (no_nl nl type_args)?
+
+type_ref_list = type_ref (nl COMMA nl type_ref)*
+
+entity_name = ident_name (nl DOT nl ident_name)*
+
+tuple_type = LBRACKET nl (tuple_elem (nl COMMA nl tuple_elem)* (nl COMMA)?)? nl RBRACKET
+
+tuple_elem = DOTDOTDOT nl binding_ident nl COLON nl ts_type
+           | DOTDOTDOT nl ts_type
+           | binding_ident (nl QUESTION)? nl COLON nl ts_type
+           | ts_type (nl QUESTION)?
+
+object_type = LBRACE nl (mapped_type_body | type_member_list?) nl RBRACE
+
+mapped_type_body = ((PLUS | MINUS)? nl "readonly" nl)? LBRACKET nl binding_ident nl KW_IN nl ts_type
+                       (nl "as" nl ts_type)? nl RBRACKET (nl (PLUS | MINUS)? nl QUESTION)?
+                       (nl COLON nl ts_type)? (nl (SEMI | COMMA))?
+
+type_member_list = type_member (type_member_sep type_member)* (nl (SEMI | COMMA))?
+
+type_member_sep = nl (SEMI | COMMA) nl
+                | NL+
+
+type_member = index_signature
+            | (KW_NEW nl)? (type_params nl)? LPAREN nl type_param_list_fn? nl RPAREN
+                  (nl COLON nl return_type)?
+            | ("get" | "set") no_nl nl property_name (nl type_params)? nl LPAREN nl
+                  type_param_list_fn? nl RPAREN (nl COLON nl return_type)?
+            | ("readonly" no_nl nl)? property_name (nl QUESTION)? (nl type_params)? nl LPAREN nl
+                  type_param_list_fn? nl RPAREN (nl COLON nl return_type)?
+            | ("readonly" no_nl nl)? property_name (nl QUESTION)? (nl COLON nl return_type)?
+
+index_signature = ("readonly" no_nl nl)? LBRACKET nl binding_ident nl COLON nl ts_type nl RBRACKET
+                      nl COLON nl ts_type
+
+// Type parameters & type arguments (single `>` closes nested generics cleanly).
+type_params = LT nl (type_param (nl COMMA nl type_param)* (nl COMMA)?)? nl GT
+
+type_param = ("const" no_nl nl)? (KW_IN no_nl nl)? ("out" no_nl nl)? ("const" no_nl nl)?
+                 binding_ident (nl KW_EXTENDS nl ts_type)? (nl EQ nl ts_type)?
+
+type_args = LT nl ts_type (nl COMMA nl ts_type)* (nl COMMA)? nl GT
+
+// === Expressions (Pratt Precedence + Packrat Backtracking) ===
+
+expr = assign_expr (nl COMMA nl assign_expr)*
+
+assign_expr = yield_expr
+            | arrow_fn
+            | cond_expr (nl assign_op nl assign_expr)?
+
+inline assign_op = EQ
+                 | PLUSEQ
+                 | MINUSEQ
+                 | STAREQ
+                 | SLASHEQ
+                 | PERCENTEQ
+                 | POWEQ
+                 | LT ~ LE
+                 | GT ~ GT ~ EQ
+                 | GT ~ GT ~ GT ~ EQ
+                 | ANDEQ
+                 | OREQ
+                 | CARETEQ
+                 | ANDEQ2
+                 | OREQ2
+                 | QQEQ
+
+yield_expr = KW_YIELD (no_nl nl (STAR nl)? assign_expr)?
+
+arrow_fn = binding_ident no_nl nl ARROW nl (block | assign_expr)
+         | ("async" no_nl nl)? (type_params nl)? LPAREN nl param_list? nl RPAREN
+               (nl COLON nl return_type)? no_nl nl ARROW nl (block | assign_expr)
+         | "async" no_nl nl binding_ident no_nl nl ARROW nl (block | assign_expr)
+
+cond_expr = binary_expr (nl QUESTION nl assign_expr nl COLON nl assign_expr)?
+
+binary_expr = unary_expr -> Unary
+            > right
+              lhs:binary_expr nl POW nl rhs:binary_expr -> Pow
+            > left
+              lhs:binary_expr nl STAR nl rhs:binary_expr    -> Mul
+            | lhs:binary_expr nl SLASH nl rhs:binary_expr   -> Div
+            | lhs:binary_expr nl PERCENT nl rhs:binary_expr -> Rem
+            > left
+              lhs:binary_expr nl PLUS nl rhs:binary_expr  -> Add
+            | lhs:binary_expr nl MINUS nl rhs:binary_expr -> Sub
+            > left
+              lhs:binary_expr nl LT ~ LT nl rhs:binary_expr -> Shl
+            | lhs:binary_expr nl GT ~ GT ~ GT nl rhs:binary_expr -> Ushr
+            | lhs:binary_expr nl GT ~ GT nl rhs:binary_expr -> Shr
+            > left
+              lhs:binary_expr nl LE nl rhs:binary_expr      -> Le
+            | lhs:binary_expr nl GT ~ EQ nl rhs:binary_expr -> Ge
+            | lhs:binary_expr nl LT nl rhs:binary_expr      -> Lt
+            | lhs:binary_expr nl GT nl rhs:binary_expr      -> Gt
+            | lhs:binary_expr nl KW_INSTANCEOF nl rhs:binary_expr -> Instanceof
+            | lhs:binary_expr nl KW_IN nl rhs:binary_expr   -> In
+            > postfix
+              lhs:binary_expr no_nl nl "as" nl rhs_ty:as_target -> As
+            | lhs:binary_expr no_nl nl "satisfies" nl rhs_ty:ts_type -> Satisfies
+            > left
+              lhs:binary_expr nl EQ3 nl rhs:binary_expr  -> StrictEq
+            | lhs:binary_expr nl NEQ2 nl rhs:binary_expr -> StrictNeq
+            | lhs:binary_expr nl EQ2 nl rhs:binary_expr  -> Eq
+            | lhs:binary_expr nl NEQ nl rhs:binary_expr  -> Neq
+            > left
+              lhs:binary_expr nl AMP nl rhs:binary_expr -> BitAnd
+            > left
+              lhs:binary_expr nl CARET nl rhs:binary_expr -> BitXor
+            > left
+              lhs:binary_expr nl PIPE nl rhs:binary_expr -> BitOr
+            > left
+              lhs:binary_expr nl ANDAND nl rhs:binary_expr -> LogAnd
+            > left
+              lhs:binary_expr nl OROR nl rhs:binary_expr -> LogOr
+            > left
+              lhs:binary_expr nl QQ nl rhs:binary_expr -> Nullish
+
+as_target = "const"
+          | ts_type
+
+unary_expr = (KW_DELETE | KW_VOID | KW_TYPEOF | KW_AWAIT | PLUS | MINUS | TILDE | BANG | INC | DEC)
+                 nl unary_expr
+           | ts_prefix_cast
+           | update_expr
+
+update_expr = lhs_expr (no_nl (INC | DEC))?
+
+lhs_expr = new_expr
+         | call_expr
+
+new_expr = KW_NEW nl DOT nl KW_TARGET postfix_op*
+         | KW_NEW nl (new_expr | member_expr) (nl type_args)? (nl call_args)? postfix_op*
+
+call_expr = primary_expr postfix_op*
+
+member_expr = primary_expr member_op*
+
+member_op = nl (DOT | QDOT) nl (PRIVATE_IDENT | ident_name)
+          | nl (QDOT nl)? LBRACKET nl expr nl RBRACKET
+          | template_literal
+
+postfix_op = nl (DOT | QDOT) nl (PRIVATE_IDENT | ident_name)
+           | nl (QDOT nl)? LBRACKET nl expr nl RBRACKET
+           | nl (QDOT nl)? (type_args nl)? call_args
+           | nl type_args nl template_literal
+           | no_nl nl type_args
+                 &(
+                     nl
+                         (
+                             SEMI
+                             | COMMA
+                             | RPAREN
+                             | RBRACKET
+                             | RBRACE
+                             | COLON
+                             | QUESTION
+                             | EQ
+                             | DOT
+                             | QDOT
+                             | NL
+                             | "as"
+                             | "satisfies"
+                         )
+                 )
+           | template_literal
+           | no_nl BANG
+
+call_args = LPAREN nl (call_arg (nl COMMA nl call_arg)* (nl COMMA)?)? nl RPAREN
+
+call_arg = (DOTDOTDOT nl)? assign_expr
+
+primary_expr = ts_primary_ext
+             | "import" nl DOT nl (KW_META | (KW_DEFER | KW_SOURCE) nl call_args)
+             | "import" nl call_args
+             | function_expr
+             | class_expr
+             | KW_THIS
+             | KW_SUPER
+             | KW_TRUE
+             | KW_FALSE
+             | KW_NULL
+             | NUM_LIT
+             | BIGINT_LIT
+             | str_lit
+             | REGEX_LIT
+             | template_literal
+             | array_literal
+             | object_literal
+             | LPAREN nl expr nl RPAREN
+             | PRIVATE_IDENT
+             | ident
+
+function_expr = ("async" no_nl nl)? "function" (nl STAR)? (nl binding_ident)? (nl type_params)? nl
+                    LPAREN nl param_list? nl RPAREN (nl COLON nl return_type)? nl block
+
+class_expr = decorator_list? nl "class" (nl binding_ident)? (nl type_params)? class_heritage? nl
+                 class_body
+
+str_lit = STR_DQ
+        | STR_SQ
+
+template_literal = TEMPLATE_START
+                       (TEMPLATE_CHUNK | TEMPLATE_EXPR_START nl expr nl TEMPLATE_EXPR_END)*
+                       TEMPLATE_END
+
+array_literal = LBRACKET nl (array_elem (nl COMMA nl array_elem)* (nl COMMA)?)? nl RBRACKET
+
+array_elem = DOTDOTDOT nl assign_expr
+           | assign_expr
+           | &(nl (COMMA | RBRACKET))
+
+object_literal = LBRACE nl (object_prop (nl COMMA nl object_prop)* (nl COMMA)?)? nl RBRACE
+
+object_prop = DOTDOTDOT nl assign_expr
+            | ("get" | "set") no_nl nl property_name (nl type_params)? nl LPAREN nl param_list? nl
+                  RPAREN (nl COLON nl return_type)? nl block
+            | ("async" no_nl nl)? (STAR nl)? property_name (nl type_params)? nl LPAREN nl
+                  param_list? nl RPAREN (nl COLON nl return_type)? nl block
+            | property_name nl COLON nl assign_expr
+            | binding_ident (nl EQ nl assign_expr)?

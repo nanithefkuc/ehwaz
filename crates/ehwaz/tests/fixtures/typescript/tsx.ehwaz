@@ -1,0 +1,187 @@
+// TypeScript 6.0 + JSX (`.tsx`) Grammar Entry Point for Ehwaz v2 (Packrat + Pratt + Modal Lexer)
+
+use "typescript_core.ehwaz"
+
+// In `.tsx` expression-start (`DEFAULT`) mode, `<Tag` and `<>` enter JSX lexing,
+// while `<T,` / `<T extends ` / `<T =` / `<T>(` remain `LT` for generic arrows/function types.
+TSX_GENERIC_LT = /<[ \t\r\n]*[\p{ID_Start}$_][\p{ID_Continue}$]*[ \t\r\n]*(?:,|extends[ \t\r\n]|=|>[ \t\r\n]*\()/ -> as LT keep(1)
+JSX_FRAG_OPEN  = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> push(JSX_CHILDREN)
+JSX_OPEN_LT    = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> keep(1) push(JSX_OPEN_TAG)
+
+mode DIV_OK : DEFAULT {
+    NL             = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/ -> goto(DIV_OK_NL)
+    TSX_GENERIC_LT = /<[ \t\r\n]*[\p{ID_Start}$_][\p{ID_Continue}$]*[ \t\r\n]*(?:,|extends[ \t\r\n]|=|>[ \t\r\n]*\()/ -> as LT keep(1) goto(DEFAULT)
+    JSX_FRAG_OPEN  = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> as LT keep(1) goto(DEFAULT)
+    JSX_OPEN_LT    = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> as LT keep(1) goto(DEFAULT)
+    REGEX_LIT      = /\/=/ -> as SLASHEQ goto(DEFAULT)
+    SLASHEQ        = "/=" -> goto(DEFAULT)
+    SLASH          = "/" -> goto(DEFAULT)
+    LPAREN         = "(" -> goto(DEFAULT)
+    LBRACKET       = "[" -> goto(DEFAULT)
+    LBRACE         = "{" -> goto(DEFAULT)
+    RBRACE         = "}" -> goto(DEFAULT)
+    SEMI           = ";" -> goto(DEFAULT)
+    COMMA          = "," -> goto(DEFAULT)
+    COLON          = ":" -> goto(DEFAULT)
+    QUESTION       = "?" -> goto(DEFAULT)
+    ARROW          = "=>" -> goto(DEFAULT)
+    EQ3            = "===" -> goto(DEFAULT)
+    NEQ2           = "!==" -> goto(DEFAULT)
+    EQ2            = "==" -> goto(DEFAULT)
+    NEQ            = "!=" -> goto(DEFAULT)
+    LE             = "<=" -> goto(DEFAULT)
+    ANDAND         = "&&" -> goto(DEFAULT)
+    OROR           = "||" -> goto(DEFAULT)
+    QQ             = "??" -> goto(DEFAULT)
+    ANDEQ2         = "&&=" -> goto(DEFAULT)
+    OREQ2          = "||=" -> goto(DEFAULT)
+    QQEQ           = "??=" -> goto(DEFAULT)
+    POWEQ          = "**=" -> goto(DEFAULT)
+    POW            = "**" -> goto(DEFAULT)
+    PLUSEQ         = "+=" -> goto(DEFAULT)
+    MINUSEQ        = "-=" -> goto(DEFAULT)
+    STAREQ         = "*=" -> goto(DEFAULT)
+    PERCENTEQ      = "%=" -> goto(DEFAULT)
+    ANDEQ          = "&=" -> goto(DEFAULT)
+    OREQ           = "|=" -> goto(DEFAULT)
+    CARETEQ        = "^=" -> goto(DEFAULT)
+    EQ             = "=" -> goto(DEFAULT)
+    PLUS           = "+" -> goto(DEFAULT)
+    MINUS          = "-" -> goto(DEFAULT)
+    STAR           = "*" -> goto(DEFAULT)
+    PERCENT        = "%" -> goto(DEFAULT)
+    AMP            = "&" -> goto(DEFAULT)
+    PIPE           = "|" -> goto(DEFAULT)
+    CARET          = "^" -> goto(DEFAULT)
+    TILDE          = "~" -> goto(DEFAULT)
+    LT             = "<" -> goto(DEFAULT)
+    GT             = ">" -> goto(DEFAULT)
+    KW_RETURN      = "return" -> goto(DEFAULT)
+    KW_THROW       = "throw" -> goto(DEFAULT)
+    KW_CASE        = "case" -> goto(DEFAULT)
+    KW_DEFAULT     = "default" -> goto(DEFAULT)
+    KW_DELETE      = "delete" -> goto(DEFAULT)
+    KW_VOID        = "void" -> goto(DEFAULT)
+    KW_TYPEOF      = "typeof" -> goto(DEFAULT)
+    KW_IN          = "in" -> goto(DEFAULT)
+    KW_INSTANCEOF  = "instanceof" -> goto(DEFAULT)
+    KW_NEW         = "new" -> goto(DEFAULT)
+    KW_OF          = "of" -> goto(DEFAULT)
+    KW_AWAIT       = "await" -> goto(DEFAULT)
+    KW_YIELD       = "yield" -> goto(DEFAULT)
+    KW_ELSE        = "else" -> goto(DEFAULT)
+    KW_DO          = "do" -> goto(DEFAULT)
+    KW_EXTENDS     = "extends" -> goto(DEFAULT)
+}
+
+// After a newline in `DIV_OK`, division `/` remains disabled as regex (supporting
+// multiline `a\n / b`), while `<Tag` / `<>` re-enter JSX so ASI-separated JSX statements work.
+mode DIV_OK_NL : DIV_OK {
+    NL            = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    JSX_FRAG_OPEN = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> push(JSX_CHILDREN)
+    JSX_OPEN_LT   = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> keep(1) push(JSX_OPEN_TAG)
+}
+
+mode JSX_OPEN_TAG {
+    eof error
+    skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+    skip /\/\/[^\r\n\u{2028}\u{2029}]*/
+    skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
+    skip "/*" -> push(BLOCK_COMMENT)
+    NL             = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    JSX_SELF_CLOSE = "/>" -> pop
+    JSX_TAG_GT     = ">" -> goto(JSX_CHILDREN)
+    JSX_TYPE_LT    = "<" -> push(JSX_TYPE_ARGS)
+    LBRACE         = "{" -> push(BRACE_DEFAULT)
+    DOT            = "."
+    COLON          = ":"
+    EQ             = "="
+    JSX_STR_DQ     = /"[^"]*"/
+    JSX_STR_SQ     = /'[^']*'/
+    JSX_IDENT      = /[\p{ID_Start}$_][\p{ID_Continue}$-]*/
+}
+
+mode JSX_TYPE_ARGS : DEFAULT {
+    eof error
+    TSX_GENERIC_LT = /<[ \t\r\n]*[\p{ID_Start}$_][\p{ID_Continue}$]*[ \t\r\n]*(?:,|extends[ \t\r\n]|=|>[ \t\r\n]*\()/ -> as LT keep(1) push(JSX_TYPE_ARGS)
+    JSX_FRAG_OPEN  = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> as LT keep(1) push(JSX_TYPE_ARGS)
+    JSX_OPEN_LT    = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> as LT keep(1) push(JSX_TYPE_ARGS)
+    LT             = "<" -> push(JSX_TYPE_ARGS)
+    GT             = ">" -> pop
+    LBRACE         = "{" -> push(BRACE_DEFAULT)
+    REGEX_LIT      = /\/=/ -> as SLASHEQ
+    SLASHEQ        = "/="
+    SLASH          = "/"
+    BIGINT_LIT     = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG})n/
+    NUM_LIT        = /(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|{DEC_DIG}\.(?:{DEC_DIG})?(?:{EXP})?|\.{DEC_DIG}(?:{EXP})?|{DEC_DIG}(?:{EXP})?)/
+    STR_DQ         = /"(?:[^"\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*"/
+    STR_SQ         = /'(?:[^'\\\r\n\u{2028}\u{2029}]|\\(?:\r\n|[\s\S]))*'/
+    PRIVATE_IDENT  = /#{ID_START}{ID_CONT}*/
+    IDENT          = /{ID_START}{ID_CONT}*/
+    RPAREN         = ")"
+    RBRACKET       = "]"
+    INC            = "++"
+    DEC            = "--"
+    KW_THIS        = "this"
+    KW_SUPER       = "super"
+    KW_TRUE        = "true"
+    KW_FALSE       = "false"
+    KW_NULL        = "null"
+    KW_UNDEFINED   = "undefined"
+    KW_TARGET      = "target"
+    KW_META        = "meta"
+    KW_DEFER       = "defer"
+    KW_SOURCE      = "source"
+}
+
+mode JSX_CHILDREN {
+    eof error
+    JSX_FRAG_CLOSE = /<\/(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> pop
+    JSX_CLOSE_OPEN = "</" -> goto(JSX_CLOSE_TAG)
+    JSX_FRAG_OPEN  = /<(?:[ \t\r\n]|\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*>/ -> push(JSX_CHILDREN)
+    JSX_OPEN_LT    = /<(?:\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\/)*[\p{ID_Start}$_]/ -> keep(1) push(JSX_OPEN_TAG)
+    LBRACE         = "{" -> push(BRACE_DEFAULT)
+    JSX_TEXT       = /[^<>{}]+/
+}
+
+mode JSX_CLOSE_TAG {
+    eof error
+    skip /[ \t\x0b\x0c\u{FEFF}\p{Zs}]+/
+    skip /\/\/[^\r\n\u{2028}\u{2029}]*/
+    skip /\/\*[^*\r\n\u{2028}\u{2029}]*(?:\*+[^*\/\r\n\u{2028}\u{2029}][^*\r\n\u{2028}\u{2029}]*)*\*+\//
+    skip "/*" -> push(BLOCK_COMMENT)
+    NL         = /\r\n|\r|\n|\u{0085}|\u{2028}|\u{2029}/
+    JSX_TAG_GT = ">" -> pop
+    DOT        = "."
+    COLON      = ":"
+    JSX_IDENT  = /[\p{ID_Start}$_][\p{ID_Continue}$-]*/
+}
+
+start source_file = stmt_list
+
+// In `.tsx`, `<T>expr` angle-bracket casts are disabled and JSX elements/fragments are enabled.
+ts_prefix_cast = !LPAREN LPAREN
+
+ts_primary_ext = jsx_element
+
+jsx_element = JSX_FRAG_OPEN jsx_child* JSX_FRAG_CLOSE
+            | JSX_OPEN_LT jsx_tag_name
+                  (nl JSX_TYPE_LT nl ts_type (nl COMMA nl ts_type)* (nl COMMA)? nl GT)? jsx_attr* nl
+                  (JSX_SELF_CLOSE | JSX_TAG_GT jsx_child* JSX_CLOSE_OPEN jsx_tag_name nl JSX_TAG_GT)
+
+jsx_tag_name = jsx_ident_part (nl COLON nl jsx_ident_part | (nl DOT nl jsx_ident_part)*)
+
+jsx_ident_part = JSX_IDENT
+               | ident_name
+
+jsx_attr = nl LBRACE nl DOTDOTDOT nl assign_expr nl RBRACE
+         | nl jsx_ident_part (nl COLON nl jsx_ident_part)? (nl EQ nl jsx_attr_val)?
+
+jsx_attr_val = JSX_STR_DQ
+             | JSX_STR_SQ
+             | LBRACE nl assign_expr nl RBRACE
+             | jsx_element
+
+jsx_child = jsx_element
+          | LBRACE nl (DOTDOTDOT nl assign_expr | expr)? nl RBRACE
+          | JSX_TEXT

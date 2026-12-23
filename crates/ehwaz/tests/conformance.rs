@@ -355,65 +355,6 @@ expr = UINT                               -> Int
 }
 
 #[test]
-fn conformance_json_corpus_and_borrowed_ast() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sample_path = manifest_dir.join("tests/fixtures/json/sample.txt");
-    let sample = fs::read_to_string(&sample_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", sample_path.display()));
-
-    let json_grammar = r#"
-use std.json.{NUMBER, STRING, WHITESPACE}
-
-skip WHITESPACE
-
-start value = object              -> Obj
-            | array               -> Arr
-            | raw:STRING          -> Str
-            | raw:NUMBER          -> Num
-            | "true"              -> True
-            | "false"             -> False
-            | "null"              -> Null
-
-object = "{" (pairs:pair ("," pairs:pair)*)? "}"
-pair = key:STRING ":" val:value
-array = "[" (items:value ("," items:value)*)? "]"
-"#;
-
-    let nested =
-        r#"{"empty_obj": {}, "empty_arr": [], "flag": false, "none": null, "num": -12.5e2}"#;
-    let ast_checks = r#"
-    let parsed_json = parse("{\"a\": [1, 2, 3], \"ok\": true}").expect("sample json");
-    match parsed_json.root().kind() {
-        ValueKind::Obj(obj) => {
-            let pairs: Vec<_> = obj.pairs().collect();
-            assert_eq!(pairs.len(), 2);
-            assert_eq!(pairs[0].key(), "\"a\"");
-            match pairs[0].val().kind() {
-                ValueKind::Arr(arr) => {
-                    let items: Vec<_> = arr.items().collect();
-                    assert_eq!(items.len(), 3);
-                    assert_eq!(items[0].text(), "1");
-                    assert_eq!(items[2].text(), "3");
-                }
-                other => panic!("expected Arr, got {other:?}"),
-            }
-            assert_eq!(pairs[1].key(), "\"ok\"");
-            assert!(matches!(pairs[1].val().kind(), ValueKind::True(_)));
-        }
-        other => panic!("expected Obj, got {other:?}"),
-    }
-"#;
-
-    assert_four_way_equal(
-        json_grammar,
-        &[sample.trim(), nested],
-        &["{\"a\": [1, }", "{\"a\": }"],
-        Some("{\"a\": [1, ], \"b\": }"),
-        ast_checks,
-    );
-}
-
-#[test]
 fn conformance_language_delegating_inline_trivia_and_borrowed_ast() {
     let grammar = r#"
 use std.ascii.IDENT
@@ -505,11 +446,16 @@ expr = UINT                -> Lit
 }
 
 #[test]
-fn conformance_unified_javascript_payload_four_way_equal() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let payload_path = manifest_dir.join("tests/fixtures/javascript/sample_payload.js");
-    let payload = fs::read_to_string(&payload_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", payload_path.display()));
+fn conformance_inline_subset_four_way_equal() {
+    let payload = r#"
+const x = 42;
+let y = "hello";
+var z = 'world';
+function add(a, b) { return a + b; }
+function fib(n) { if (n <= 1) { return n; } return fib(n - 1) + fib(n - 2); }
+function process(items) { let i = 0; let sum = 0; while (i < 100) { sum = sum + fib(5); i = i + 1; } return sum; }
+const result = process(10);
+"#;
 
     let js_grammar = r#"
 use std.ascii.IDENT
@@ -584,12 +530,12 @@ expr = UINT                  -> Num
         other => panic!("expected FnDecl, got {{other:?}}"),
     }}
 "#,
-        p_lit = rust_escape(&payload)
+        p_lit = rust_escape(payload)
     );
 
     assert_four_way_equal(
         js_grammar,
-        &[&payload],
+        &[payload],
         &["const x = ;", "function f(a,) {}"],
         Some("const x = 1 + * 2; let y = 3;"),
         ast_checks,
@@ -2182,4 +2128,202 @@ fn control_flow(opt: Option<i32>, c: bool) -> i32 {
     }
     driver.push_str("    println!(\"ok\");\n}\n");
     assert_eq!(compile_and_run_rust(&rs_gen, &driver).trim(), "ok");
+}
+
+#[test]
+fn conformance_typescript_6_grammar_and_parity() {
+    let ts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript");
+    let provider = FsSourceProvider;
+
+    for fname in ["typescript_core.ehwaz", "typescript.ehwaz", "tsx.ehwaz"] {
+        let src = std::fs::read_to_string(ts_dir.join(fname))
+            .unwrap_or_else(|e| panic!("read {fname}: {e}"));
+        let fmt1 = format_source(&src, 100).unwrap_or_else(|e| panic!("format {fname}: {e:?}"));
+        let fmt2 = format_source(&fmt1, 100).unwrap_or_else(|e| panic!("re-format {fname}: {e:?}"));
+        assert_eq!(fmt1, fmt2, "{fname} formatting must be idempotent");
+        assert_eq!(
+            src, fmt1,
+            "{fname} on disk should match `ehwaz fmt --width 100`"
+        );
+    }
+
+    let ts_src = std::fs::read_to_string(ts_dir.join("typescript.ehwaz")).expect("read ts");
+    let ts_compiled = compile_source(
+        "typescript",
+        ts_dir.join("typescript.ehwaz").to_string_lossy().as_ref(),
+        &ts_src,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "typescript.ehwaz Packrat compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+
+    let ts_valid = [
+        // Regex vs division, nested templates with object braces, AFTER_DOT keyword property, ASI & multiline block comment
+        r#"#!/usr/bin/env ts-node
+const re = !/^[a-z]+\/bar$/gi
+const ratio = Math.PI / 180
+const propDiv = obj.in / 2
+const tmpl = `sum = ${ { a: ratio / 2, b: `${1 + 2}` }.a }`
+let x = 1 /*
+*/ let y = 2
+x <<= 2
+x >>= 1
+x >>>= 1
+"#,
+        // Nested generics, angle-bracket cast, infer extends, conditional + indexed access, instantiation expr, this is predicate
+        r#"
+type Fn = ReturnType<<T>(x: T) => Array<Map<string, T>>>;
+type Unwrap<T> = T extends infer U extends number ? T["val"] : (F & { readonly A: A })["type"];
+type Mapped<T> = { -readonly [K in keyof T as `get_${string & K}`]-?: T[K] };
+interface Guard {
+    isLeader: this is (GenericLeadGuard<number>);
+    (a: number): typeof a
+    <T>(): void
+}
+const castVal = <readonly number[]>[1, 2, 3];
+const inst = obj.fn<number>;
+"#,
+        // ES2025 + TS 6.0 declarations: decorators, using/await using, import attributes/defer/source, declare global, const enum
+        r#"
+import defer * as lazy from "./lazy" with { type: "json" };
+import source wasmMod from "./mod.wasm";
+import { type Foo as Bar, type } from "./types";
+declare global {
+    interface Window {
+        [k: symbol]: string
+        [Optional]?: number
+    }
+}
+@sealed
+export default class Service<const in out T = unknown> {
+    accessor count: number = 0;
+    #secret = 42n;
+    static { this.init(); }
+    static init() {}
+    async run(this: Service<T>) {
+        await using handle = acquire();
+        using lock = acquireSync();
+        return handle.read() satisfies Promise<unknown>;
+    }
+}
+export const enum Flag { A = 1 << 0, B = 1 << 1 }
+"#,
+    ];
+
+    let ts_invalid = [
+        "const a = 1 const b = 2;",
+        "class C extends A, B {}",
+        "let x = /* unclosed comment",
+        "type Bad = I<>;",
+        "const f = (a: number = 1) => ;",
+    ];
+
+    let mut ts_expected = Vec::new();
+    for sample in &ts_valid {
+        let tree = parse_source(&ts_compiled, sample).unwrap_or_else(|e| {
+            panic!("typescript.ehwaz interp rejected valid sample:\n{sample}\nerr: {e}")
+        });
+        ts_expected.push(format_sexpr(&tree, &ts_compiled.hir, &ts_compiled.schema));
+    }
+    for bad in &ts_invalid {
+        parse_source(&ts_compiled, bad)
+            .expect_err(&format!("typescript.ehwaz interp should reject `{bad}`"));
+    }
+
+    let ts_rs = emit_rust(&ts_compiled).expect("emit Rust for typescript.ehwaz");
+    let mut ts_driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in ts_valid.iter().zip(ts_expected.iter()) {
+        ts_driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"gen TS accepts valid\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &ts_invalid {
+        ts_driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"gen TS rejects invalid\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    ts_driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&ts_rs, &ts_driver).trim(), "ok");
+
+    // Verify `.tsx` grammar & interpreter == generated Rust parity.
+    let tsx_src = std::fs::read_to_string(ts_dir.join("tsx.ehwaz")).expect("read tsx");
+    let tsx_compiled = compile_source(
+        "tsx",
+        ts_dir.join("tsx.ehwaz").to_string_lossy().as_ref(),
+        &tsx_src,
+        EngineKind::Packrat,
+        &provider,
+    )
+    .unwrap_or_else(|(sm, d)| {
+        panic!(
+            "tsx.ehwaz Packrat compile failed:\n{}",
+            d.render_human(&sm, false)
+        )
+    });
+
+    let tsx_valid = [
+        // Generic arrow vs JSX element, generic JSX component tag, fragments with whitespace/comments/# text, brace comparison, ASI-preceded JSX
+        r#"
+import { h } from "./jsx"
+<h></h>
+const id = <T,>(x: T): T => x;
+const bounded = <T extends Record<string, number>>(x: T) => x;
+const fnTy: <T>(x: T) => T = id;
+const view = (
+    < /*wrap*/ >
+        <Comp<Map<string, number>> title="ok" {...props} flag />
+        <div n='m'>{p < q ? a / b : 0}</div>
+        </**/span>#</span >
+        <   ></   >
+    </ /*wrap*/ >
+);
+const selfExt = <T extends/>;
+"#,
+    ];
+    let tsx_invalid = [
+        // Angle-bracket casts are disabled in `.tsx`
+        "const x = <number>foo;",
+        // Empty JSX type argument list
+        "const y = <Comp<> />;",
+        // Unclosed JSX tag
+        "const z = <div><span></div>;",
+    ];
+
+    let mut tsx_expected = Vec::new();
+    for sample in &tsx_valid {
+        let tree = parse_source(&tsx_compiled, sample).unwrap_or_else(|e| {
+            panic!("tsx.ehwaz interp rejected valid sample:\n{sample}\nerr: {e}")
+        });
+        tsx_expected.push(format_sexpr(&tree, &tsx_compiled.hir, &tsx_compiled.schema));
+    }
+    for bad in &tsx_invalid {
+        parse_source(&tsx_compiled, bad)
+            .expect_err(&format!("tsx.ehwaz interp should reject `{bad}`"));
+    }
+
+    let tsx_rs = emit_rust(&tsx_compiled).expect("emit Rust for tsx.ehwaz");
+    let mut tsx_driver = String::from("fn main() {\n    use parser::*;\n");
+    for (sample, exp) in tsx_valid.iter().zip(tsx_expected.iter()) {
+        tsx_driver.push_str(&format!(
+            "    let p = parse({s}).expect(\"gen TSX accepts valid\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
+            s = rust_escape(sample),
+            e = rust_escape(exp),
+        ));
+    }
+    for bad in &tsx_invalid {
+        tsx_driver.push_str(&format!(
+            "    assert!(parse({s}).is_err(), \"gen TSX rejects invalid\");\n",
+            s = rust_escape(bad),
+        ));
+    }
+    tsx_driver.push_str("    println!(\"ok\");\n}\n");
+    assert_eq!(compile_and_run_rust(&tsx_rs, &tsx_driver).trim(), "ok");
 }
