@@ -2077,19 +2077,23 @@ fn control_flow(opt: Option<i32>, c: bool) -> i32 {
     }
 }
 "#,
-        // Empty shebang vs multiline inner attribute, extern C-variadic, impl qpath
-        "#!\nfn empty_shebang() {}\nimpl <*const u8>::Assoc {}\nimpl <A as B>::C {}\ntype Variadic = unsafe extern \"C\" fn(_: *const u8, _: ...) -> i32;\n",
-        // Regression checks from AST parity: deref-assign, range/add/sub precedence, dyn Fn() cast, block semi, raw str #
+        // Empty shebang vs multiline inner attribute, extern C-variadic, impl qpath (incl. lifetime bound & `<<`)
+        "#!\nfn empty_shebang() {}\nimpl <*const u8>::Assoc {}\nimpl <A as B>::C {}\nimpl <'a + Trait>::AssocTy {}\nimpl <<Type>::AssocTy>::AssocTy {}\ntype Variadic = unsafe extern \"C\" fn(_: *const u8, _: ...) -> i32;\n",
+        // Regression checks from AST parity: deref-assign, range/add/sub precedence, dyn Fn() cast, block semi, raw str #, RHS/unary ranges
         r###"fn ast_parity_regressions(target: &mut i32, a: i32, b: i32, c: i32, len: usize) {
     *target = a.to_owned();
     let r = 1 + 2..3 + 4;
     let d = a - b + c;
     let raw_dyn = &mut (|| ()) as &mut dyn Fn() as *mut dyn Fn();
+    let sum = Foo { foo: 3 } + ..4;
+    let u1 = !..0;
+    let u2 = -..0;
+    let u3 = *..0;
     unsafe { foo() };
     for _ in 0..len - a as usize {}
     m1!(r#"abc"##);
     m2!(r#"abc"#);
-    let _ = (r, d, raw_dyn);
+    let _ = (r, d, raw_dyn, sum, u1, u2, u3);
 }
 "###,
     ];

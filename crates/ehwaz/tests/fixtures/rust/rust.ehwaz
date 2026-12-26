@@ -543,8 +543,15 @@ impl_item = "impl" impl_after_kw
 
 impl_after_kw = "(" vis_path ")" "const"? "unsafe"? "auto"? trait_item
               | generic_params "const"? impl_ty_and_body
-              | "<" (ty_non_param ("as" path_type)? | path_ident "as" path_type) ">" COLON2
-                    path_type_seg_chain ("for" ty)? where_clause? "{" inner_attr* assoc_item* "}"
+              | "<"
+                    (
+                        ty_non_param ("as" path_type)?
+                        | path_ident "as" path_type
+                        | LIFETIME "+" type_param_bounds ("as" path_type)?
+                    ) ">" COLON2 path_type_seg_chain ("for" ty)? where_clause? "{" inner_attr*
+                    assoc_item* "}"
+              | SHL qpath_after_lt qpath_close_rest ("for" ty)? where_clause? "{" inner_attr*
+                    assoc_item* "}"
               | "const" impl_ty_and_body
               | "!" impl_after_bang
               | ty_no_leading_lt_bang ("for" ty)? where_clause? "{" inner_attr* assoc_item* "}"
@@ -1036,6 +1043,7 @@ let_init_body = expr_with_block_core let_after_block
               | ref_closure_sig (RARROW ty block let_after_block | let_init)
               | "&" ref_mod (DOTDOT range_rhs? | DOTDOTEQ range_rhs) ("else" block)?
               | ANDAND ref_mod (DOTDOT range_rhs? | DOTDOTEQ range_rhs) ("else" block)?
+              | ("-" | "!" | "*") (DOTDOT range_rhs? | DOTDOTEQ range_rhs) ("else" block)?
               | unary_no_block_prefix logic_tail_from_cast ("else" block)?
               | "return" expr? ("else" block)?
               | "break" LIFETIME? expr? ("else" block)?
@@ -1178,21 +1186,67 @@ logic_tail_from_cast = cast_tail mul_tail add_tail shift_tail bitand_tail bitxor
 
 logic_tail_from_cast_nonempty = "as" ty_cast_dyn cast_tail mul_tail add_tail shift_tail bitand_tail
                                     bitxor_tail bitor_tail cmp_tail and_tail or_tail expr_top_tail?
-                              | ("*" | "/" | "%") rhs_cast mul_tail add_tail shift_tail bitand_tail
-                                    bitxor_tail bitor_tail cmp_tail and_tail or_tail expr_top_tail?
-                              | ("+" | "-") rhs_mul add_tail shift_tail bitand_tail bitxor_tail
-                                    bitor_tail cmp_tail and_tail or_tail expr_top_tail?
-                              | (SHL | ">" ~ ">") rhs_add shift_tail bitand_tail bitxor_tail
-                                    bitor_tail cmp_tail and_tail or_tail expr_top_tail?
-                              | "&" rhs_shift bitand_tail bitxor_tail bitor_tail cmp_tail and_tail
-                                    or_tail expr_top_tail?
-                              | "^" rhs_bitand bitxor_tail bitor_tail cmp_tail and_tail or_tail
-                                    expr_top_tail?
-                              | "|" rhs_bitxor bitor_tail cmp_tail and_tail or_tail expr_top_tail?
-                              | (EQEQ | NE | "<" | LE | ">" ~ "=" | ">") rhs_bitor and_tail or_tail
-                                    expr_top_tail?
-                              | ANDAND rhs_let and_tail or_tail expr_top_tail?
-                              | OROR rhs_and or_tail expr_top_tail?
+                              | ("*" | "/" | "%")
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_cast mul_tail add_tail shift_tail bitand_tail
+                                            bitxor_tail bitor_tail cmp_tail and_tail or_tail
+                                            expr_top_tail?
+                                    )
+                              | ("+" | "-")
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_mul add_tail shift_tail bitand_tail bitxor_tail
+                                            bitor_tail cmp_tail and_tail or_tail expr_top_tail?
+                                    )
+                              | (SHL | ">" ~ ">")
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_add shift_tail bitand_tail bitxor_tail bitor_tail
+                                            cmp_tail and_tail or_tail expr_top_tail?
+                                    )
+                              | "&"
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_shift bitand_tail bitxor_tail bitor_tail cmp_tail
+                                            and_tail or_tail expr_top_tail?
+                                    )
+                              | "^"
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_bitand bitxor_tail bitor_tail cmp_tail and_tail
+                                            or_tail expr_top_tail?
+                                    )
+                              | "|"
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_bitxor bitor_tail cmp_tail and_tail or_tail
+                                            expr_top_tail?
+                                    )
+                              | (EQEQ | NE | "<" | LE | ">" ~ "=" | ">")
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_bitor and_tail or_tail expr_top_tail?
+                                    )
+                              | ANDAND
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_let and_tail or_tail expr_top_tail?
+                                    )
+                              | OROR
+                                    (
+                                        DOTDOT range_rhs?
+                                        | DOTDOTEQ range_rhs
+                                        | rhs_and or_tail expr_top_tail?
+                                    )
                               | expr_top_tail
 
 cast_tail = ("as" ty_cast_dyn)*

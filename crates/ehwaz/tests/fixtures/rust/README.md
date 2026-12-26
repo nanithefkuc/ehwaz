@@ -34,14 +34,14 @@ Verified with the generated Rust 2024 parser (`ehwaz generate crates/ehwaz/tests
 
 | Corpus | Total | TP (`both_ok`) | TN (`both_err`) | FR | FA | Recall | Specificity | Agreement | Deep AST Match | Node Match | Throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `rustc 1.99.1` stdlib (`rust-src/library`, 52.72 MB) | 2,976 | 2,854 | 0 | 0 | 122 | **100.00%** | — | **95.90%** | **2,809 / 2,854 (98.42%)** | **3,404,989 / 3,406,392 (99.96%)** | **90.3 MB/s** (`0.58s`) vs. `syn` `22.1 MB/s` (**4.1× faster**) |
-| `rust-lang/rust` `tests/ui/parser` (8.88 MB) | 942 | 216 | 659 | 10 | 57 | **95.58%** | **92.04%** | **92.89%** | **195 / 216 (90.28%)** | **22,687 / 22,862 (99.23%)** | **328.0 MB/s** (`0.03s`) vs. `syn` `280.4 MB/s` |
-| **Combined (vs. `syn 2.0.119`)** | **3,918** | **3,070** | **659** | **10** | **179** | **99.68%** | **78.64%** | **95.18%** | **3,004 / 3,070 (97.85%)** | **3,427,676 / 3,429,254 (99.95%)** | — |
+| `rustc 1.99.1` stdlib (`rust-src/library`, 52.72 MB) | 2,976 | 2,854 | 0 | 0 | 122 | **100.00%** | — | **95.90%** | **2,809 / 2,854 (98.42%)** | **3,404,989 / 3,406,392 (99.96%)** | **75.4 MB/s** (`0.70s`) vs. `syn` `18.6 MB/s` (**4.1× faster**) |
+| `rust-lang/rust` `tests/ui/parser` (8.88 MB) | 942 | 218 | 659 | 8 | 57 | **96.46%** | **92.04%** | **93.10%** | **197 / 218 (90.37%)** | **23,025 / 23,200 (99.25%)** | **308.9 MB/s** (`0.03s`) vs. `syn` `305.0 MB/s` |
+| **Combined (vs. `syn 2.0.119`)** | **3,918** | **3,072** | **659** | **8** | **179** | **99.74%** | **78.64%** | **95.23%** | **3,006 / 3,072 (97.85%)** | **3,428,014 / 3,429,592 (99.95%)** | — |
 
 - All **122** `rust-src/library` `FA` files are valid Rust 1.99 nightly stdlib files rejected by `syn 2.0.119` (**2,976 / 2,976 = 100.00%** parsed by Ehwaz LL).
-- **CST-to-AST Structural Parity** (`syn 2.0.119`, `3,428,238` `syn` nodes / `3,429,254` CST nodes, zero precedence/associativity re-parsing in the projector):
+- **CST-to-AST Structural Parity** (`syn 2.0.119`, `3,428,576` `syn` nodes / `3,429,592` CST nodes, zero precedence/associativity re-parsing in the projector):
   - **0** `grammar_precedence_bug` (down from 387), **0** `grammar_associativity_bug` (down from 52), **0** `semi_vs_expr_attachment` (down from 164), **0** `macro_stmt_semi_vs_nosemi` (down from 4), **0** `stmt_or_item_count_mismatch` (down from 1).
-  - **65** of **66** remaining file diffs are `syn_verbatim_vs_cst_item` (`syn` emits opaque `Item::Verbatim` for `macro` 2.0 decls, intrinsic/bodyless fns, `default`, `pub` trait assoc items); excluding `syn::Item::Verbatim`, exact file match is **3,004 / 3,005 (99.97%)**.
+  - **65** of **66** remaining file diffs are `syn_verbatim_vs_cst_item` (`syn` emits opaque `Item::Verbatim` for `macro` 2.0 decls, intrinsic/bodyless fns, `default`, `pub` trait assoc items); excluding `syn::Item::Verbatim`, exact file match is **3,006 / 3,007 (99.97%)**.
   - The remaining **1** diff is `tests/ui/parser/no-binary-float-literal.rs` (tuple index `010` formatted as `10` by `syn` vs. raw token `010` in CST).
   - Normalizations: transparent `Paren`/`Group` unwrap, compound token joining (`>>`, `>=`, `>>=`, `+=`), `&&` `Ref2` desugared to nested `Ref(imm, Ref(mod, e))`, struct shorthand `Foo { x }` -> `(FieldInit x (Path x))`, string/byte/c-string literals abstracted to kind, empty `;` items/stmts skipped; attributes/visibility/generics/types/lifetimes/loop labels/patterns omitted (all nested expressions compared).
 
@@ -49,11 +49,10 @@ Verified with the generated Rust 2024 parser (`ehwaz generate crates/ehwaz/tests
 
 Every divergence against `syn` in the 942 `rustc` UI parser tests falls into documented syntactic boundaries:
 
-1. **10 files where `syn = OK, Ehwaz = ERR` (`FR = 10`)**:
+1. **8 files where `syn = OK, Ehwaz = ERR` (`FR = 8`)**:
    - **7 intentionally invalid `//~ ERROR` semantic-fail UI tests** that `syn` leniently parses and `rustc` rejects: `fn-header-semantic-fail.rs` (`async fn` in `extern`), `foreign-ty-semantic-fail.rs` (`type E: where;` in `extern`), `no-const-fn-in-extern-block.rs` (`const fn` in `extern`), `removed-syntax/removed-syntax-box-patterns.rs` (`let box x = ...`), `self-param-semantic-fail.rs` (`fn(mut self)`), `trait-bounds-not-on-impl.rs` (`impl Foo + Owned for Bar`), `unsafe-mod.rs` (`unsafe mod m`).
    - **1 `#[cfg(false)]` syntactic-pass test**: `self-param-syntactic-pass.rs` (`fn(mut self)` in a `type` alias).
-   - **1 Edition 2015 bare trait-object qualified path**: `impl-qpath.rs:6` (`impl <'a + Trait>::AssocTy {}` without `dyn`).
-   - **1 stratified `let` RHS range-operand edge case**: `ranges-precedence.rs:69` (`let sum = Foo { foo: 3 } + ..4;` — `rhs_mul` after block-like LHS does not allow a leading `..` range operand).
+   - *(Previously failing `impl-qpath.rs` lines 6–7 (`impl <'a + Trait>::AssocTy {}` and `impl <<Type>::AssocTy>::AssocTy {}`) and `ranges-precedence.rs:69` (`let sum = Foo { foo: 3 } + ..4;`, plus unary `let` ranges `-`/`!`/`*`) are now accepted and match `syn`.)*
 2. **57 files where `syn = ERR, Ehwaz = OK` (`FA = 57`)**:
    - **Dangling doc comments (~17 files)**: `///` and `/** ... */` are lexed as `skip` comments rather than syntactic outer attributes (e.g., `doc-before-eof.rs`, `doc-before-rbrace.rs`, `doc-after-struct-field.rs`).
    - **Literal escape-sequence validation (~8 files)**: Escape validation inside string/char literals (e.g., `ascii-only-character-escape.rs`, `new-unicode-escapes-*.rs`, `out-of-range-hex-escape-suggestions-148917.rs`) is deferred past token lexing.
