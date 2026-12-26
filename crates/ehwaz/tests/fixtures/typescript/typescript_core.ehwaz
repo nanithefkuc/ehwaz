@@ -1212,20 +1212,18 @@ arrow_fn = binding_ident no_nl nl ARROW nl (block | assign_expr)
 
 cond_expr = binary_expr (nl QUESTION nl cond_then_branch nl COLON nl assign_expr)?
 
-cond_then_branch = assign_expr &(nl COLON)
-                 | assign_expr_no_ret_arrow
+cond_then_branch = assign_expr_no_ret_arrow
 
 assign_expr_no_ret_arrow = yield_expr
                          | arrow_fn_no_ret
                          | cond_expr_no_ret_arrow (nl assign_op nl assign_expr_no_ret_arrow)?
 
 cond_expr_no_ret_arrow = binary_expr
-                             (
-                                 nl QUESTION nl assign_expr_no_ret_arrow nl COLON nl
-                                     assign_expr_no_ret_arrow
-                             )?
+                             (nl QUESTION nl cond_then_branch nl COLON nl assign_expr_no_ret_arrow)?
 
 arrow_fn_no_ret = binding_ident no_nl nl ARROW nl (block | assign_expr_no_ret_arrow)
+                | ("async" no_nl nl)? (type_params nl)? LPAREN nl param_list? nl RPAREN nl COLON nl
+                      return_type no_nl nl ARROW nl (block | assign_expr_no_ret_arrow) &(nl COLON)
                 | ("async" no_nl nl)? (type_params nl)? LPAREN nl param_list? nl RPAREN no_nl nl
                       ARROW nl (block | assign_expr_no_ret_arrow)
                 | "async" no_nl nl binding_ident no_nl nl ARROW nl

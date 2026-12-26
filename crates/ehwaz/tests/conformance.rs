@@ -2244,7 +2244,9 @@ export const enum Flag { A = 1 << 0, B = 1 << 1 }
          const nn = new new Foo()();\n\
          const noArgs = new SS<number>;\n\
          const arrs = [[], [a,], [a,,]];\n\
-         function nel() { return\u{0085}0; }\n",
+         function nel() { return\u{0085}0; }\n\
+         a ? (b) : c => (d) : e => f;\n\
+         a ? (b) : c => (d) : e => f : g;\n",
     ];
 
     let ts_invalid = [
@@ -2270,6 +2272,28 @@ export const enum Flag { A = 1 << 0, B = 1 << 1 }
         parse_source(&ts_compiled, bad)
             .expect_err(&format!("typescript.ehwaz interp should reject `{bad}`"));
     }
+
+    // Pin exact ternary arrow-with-return-type nesting (matches tsc parserArrowFunctionExpression10.ts).
+    let cond_arrow_1 = parse_source(&ts_compiled, "a ? (b) : c => (d) : e => f")
+        .expect("ts interp accepts ternary return-typed arrow 1");
+    let cond_arrow_1_sexpr = format_sexpr(&cond_arrow_1, &ts_compiled.hir, &ts_compiled.schema);
+    assert!(
+        cond_arrow_1_sexpr.contains("(CondThenBranch (AssignExprNoRetArrow (ArrowFnNoRet"),
+        "expected ArrowFnNoRet in CondThenBranch, got: {cond_arrow_1_sexpr}"
+    );
+    assert_eq!(
+        cond_arrow_1_sexpr.matches("ArrowFnNoRet").count(),
+        1,
+        "outer else arrow should be ArrowFn, not ArrowFnNoRet: {cond_arrow_1_sexpr}"
+    );
+    let cond_arrow_2 = parse_source(&ts_compiled, "a ? (b) : c => (d) : e => f : g")
+        .expect("ts interp accepts ternary return-typed arrow 2");
+    let cond_arrow_2_sexpr = format_sexpr(&cond_arrow_2, &ts_compiled.hir, &ts_compiled.schema);
+    assert_eq!(
+        cond_arrow_2_sexpr.matches("ArrowFnNoRet").count(),
+        2,
+        "both nested return-typed arrows should stay inside CondThenBranch: {cond_arrow_2_sexpr}"
+    );
 
     let ts_rs = emit_rust(&ts_compiled).expect("emit Rust for typescript.ehwaz");
     let mut ts_driver = String::from("fn main() {\n    use parser::*;\n");

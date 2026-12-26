@@ -28,22 +28,22 @@ Verified with the generated Rust Packrat parsers (`ehwaz generate crates/ehwaz/t
 
 | Corpus | Total | TP (`both_ok`) | TN (`both_err`) | FR | FA | Recall | Specificity | Agreement | Deep AST Match |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `conformance` `.ts` | 6,682 | 6,027 | 388 | 149 | 118 | 97.59% | 76.68% | 96.00% | **5,996 / 6,027 (99.49%)** |
+| `conformance` `.ts` | 6,682 | 6,027 | 388 | 149 | 118 | 97.59% | 76.68% | 96.00% | **5,997 / 6,027 (99.50%)** |
 | `conformance` `.tsx` | 294 | 234 | 48 | 2 | 10 | 99.15% | 82.76% | 95.92% | **234 / 234 (100.00%)** |
-| `conformance` ALL | 6,976 | 6,261 | 436 | 151 | 128 | 97.65% | 77.30% | 96.00% | **6,230 / 6,261 (99.50%)** |
+| `conformance` ALL | 6,976 | 6,261 | 436 | 151 | 128 | 97.65% | 77.30% | 96.00% | **6,231 / 6,261 (99.52%)** |
 | `compiler` `.ts` | 7,792 | 7,511 | 181 | 82 | 18 | 98.92% | 90.95% | 98.72% | **7,488 / 7,511 (99.69%)** |
 | `compiler` `.tsx` | 160 | 151 | 7 | 2 | 0 | 98.69% | 100.00% | 98.75% | **151 / 151 (100.00%)** |
 | `compiler` ALL | 7,952 | 7,662 | 188 | 84 | 18 | 98.91% | 91.26% | 98.72% | **7,639 / 7,662 (99.70%)** |
-| **Combined (raw `parseDiagnostics`)** | **14,928** | **13,923** | **624** | **235** | **146** | **98.34%** | **81.04%** | **97.45%** | **13,869 / 13,923 (99.61%)** |
-| **Combined (checker-adjusted valid TS)** | **14,928** | **13,923** | **859** | **0** | **146** | **100.00%** | **85.47%** | **99.02%** | **13,869 / 13,923 (99.61%)** |
+| **Combined (raw `parseDiagnostics`)** | **14,928** | **13,923** | **624** | **235** | **146** | **98.34%** | **81.04%** | **97.45%** | **13,870 / 13,923 (99.62%)** |
+| **Combined (checker-adjusted valid TS)** | **14,928** | **13,923** | **859** | **0** | **146** | **100.00%** | **85.47%** | **99.02%** | **13,870 / 13,923 (99.62%)** |
 
 - **Throughput**: `~21.4 MB/s` (`0.15s` on `conformance`, `3.23 MB`).
 - **Uncapped `tsc 6.0.3` full checker audit** across all `235` raw `ehwaz_only_err` units (`151` conformance + `84` compiler): **`195` `TS1xxx` grammar diagnostics + `40` other checker diagnostics + `0` zero-diagnostic valid TS/TSX units** (**100.00% recall on genuinely valid TypeScript 6.0 + TSX**).
-- **CST-to-AST Structural Parity** (`776,635` `tsc` nodes / `776,684` Ehwaz nodes, `776,585` pairwise compared, **zero** trailing-hole normalization after refactoring `array_literal` / `array_binding_pattern` to explicit `array_elision`):
+- **CST-to-AST Structural Parity** (`776,635` `tsc` nodes / `776,684` Ehwaz nodes, `776,589` pairwise compared, **zero** trailing-hole normalization after refactoring `array_literal` / `array_binding_pattern` to explicit `array_elision`):
   - **`.tsx`**: **`385 / 385 (100.00%)`** exact AST match (`15,466` nodes).
-  - **`.ts`**: **`13,484 / 13,538 (99.60%)`** exact AST match (`761,119` nodes).
+  - **`.ts`**: **`13,485 / 13,538 (99.61%)`** exact AST match (`761,123` nodes).
   - Normalizations: transparent `ParenthesizedExpression` unwrap, `declare` modifier unwrap, decorator list unwrap, flat comma folded left-assoc to `Bin(",")`, dotted `namespace A.B` nesting, literal values abstracted to kind (`num|bigint|str|regex|true|false|null`), template raw chunks omitted (interpolated expressions checked).
-  - All `54` remaining mismatches (all `.ts`): `20` raw `\uXXXX`/`\u{...}` Unicode escape identifiers preserved vs. decoded by `tsc`, `18` invalid/reordered class modifier recovery diffs (`async get/set`, `export foo`, etc., diagnosed in `tsc` checker), `9` context-insensitive `yield`/`await` outside generator/async functions, `6` constructor modifier/quoted forms parsed as `Method`, and `1` ternary arrow-with-return-type (`parserArrowFunctionExpression10.ts::fileTs.ts`).
+  - All `53` remaining mismatches (all `.ts`): `20` raw `\uXXXX`/`\u{...}` Unicode escape identifiers preserved vs. decoded by `tsc`, `18` invalid/reordered class modifier recovery diffs (`async get/set`, `export foo`, etc., diagnosed in `tsc` checker), `9` context-insensitive `yield`/`await` outside generator/async functions, and `6` constructor modifier/quoted forms parsed as `Method`. (The ternary arrow-with-return-type diff `parserArrowFunctionExpression10.ts::fileTs.ts` is resolved by threading `allowReturnTypeInArrowFunction = false` recursively through `assign_expr_no_ret_arrow`, `cond_expr_no_ret_arrow`, and `arrow_fn_no_ret` with `&(nl COLON)` per `tsc`.)
 
 ## Known Boundaries vs. `tsc 6.0.3` `parseDiagnostics`
 
