@@ -625,9 +625,10 @@ inline assign_op = EQ
 cond_expr = binary_expr (QUESTION expr? COLON cond_expr)?
 
 // Pratt tiers from tightest (`*`, `/`, `%`) to loosest (`||`).
-// `@prefer @longest(lhs)` on `Mul`, `Add`, `Sub`, `BitAnd` resolves both simple (`(a) - b`)
-// and chained (`(a) + (b) - 1`, `(a) * (b) * c`, `(a) & (b) & c`) binary-vs-cast ambiguities
-// in favor of left-associative binary operators while preserving unambiguous casts `(int) -b`.
+// `@prefer @longest(lhs)` on `Mul`, `Add`, `Sub`, `BitAnd`, `LogAnd` resolves both simple
+// (`(a) - b`, `(a) && b`) and chained (`(a) + (b) - 1`, `(a) * (b) * c`, `(a) & (b) & c`,
+// `(a) && (b) && c`) binary-vs-cast ambiguities in favor of left-associative binary operators
+// while preserving unambiguous casts `(int) -b` and `(void *) &&done`.
 binary_expr = cast_expr -> CastOrUnary
             > left
               lhs:binary_expr STAR rhs:binary_expr    -> Mul @prefer @longest(lhs)
@@ -654,7 +655,7 @@ binary_expr = cast_expr -> CastOrUnary
             > left
               lhs:binary_expr PIPE rhs:binary_expr -> BitOr
             > left
-              lhs:binary_expr ANDAND rhs:binary_expr -> LogAnd
+              lhs:binary_expr ANDAND rhs:binary_expr -> LogAnd @prefer @longest(lhs)
             > left
               lhs:binary_expr OROR rhs:binary_expr -> LogOr
 

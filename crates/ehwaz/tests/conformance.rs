@@ -2949,6 +2949,17 @@ void ext_assign(void) {
     __extension__ j = 10LL;
 }
 "#,
+        // 5. Regression checks for `&&` binary LogAnd vs GNU computed-goto LabelAddr cast
+        r#"
+int logand_vs_labeladdr(int *pIter, int iOff, int size, int a, int b, int c) {
+    void *p = (void *) &&done;
+    int r1 = (pIter) && iOff < size;
+    int r2 = (a) && b + c;
+    int r3 = (a) && (b) && c;
+done:
+    return r1 + r2 + r3 + (p != 0);
+}
+"#,
     ];
 
     let mut expected_sexprs = Vec::new();
@@ -2989,6 +3000,46 @@ void ext_assign(void) {
             && !expected_sexprs[3].contains("BlockImplicitDecl"),
         "`__extension__ j = 10LL;` must parse as ExprStmt(UnaryExprExtCast), not implicit-int decl: {}",
         expected_sexprs[3]
+    );
+    assert_eq!(
+        expected_sexprs[4].matches("(CastExprCast").count(),
+        1,
+        "only `(void *) &&done` must parse as CastExprCast in sample 4: {}",
+        expected_sexprs[4]
+    );
+    assert_eq!(
+        expected_sexprs[4].matches("(UnaryExprLabelAddr").count(),
+        1,
+        "only `(void *) &&done` must parse as UnaryExprLabelAddr in sample 4: {}",
+        expected_sexprs[4]
+    );
+    assert!(
+        expected_sexprs[4].contains(
+            "(CastExprCast \"(\" (TypeName (SpecQualBuiltin (BuiltinTypeSpec \"void\")) (AbstractDeclarator (Pointer \"*\"))) \")\" (UnaryExprLabelAddr \"&&\" \"done\"))"
+        ),
+        "`(void *) &&done` must parse as CastExprCast + UnaryExprLabelAddr: {}",
+        expected_sexprs[4]
+    );
+    assert!(
+        expected_sexprs[4].contains(
+            "(Declarator (DirectDeclarator \"r1\")) \"=\" (Initializer (AssignExpr (CondExpr (BinaryExprLogAnd lhs=(PostfixExpr (PrimaryExpr \"(\" (Expr (AssignExpr (CondExpr (PostfixExpr (PrimaryExpr \"pIter\"))))) \")\")) \"&&\" rhs=(BinaryExprLt lhs=(PostfixExpr (PrimaryExpr \"iOff\")) \"<\" rhs=(PostfixExpr (PrimaryExpr \"size\")))))))"
+        ),
+        "`(pIter) && iOff < size` must parse as BinaryExprLogAnd with BinaryExprLt RHS: {}",
+        expected_sexprs[4]
+    );
+    assert!(
+        expected_sexprs[4].contains(
+            "(Declarator (DirectDeclarator \"r2\")) \"=\" (Initializer (AssignExpr (CondExpr (BinaryExprLogAnd lhs=(PostfixExpr (PrimaryExpr \"(\" (Expr (AssignExpr (CondExpr (PostfixExpr (PrimaryExpr \"a\"))))) \")\")) \"&&\" rhs=(BinaryExprAdd lhs=(PostfixExpr (PrimaryExpr \"b\")) \"+\" rhs=(PostfixExpr (PrimaryExpr \"c\")))))))"
+        ),
+        "`(a) && b + c` must parse as BinaryExprLogAnd with BinaryExprAdd RHS: {}",
+        expected_sexprs[4]
+    );
+    assert!(
+        expected_sexprs[4].contains(
+            "(Declarator (DirectDeclarator \"r3\")) \"=\" (Initializer (AssignExpr (CondExpr (BinaryExprLogAnd lhs=(BinaryExprLogAnd lhs=(PostfixExpr (PrimaryExpr \"(\" (Expr (AssignExpr (CondExpr (PostfixExpr (PrimaryExpr \"a\"))))) \")\")) \"&&\" rhs=(PostfixExpr (PrimaryExpr \"(\" (Expr (AssignExpr (CondExpr (PostfixExpr (PrimaryExpr \"b\"))))) \")\"))) \"&&\" rhs=(PostfixExpr (PrimaryExpr \"c\"))))))"
+        ),
+        "`(a) && (b) && c` must parse left-associatively as BinaryExprLogAnd: {}",
+        expected_sexprs[4]
     );
 
     let invalid_samples = [
