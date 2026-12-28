@@ -378,6 +378,7 @@ pub struct NodeData {{
     pub kind: NodeKind,
     pub first_edge: u32,
     pub edge_count: u32,
+    pub span: Span,
 }}
 
 #[allow(dead_code)]
@@ -441,28 +442,9 @@ impl<'src> Tree<'src> {{
         &self.edges[start..end]
     }}
 
+    #[inline]
     pub fn node_span(&self, node_idx: u32) -> Span {{
-        let mut min_start = u32::MAX;
-        let mut max_end = 0u32;
-        for edge in self.node_edges(node_idx) {{
-            let (s, e) = if edge.child.is_node() {{
-                let sp = self.node_span(edge.child.index() as u32);
-                (sp.start, sp.end)
-            }} else if let Some(tok) = self.tokens.get(edge.child.index()) {{
-                (tok.start, tok.end)
-            }} else {{
-                (0, 0)
-            }};
-            if s <= e && (s != 0 || e != 0) {{
-                min_start = min_start.min(s);
-                max_end = max_end.max(e);
-            }}
-        }}
-        if min_start == u32::MAX {{
-            Span::new(0, 0)
-        }} else {{
-            Span::new(min_start, max_end)
-        }}
+        self.nodes.get(node_idx as usize).map_or(Span::new(0, 0), |n| n.span)
     }}
 
     #[inline]
@@ -748,6 +730,20 @@ impl<'src> TreeBuilder<'src> {{
         let start = (mark as usize).min(self.pending.len());
         let first_edge = self.edges.len() as u32;
         let edge_count = (self.pending.len() - start) as u32;
+        let mut left = u32::MAX;
+        let mut right = 0;
+        for edge in &self.pending[start..] {{
+            let index = edge.child.index();
+            let s = if edge.child.is_node() {{
+                self.nodes[index].span
+            }} else {{
+                self.tokens[index].span()
+            }};
+            if s.start <= s.end && s.end != 0 {{
+                left = left.min(s.start);
+                right = right.max(s.end);
+            }}
+        }}
         self.edges.extend_from_slice(&self.pending[start..]);
         self.pending.truncate(start);
         let node_id = self.nodes.len() as u32;
@@ -755,6 +751,7 @@ impl<'src> TreeBuilder<'src> {{
             kind,
             first_edge,
             edge_count,
+            span: Span::new(left.min(right), right),
         }});
         self.pending.push(Edge {{
             child: ElementId::node(node_id),
