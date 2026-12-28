@@ -601,8 +601,10 @@ impl<'tree, 'src> Node<'tree, 'src> {{
 /// A parse attempt owns one reducer. Tokens include trivia and trailing
 /// sentinels during reduce; finish receives the final tokens and trivia mask.
 /// Return a node handle below 2^31. Do not publish side effects until finish:
-/// a hybrid restart discards the reducer and begins with a fresh instance.
-/// Semantic errors can be represented in Output separately from ParseError.
+/// a GLR hybrid restart or Packrat diagnostic retry starts a fresh instance.
+/// Packrat also reduces speculative branches and can replay child handles.
+/// Keep handles valid for the whole attempt; only report semantic errors
+/// reachable from the final root. Output can carry these separately from ParseError.
 #[allow(dead_code)]
 pub trait Reducer {{
     type Output<'src>;

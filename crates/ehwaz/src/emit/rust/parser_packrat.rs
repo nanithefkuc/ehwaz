@@ -2641,7 +2641,12 @@ pub(super) fn emit_packrat_parser(
         out,
         "#[allow(dead_code)]
 pub fn parse<'src>(source: &'src str) -> Result<Parsed<'src>, ParseError> {{
-    packrat_rt::parse_impl(source)
+    Ok(Parsed {{ tree: parse_with::<Cst>(source)? }})
+}}
+
+#[allow(dead_code)]
+pub fn parse_with<R: Reducer>(source: &str) -> Result<R::Output<'_>, ParseError> {{
+    packrat_rt::parse_impl::<R>(source)
 }}
 
 #[allow(dead_code)]
@@ -2987,7 +2992,7 @@ mod packrat_rt {{
         non_trivia
     }}
 
-    pub(super) fn parse_impl<'src>(source: &'src str) -> Result<Parsed<'src>, ParseError> {{
+    pub(super) fn parse_impl<'src, R: Reducer>(source: &'src str) -> Result<R::Output<'src>, ParseError> {{
         let (tokens, trivia_mask) = Lexer::tokenize_with_sentinels::<{sentinels}>(source)?;
         let non_trivia = if HAS_TRIVIA {{
             extract_non_trivia(&tokens, &trivia_mask)
@@ -3005,11 +3010,11 @@ mod packrat_rt {{
             tokens[0].kind
         }};
         let (tokens, trivia_mask) = {{
-            let mut parser = PackratParser::<'src, '_, false, false> {{
+            let mut parser = PackratParser::<'src, '_, false, false, R> {{
                 source,
                 non_trivia: &non_trivia,
                 token_count,
-                builder: TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, {sentinels}),
+                builder: Builder::new_with_sentinels(source, tokens, trivia_mask, {sentinels}),
                 pos: 0,
                 cur: init_cur,
                 speculative_depth: 0,
@@ -3025,17 +3030,16 @@ mod packrat_rt {{
             }};
             let start_ok = parser.parse_rule_{start_idx}();
             if start_ok && parser.pos == parser.token_count {{
-                let tree = parser.builder.finish_top();
-                return Ok(Parsed {{ tree }});
+                return Ok(parser.builder.finish_top());
             }}
             parser.builder.into_tokens()
         }};
 
-        let mut parser = PackratParser::<'src, '_, false, true> {{
+        let mut parser = PackratParser::<'src, '_, false, true, R> {{
             source,
             non_trivia: &non_trivia,
             token_count,
-            builder: TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, {sentinels}),
+            builder: Builder::new_with_sentinels(source, tokens, trivia_mask, {sentinels}),
             pos: 0,
             cur: init_cur,
             speculative_depth: 0,
@@ -3051,8 +3055,7 @@ mod packrat_rt {{
         }};
 {eager_activate_memo}        let start_ok = parser.parse_rule_{start_idx}();
         if start_ok && parser.pos == parser.token_count {{
-            let tree = parser.builder.finish_top();
-            return Ok(Parsed {{ tree }});
+            return Ok(parser.builder.finish_top());
         }}
         Err(parser.build_strict_error(start_ok))
     }}
@@ -3078,7 +3081,7 @@ mod packrat_rt {{
         }} else {{
             tokens[0].kind
         }};
-        let mut parser = PackratParser::<'src, '_, true, true> {{
+        let mut parser = PackratParser::<'src, '_, true, true, Cst> {{
             source,
             non_trivia: &non_trivia,
             token_count,
@@ -3113,11 +3116,11 @@ mod packrat_rt {{
         }}
     }}
 
-    struct PackratParser<'src, 'nt, const RECOVERING: bool, const TRACK_ERRORS: bool> {{
+    struct PackratParser<'src, 'nt, const RECOVERING: bool, const TRACK_ERRORS: bool, R: Reducer> {{
         source: &'src str,
         non_trivia: &'nt [u32],
         token_count: usize,
-        builder: TreeBuilder<'src>,
+        builder: Builder<'src, R>,
         pos: usize,
         cur: TokenKind,
         speculative_depth: usize,
@@ -3132,8 +3135,8 @@ mod packrat_rt {{
         errors: Vec<ParseError>,
     }}
 
-    impl<'src, 'nt, const RECOVERING: bool, const TRACK_ERRORS: bool>
-        PackratParser<'src, 'nt, RECOVERING, TRACK_ERRORS>
+    impl<'src, 'nt, const RECOVERING: bool, const TRACK_ERRORS: bool, R: Reducer>
+        PackratParser<'src, 'nt, RECOVERING, TRACK_ERRORS, R>
     {{
         #[inline(always)]
         fn tok_idx(&self, pos: usize) -> u32 {{
