@@ -671,6 +671,14 @@ mod glr_rt {{
         }}
 
         #[inline]
+        fn reverse(&mut self) {{
+            match self {{
+                Self::Inline {{ buf, len }} => buf[..*len as usize].reverse(),
+                Self::Heap(v) => v.reverse(),
+            }}
+        }}
+
+        #[inline]
         fn push_in_place(&mut self, v: u32) {{
             match self {{
                 Self::Inline {{ buf, len }} => {{
@@ -774,7 +782,6 @@ mod glr_rt {{
         cont_pool: Vec<ContEntry>,
         reduction_queue: VecDeque<ReductionTask>,
         shift_queue: Vec<(u32, u32)>,
-        children_buf: Vec<u32>,
         accepted_sppf: Option<u32>,
         any_ambiguous_family: bool,
         det_base_len: usize,
@@ -815,7 +822,6 @@ mod glr_rt {{
                 cont_pool: Vec::with_capacity(64),
                 reduction_queue: VecDeque::with_capacity(32),
                 shift_queue: Vec::with_capacity(16),
-                children_buf: Vec::with_capacity(16),
                 accepted_sppf: None,
                 any_ambiguous_family: false,
                 det_base_len: 0,
@@ -825,6 +831,7 @@ mod glr_rt {{
 
         #[inline]
         fn reset_step_caches(&mut self) {{
+            self.shift_queue.clear();
             self.step_gen = self.step_gen.wrapping_add(1);
             if self.step_gen == 0 {{
                 self.step_gen = 1;
@@ -879,12 +886,13 @@ mod glr_rt {{
             }}
         }}
 
-        fn intern_nonterm_from_buf(
+        fn intern_nonterm(
             &mut self,
             nt: u32,
             left: u32,
             right: u32,
             prod_id: u32,
+            cand: &[u32],
         ) -> u32 {{
             if (self.cur_nt_len + 1) * 10 >= self.cur_nt_table.len() * 6 {{
                 self.grow_nt_table();
@@ -895,7 +903,6 @@ mod glr_rt {{
             let id = loop {{
                 let slot = self.cur_nt_table[idx];
                 if slot.epoch != epoch_now {{
-                    let cand = self.children_buf.as_slice();
                     let children_start = self.sppf_children.len() as u32;
                     let children_len = cand.len() as u16;
                     self.sppf_children.extend_from_slice(cand);
@@ -939,7 +946,6 @@ mod glr_rt {{
                 return id;
             }};
 
-            let cand = self.children_buf.as_slice();
             let mut f = first_family;
             while f != NONE {{
                 let entry = self.sppf_families[f as usize];
@@ -1074,18 +1080,19 @@ mod glr_rt {{
             self.det_base_gss = prev_gss;
         }}
 
+        // Nodes are seeded once, in frontier order. Later edges can enable
+        // reductions, but the shift targets depend on the state alone.
         fn seed_node_all_edges(
             &mut self,
             w: u32,
-            cur_col: u16,
+            raw: {action_ty},
             det_stack: &[DetFrame],
             orig_pending_len: u32,
         ) {{
-            let state = self.gss[w as usize].state;
-            let raw = action_raw(state, cur_col);
             let tag = raw & !ACTION_PAYLOAD_MASK;
             let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
             match tag {{
+                ACTION_SHIFT => self.shift_queue.push((w, payload)),
                 ACTION_ACCEPT => {{
                     self.ensure_det_edge(w, det_stack, orig_pending_len);
                     let first_edge = self.gss[w as usize].first_edge;
@@ -1107,6 +1114,7 @@ mod glr_rt {{
                         let sub_tag = sub_raw & !ACTION_PAYLOAD_MASK;
                         let sub_payload = (sub_raw & ACTION_PAYLOAD_MASK) as u32;
                         match sub_tag {{
+                            ACTION_SHIFT => self.shift_queue.push((w, sub_payload)),
                             ACTION_ACCEPT => {{
                                 self.ensure_det_edge(w, det_stack, orig_pending_len);
                                 let first_edge = self.gss[w as usize].first_edge;
@@ -1321,32 +1329,37 @@ mod glr_rt {{
                     self.gss[base as usize].pos
                 }};
 
-                let sppf_id = if left == cur_step_u32 {{
+                let mut sppf_id = if left == cur_step_u32 {{
                     let eps_id = NT_TO_EPS[rn.lhs as usize];
                     self.intern_eps(eps_id, cur_step_u32)
                 }} else {{
-                    self.children_buf.clear();
-                    self.children_buf
-                        .extend(task.prefix.as_slice().iter().rev().copied());
+                    // The finished task owns its prefix. Put its children in
+                    // grammar order in place, then borrow them for interning.
+                    if rn.pop_len > 1 {{
+                        task.prefix.reverse();
+                    }}
                     if rn.eps_tail_len > 0 {{
                         let tail_start = rn.eps_tail_start as usize;
                         let tail_end = tail_start + rn.eps_tail_len as usize;
                         for idx in tail_start..tail_end {{
                             let eps_id = EPS_TAIL_POOL[idx];
                             let eps_sppf = self.intern_eps(eps_id, cur_step_u32);
-                            self.children_buf.push(eps_sppf);
+                            task.prefix.push_in_place(eps_sppf);
                         }}
                     }}
-                    self.intern_nonterm_from_buf(rn.lhs, left, cur_step_u32, rn.prod_id)
+                    self.intern_nonterm(rn.lhs, left, cur_step_u32, rn.prod_id, task.prefix.as_slice())
                 }};
 
                 let base_state = self.gss[base as usize].state;
-                let Some(goto_state) = goto(base_state, rn.lhs) else {{
-                    continue;
-                }};
-
-                let existing_w = self.state_to_gss[goto_state as usize];
-                if existing_w == NONE {{
+                let mut lhs = rn.lhs;
+                while let Some(goto_state) = goto(base_state, lhs) {{
+                    let existing = self.state_to_gss[goto_state as usize];
+                    if existing != NONE {{
+                        if self.add_edge_if_absent(existing, base, sppf_id) {{
+                            self.seed_new_edge(existing, base, sppf_id, cur_col);
+                        }}
+                        break;
+                    }}
                     let w = self.gss.len() as u32;
                     let eid = self.gss_edges.len() as u32;
                     self.gss_edges.push(GssEdgeEntry {{
@@ -1366,33 +1379,26 @@ mod glr_rt {{
                     }});
                     self.state_to_gss[goto_state as usize] = w;
                     self.frontier.push(w);
-                    self.seed_node_all_edges(w, cur_col, det_stack, orig_pending_len);
-                }} else if self.add_edge_if_absent(existing_w, base, sppf_id) {{
-                    self.seed_new_edge(existing_w, base, sppf_id, cur_col);
-                }}
-            }}
-        }}
-
-        fn collect_shifts(&mut self, cur_col: u16) {{
-            self.shift_queue.clear();
-            for &w in &self.frontier {{
-                let state = self.gss[w as usize].state;
-                let raw = action_raw(state, cur_col);
-                let tag = raw & !ACTION_PAYLOAD_MASK;
-                let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
-                match tag {{
-                    ACTION_SHIFT => {{
-                        self.shift_queue.push((w, payload));
-                    }}
-                    ACTION_MULTI => {{
-                        for &sub_raw in conflict_slice(payload) {{
-                            if (sub_raw & !ACTION_PAYLOAD_MASK) == ACTION_SHIFT {{
-                                self.shift_queue
-                                    .push((w, (sub_raw & ACTION_PAYLOAD_MASK) as u32));
-                            }}
+                    let raw = action_raw(goto_state, cur_col);
+                    // A fresh node has exactly one edge. Its sole unary
+                    // reduction uses the same base and extent. Forward it
+                    // only if it is FIFO-next, keeping every GSS node and
+                    // forest family in case a later path merges here.
+                    if matches!(raw & !ACTION_PAYLOAD_MASK, ACTION_REDUCE | ACTION_UNIT)
+                        && self.reduction_queue.is_empty()
+                        && left != cur_step_u32
+                    {{
+                        let next = RN_REDUCTIONS[(raw & ACTION_PAYLOAD_MASK) as usize];
+                        if next.pop_len == 1 && next.eps_tail_len == 0 {{
+                            lhs = next.lhs;
+                            sppf_id = self.intern_nonterm(
+                                lhs, left, cur_step_u32, next.prod_id, &[sppf_id],
+                            );
+                            continue;
                         }}
                     }}
-                    _ => {{}}
+                    self.seed_node_all_edges(w, raw, det_stack, orig_pending_len);
+                    break;
                 }}
             }}
         }}
@@ -1450,7 +1456,8 @@ mod glr_rt {{
         ) {{
             for i in 0..self.frontier.len() {{
                 let w = self.frontier[i];
-                self.seed_node_all_edges(w, cur_col, det_stack, orig_pending_len);
+                let raw = action_raw(self.gss[w as usize].state, cur_col);
+                self.seed_node_all_edges(w, raw, det_stack, orig_pending_len);
             }}
         }}
 
@@ -1472,7 +1479,6 @@ mod glr_rt {{
             self.frontier.clear();
             self.next_frontier.clear();
             self.reduction_queue.clear();
-            self.shift_queue.clear();
             self.accepted_sppf = None;
             self.any_ambiguous_family = false;
             self.reset_step_caches();
@@ -1494,7 +1500,7 @@ mod glr_rt {{
 
             self.state_to_gss[top_frame.state as usize] = 0;
             self.frontier.push(0);
-            self.seed_node_all_edges(0, cur_col, stack, orig_pending_len);
+            self.seed_node_all_edges(0, action_raw(top_frame.state, cur_col), stack, orig_pending_len);
         }}
 
         fn extract_linear_chain(&mut self, start: u32, out: &mut Vec<(u32, u32, u32)>) -> bool {{
@@ -1534,10 +1540,7 @@ mod glr_rt {{
             self.reset_step_caches();
             self.reduction_queue.clear();
             self.accepted_sppf = None;
-            for i in 0..self.frontier.len() {{
-                let w = self.frontier[i];
-                self.seed_node_all_edges(w, cur_col, &[], 0);
-            }}
+            self.seed_frontier(cur_col, &[], 0);
         }}
     }}
 
@@ -2292,10 +2295,14 @@ mod glr_rt {{
                     let rel = EPS_CHOICE[id as usize] as usize;
                     let fam = EPS_FAMILIES[node.families_start as usize + rel];
                     let lhs_mark = builder.mark();
-                    let mark_base = mark_stack.len();
-                    let start = fam.children_start as usize;
-                    let end = start + fam.children_len as usize;
-                    frames.push((fam.prod_id, lhs_mark, mark_base, start, end));
+                    if fam.children_len == 0 {{
+                        apply_prod_recipe(PRODS[fam.prod_id as usize], lhs_mark, &[], builder);
+                    }} else {{
+                        let mark_base = mark_stack.len();
+                        let start = fam.children_start as usize;
+                        let end = start + fam.children_len as usize;
+                        frames.push((fam.prod_id, lhs_mark, mark_base, start, end));
+                    }}
                 }}
             }}
             let Some(top) = frames.last_mut() else {{
@@ -2486,6 +2493,13 @@ mod glr_rt {{
                         }};
                         if fam_id != NONE {{
                             let fam = sppf_families[fam_id as usize];
+                            // Only bypass a transparent wrapper after the
+                            // winning family has been selected.
+                            let prod = PRODS[fam.prod_id as usize];
+                            if fam.children_len == 1 && prod.slots_len == 0 && prod.node_kind.is_none() {{
+                                cur = Some(sppf_children[fam.children_start as usize]);
+                                continue;
+                            }}
                             let lhs_mark = if *live_cursor < in_place_end {{
                                 *live_cursor
                             }} else {{
@@ -2792,7 +2806,6 @@ mod glr_rt {{
                 ));
             }}
 
-            engine.collect_shifts(cur_col);
             if engine.shift_queue.is_empty() {{
                 return LocalGlrStep::Failed(make_unexpected_error(
                     source,
@@ -3147,7 +3160,7 @@ mod glr_rt {{
         let mut engine = GlrEngine::new(total_toks);
         let mut pos = 0usize;
         let mut cur_col = col_at(&tokens, non_trivia, 0);
-        engine.seed_node_all_edges(0, cur_col, &[], 0);
+        engine.seed_node_all_edges(0, action_raw(0, cur_col), &[], 0);
 
         loop {{
             engine.process_reductions(pos, cur_col, &[], 0);
@@ -3155,7 +3168,6 @@ mod glr_rt {{
                 break;
             }}
 
-            engine.collect_shifts(cur_col);
             if engine.shift_queue.is_empty() {{
                 return Err(make_unexpected_error(
                     source,
@@ -3228,7 +3240,7 @@ mod glr_rt {{
         let mut pos = 0usize;
         let mut cur_col = col_at(&tokens, non_trivia, 0);
         let mut skipped_tokens: Vec<u32> = Vec::new();
-        engine.seed_node_all_edges(0, cur_col, &[], 0);
+        engine.seed_node_all_edges(0, action_raw(0, cur_col), &[], 0);
 
         loop {{
             engine.process_reductions(pos, cur_col, &[], 0);
@@ -3236,7 +3248,6 @@ mod glr_rt {{
                 break;
             }}
 
-            engine.collect_shifts(cur_col);
             if engine.shift_queue.is_empty() {{
                 if errors.len() >= max_errors {{
                     break;
