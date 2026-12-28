@@ -81,7 +81,8 @@ fn detect_delim_predicate(dfa: &ModeDfa, s: usize) -> Option<String> {
         return None;
     }
 
-    if exits.len() <= 3 {
+    // Quoted strings commonly stop on a quote, an escape, CR or LF.
+    if exits.len() <= 4 {
         let mut pred = String::new();
         for (i, &b) in exits.iter().enumerate() {
             if i > 0 {
@@ -593,6 +594,75 @@ const LEX_START_ACTION: [u16; 256] = ["
     emit_lexer_struct(out, &build_step_body, eof_var, has_trivia);
 }
 
+// The large-DFA path retains the original state numbers. A sink run may
+// start after several keyword-prefix states, not just at the token start.
+fn fallback_runs(out: &mut String, dfa: &ModeDfa) -> (String, String) {
+    let mut arms = String::new();
+    let mut initial = String::new();
+    let mut masks = [0u8; 256];
+    let mut sinks = 0;
+    let mut delims = 0;
+    let stride = dfa.class_count as usize;
+    let start = dfa.start as usize * stride;
+    let first = &dfa.transitions[start..start + stride];
+    for (s, &acc) in dfa.accept.iter().enumerate().skip(1) {
+        if s == dfa.start as usize {
+            continue;
+        }
+        if acc != 0 && is_pure_self_loop(dfa, s) {
+            let loops =
+                |b: usize| dfa.transitions[s * stride + dfa.classes[b] as usize] as usize == s;
+            if sinks == 8 || (0..128).filter(|&b| loops(b)).count() < 16 {
+                continue;
+            }
+            let bit = 1u8 << sinks;
+            for (b, mask) in masks.iter_mut().enumerate() {
+                if loops(b) {
+                    *mask |= bit;
+                }
+            }
+            sinks += 1;
+            writeln!(
+                arms,
+                "                    {s} => {{
+                        while idx < len && LEX_RUN_MASK[bytes[idx] as usize] & {bit} != 0 {{
+                            idx += 1;
+                        }}
+                        best_end = idx;
+                        break;
+                    }}"
+            )
+            .ok();
+        } else if delims < 10
+            && first.contains(&(s as u32))
+            && let Some(pred) = detect_delim_predicate(dfa, s)
+        {
+            // Test delimiter states once at token start, not for every byte.
+            // Leave the delimiter itself for the DFA (escapes, closing quotes).
+            delims += 1;
+            writeln!(
+                initial,
+                "                {s} => idx += bytes[idx..].iter().position(|&b| {pred}).unwrap_or(len - idx),"
+            )
+            .ok();
+        }
+    }
+    if sinks != 0 {
+        write_wrapped_array(out, "const LEX_RUN_MASK: &[u8]", &masks, |b| *b);
+    }
+    if !initial.is_empty() {
+        initial = format!(
+            "            match state {{\n{initial}                _ => {{}}\n            }}\n"
+        );
+    }
+    if !arms.is_empty() {
+        arms = format!(
+            "                match state {{\n{arms}                    _ => {{}}\n                }}\n"
+        );
+    }
+    (initial, arms)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_fallback_lexer(
     out: &mut String,
@@ -703,7 +773,9 @@ const LEX_START_ACTION: [u16; 256] = ["
     }
 
     let build_step_body = if use_start_action {
-        "        let bytes = source.as_bytes();
+        let (initial, runs) = fallback_runs(out, dfa);
+        [
+            "        let bytes = source.as_bytes();
         let len = bytes.len();
         let mut p = *pos;
         while p < len {
@@ -729,11 +801,15 @@ const LEX_START_ACTION: [u16; 256] = ["
 
             let mut state = act as usize;
             let mut idx = p + 1;
-            let mut best_end = idx;
+",
+            &initial,
+            "            let mut best_end = idx;
             let mut best_acc = LEX_ACCEPT[state];
 
             while idx < len {
-                let cls = LEX_CLASSES[bytes[idx] as usize] as usize;
+",
+            &runs,
+            "                let cls = LEX_CLASSES[bytes[idx] as usize] as usize;
                 state = LEX_TRANSITIONS[state * LEX_CLASS_COUNT + cls] as usize;
                 if state == LEX_DEAD as usize {
                     break;
@@ -767,8 +843,9 @@ const LEX_START_ACTION: [u16; 256] = ["
             );
         }
         *pos = p;
-        ScanStep::Eof"
-            .to_string()
+        ScanStep::Eof",
+        ]
+        .concat()
     } else {
         "        let bytes = source.as_bytes();
         let len = bytes.len();
