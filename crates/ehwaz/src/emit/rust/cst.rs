@@ -725,38 +725,44 @@ impl<'src> TreeBuilder<'src> {{
         }}
     }}
 
-    #[inline(always)]
+    // Keep the span loop out of individual grammar arms.
+    #[inline(never)]
     pub fn wrap_with_field(&mut self, mark: u32, kind: NodeKind, field: FieldId) -> u32 {{
         let start = (mark as usize).min(self.pending.len());
         let first_edge = self.edges.len() as u32;
         let edge_count = (self.pending.len() - start) as u32;
-        let mut left = u32::MAX;
-        let mut right = 0;
-        for edge in &self.pending[start..] {{
+        let node_id = self.nodes.len() as u32;
+        let parent = Edge {{ child: ElementId::node(node_id), field }};
+        let child_span = |edge: Edge| {{
             let index = edge.child.index();
-            let s = if edge.child.is_node() {{
+            if edge.child.is_node() {{
                 self.nodes[index].span
             }} else {{
                 self.tokens[index].span()
-            }};
-            if s.start <= s.end && s.end != 0 {{
-                left = left.min(s.start);
-                right = right.max(s.end);
             }}
-        }}
-        self.edges.extend_from_slice(&self.pending[start..]);
-        self.pending.truncate(start);
-        let node_id = self.nodes.len() as u32;
-        self.nodes.push(NodeData {{
-            kind,
-            first_edge,
-            edge_count,
-            span: Span::new(left.min(right), right),
-        }});
-        self.pending.push(Edge {{
-            child: ElementId::node(node_id),
-            field,
-        }});
+        }};
+        let span = if edge_count == 1 {{
+            // A unary reduction leaves the pending stack at the same depth.
+            let child = std::mem::replace(&mut self.pending[start], parent);
+            self.edges.push(child);
+            let s = child_span(child);
+            if s.start <= s.end {{ s }} else {{ Span::new(0, 0) }}
+        }} else {{
+            let mut left = u32::MAX;
+            let mut right = 0;
+            for &edge in &self.pending[start..] {{
+                let s = child_span(edge);
+                if s.start <= s.end && s.end != 0 {{
+                    left = left.min(s.start);
+                    right = right.max(s.end);
+                }}
+            }}
+            self.edges.extend_from_slice(&self.pending[start..]);
+            self.pending.truncate(start);
+            self.pending.push(parent);
+            Span::new(left.min(right), right)
+        }};
+        self.nodes.push(NodeData {{ kind, first_edge, edge_count, span }});
         node_id
     }}
 

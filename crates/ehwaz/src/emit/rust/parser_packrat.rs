@@ -2817,7 +2817,7 @@ mod packrat_rt {{
             }}
         }}
 
-        #[inline]
+        #[inline(always)]
         fn insert(&mut self, key: u64, res: MemoResult) {{
             if !TRACK_ERRORS {{
                 let idx = self.front_index(key);
@@ -2827,6 +2827,11 @@ mod packrat_rt {{
                     return;
                 }}
             }}
+            self.insert_permanent(key, res);
+        }}
+
+        #[inline(never)]
+        fn insert_permanent(&mut self, key: u64, res: MemoResult) {{
             if (self.len + 1) * 10 >= self.slots.len() * 7 {{
                 self.grow();
             }}
