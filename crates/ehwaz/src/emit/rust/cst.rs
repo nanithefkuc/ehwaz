@@ -604,20 +604,90 @@ impl<'tree, 'src> Node<'tree, 'src> {{
     }}
 }}
 
+/// A parse attempt owns one reducer. Tokens include trivia and trailing
+/// sentinels during reduce; finish receives the final tokens and trivia mask.
+/// Return a node handle below 2^31. Do not publish side effects until finish:
+/// a hybrid restart discards the reducer and begins with a fresh instance.
+/// Semantic errors can be represented in Output separately from ParseError.
+#[allow(dead_code)]
+pub trait Reducer {{
+    type Output<'src>;
+    /// Opt into bounded GLR lookahead when conflicts are present.
+    const LOOKAHEAD: bool = false;
+    fn new(cap: usize) -> Self;
+    fn reduce(&mut self, source: &str, tokens: &[Token], kind: NodeKind, rhs: &[Edge]) -> u32;
+    fn finish(self, source: &str, tokens: Vec<Token>, trivia: Vec<bool>, root: u32) -> Self::Output<'_>;
+}}
+
+#[derive(Debug)]
+pub struct Cst {{
+    nodes: Vec<NodeData>,
+    edges: Vec<Edge>,
+}}
+
+impl Reducer for Cst {{
+    type Output<'src> = Tree<'src>;
+
+    fn new(cap: usize) -> Self {{
+        Self {{
+            nodes: Vec::with_capacity(cap.saturating_mul({nodes_per_token}).saturating_add(16)),
+            edges: Vec::with_capacity(cap.saturating_mul({edges_per_token}).saturating_add(16)),
+        }}
+    }}
+
+    #[inline]
+    fn reduce(&mut self, _: &str, tokens: &[Token], kind: NodeKind, rhs: &[Edge]) -> u32 {{
+        let node_id = self.nodes.len() as u32;
+        let first_edge = self.edges.len() as u32;
+        let child_span = |edge: Edge| {{
+            let index = edge.child.index();
+            if edge.child.is_node() {{
+                self.nodes[index].span
+            }} else {{
+                tokens[index].span()
+            }}
+        }};
+        let span = if let [child] = rhs {{
+            self.edges.push(*child);
+            let s = child_span(*child);
+            if s.start <= s.end {{ s }} else {{ Span::new(0, 0) }}
+        }} else {{
+            let mut left = u32::MAX;
+            let mut right = 0;
+            for &edge in rhs {{
+                let s = child_span(edge);
+                if s.start <= s.end && s.end != 0 {{
+                    left = left.min(s.start);
+                    right = right.max(s.end);
+                }}
+            }}
+            self.edges.extend_from_slice(rhs);
+            Span::new(left.min(right), right)
+        }};
+        self.nodes.push(NodeData {{ kind, first_edge, edge_count: rhs.len() as u32, span }});
+        node_id
+    }}
+
+    fn finish(self, source: &str, tokens: Vec<Token>, trivia_mask: Vec<bool>, root: u32) -> Tree<'_> {{
+        Tree {{ source, tokens, trivia_mask, nodes: self.nodes, edges: self.edges, root }}
+    }}
+}}
+
+pub type TreeBuilder<'src> = Builder<'src, Cst>;
+
 #[allow(dead_code)]
 #[derive(Debug)]
-pub struct TreeBuilder<'src> {{
+pub struct Builder<'src, R> {{
     source: &'src str,
     tokens: Vec<Token>,
     trivia_mask: Vec<bool>,
-    nodes: Vec<NodeData>,
-    edges: Vec<Edge>,
+    reducer: R,
     pending: Vec<Edge>,
     sentinel_count: usize,
 }}
 
 #[allow(dead_code)]
-impl<'src> TreeBuilder<'src> {{
+impl<'src, R: Reducer> Builder<'src, R> {{
     pub fn new(source: &'src str, tokens: Vec<Token>, trivia_mask: Vec<bool>) -> Self {{
         Self::new_with_sentinels(source, tokens, trivia_mask, 0)
     }}
@@ -643,8 +713,7 @@ impl<'src> TreeBuilder<'src> {{
             source,
             tokens,
             trivia_mask,
-            nodes: Vec::with_capacity(cap.saturating_mul({nodes_per_token}).saturating_add(16)),
-            edges: Vec::with_capacity(cap.saturating_mul({edges_per_token}).saturating_add(16)),
+            reducer: R::new(cap),
             pending: Vec::with_capacity((cap / 8).clamp(64, 4096)),
             sentinel_count,
         }}
@@ -735,40 +804,15 @@ impl<'src> TreeBuilder<'src> {{
     #[inline(never)]
     pub fn wrap_with_field(&mut self, mark: u32, kind: NodeKind, field: FieldId) -> u32 {{
         let start = (mark as usize).min(self.pending.len());
-        let first_edge = self.edges.len() as u32;
-        let edge_count = (self.pending.len() - start) as u32;
-        let node_id = self.nodes.len() as u32;
+        let rhs = &self.pending[start..];
+        let node_id = self.reducer.reduce(self.source, &self.tokens, kind, rhs);
         let parent = Edge {{ child: ElementId::node(node_id), field }};
-        let child_span = |edge: Edge| {{
-            let index = edge.child.index();
-            if edge.child.is_node() {{
-                self.nodes[index].span
-            }} else {{
-                self.tokens[index].span()
-            }}
-        }};
-        let span = if edge_count == 1 {{
-            // A unary reduction leaves the pending stack at the same depth.
-            let child = std::mem::replace(&mut self.pending[start], parent);
-            self.edges.push(child);
-            let s = child_span(child);
-            if s.start <= s.end {{ s }} else {{ Span::new(0, 0) }}
+        if rhs.len() == 1 {{
+            self.pending[start] = parent;
         }} else {{
-            let mut left = u32::MAX;
-            let mut right = 0;
-            for &edge in &self.pending[start..] {{
-                let s = child_span(edge);
-                if s.start <= s.end && s.end != 0 {{
-                    left = left.min(s.start);
-                    right = right.max(s.end);
-                }}
-            }}
-            self.edges.extend_from_slice(&self.pending[start..]);
             self.pending.truncate(start);
             self.pending.push(parent);
-            Span::new(left.min(right), right)
-        }};
-        self.nodes.push(NodeData {{ kind, first_edge, edge_count, span }});
+        }}
         node_id
     }}
 
@@ -778,23 +822,16 @@ impl<'src> TreeBuilder<'src> {{
     }}
 
     #[inline]
-    pub fn finish(mut self, root: u32) -> Tree<'src> {{
+    pub fn finish(mut self, root: u32) -> R::Output<'src> {{
         if self.sentinel_count > 0 {{
             let new_len = self.tokens.len().saturating_sub(self.sentinel_count);
             self.tokens.truncate(new_len);
         }}
-        Tree {{
-            source: self.source,
-            tokens: self.tokens,
-            trivia_mask: self.trivia_mask,
-            nodes: self.nodes,
-            edges: self.edges,
-            root,
-        }}
+        self.reducer.finish(self.source, self.tokens, self.trivia_mask, root)
     }}
 
     #[inline]
-    pub fn finish_top(mut self) -> Tree<'src> {{
+    pub fn finish_top(mut self) -> R::Output<'src> {{
         let root = if self.pending.len() == 1 && self.pending[0].child.is_node() {{
             self.pending.pop().expect(\"len is 1\").child.index() as u32
         }} else {{

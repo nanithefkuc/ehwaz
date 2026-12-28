@@ -56,7 +56,7 @@ pub(super) fn emit_glr_parser(
         "#[allow(dead_code)]
 mod glr_rt {{
     use std::collections::VecDeque;
-    use super::{{Edge, FieldId, NodeKind, ParseError, ParseReport, Token, TokenKind, Tree, TreeBuilder}};"
+    use super::{{Builder, Edge, FieldId, NodeKind, ParseError, ParseReport, Reducer, Token, TokenKind, TreeBuilder}};"
     )
     .ok();
 
@@ -2158,7 +2158,7 @@ mod glr_rt {{
         sppf_children: &[u32],
         chosen_fam: Option<&[u32]>,
         mark_stack: &mut Vec<u32>,
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
     ) {{
         // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
         // Frame: (prod_id, lhs_mark, mark_base, next_c, c_end)
@@ -2222,7 +2222,7 @@ mod glr_rt {{
         sppf_children: &[u32],
         best_fam: Option<&[Option<(u32, u32)>]>,
         mark_stack: &mut Vec<u32>,
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
     ) {{
         // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
         let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
@@ -2284,7 +2284,7 @@ mod glr_rt {{
     fn materialize_eps(
         eps_id: u32,
         mark_stack: &mut Vec<u32>,
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
     ) {{
         let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
         let mut cur = Some(eps_id);
@@ -2335,7 +2335,7 @@ mod glr_rt {{
         prod: Prod,
         lhs_mark: u32,
         slot_marks: &[u32],
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
     ) {{
         if prod.slots_len > 0 {{
             let s_start = prod.slots_start as usize;
@@ -2462,7 +2462,7 @@ mod glr_rt {{
         saved_tail: &[Edge],
         live_cursor: &mut u32,
         walk: &mut WalkScratch,
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
     ) {{
         let mark_stack = &mut walk.marks;
         mark_stack.clear();
@@ -2562,7 +2562,7 @@ mod glr_rt {{
         chain: &[(u32, u32, u32)],
         engine: &GlrEngine,
         chosen_fam: Option<&[u32]>,
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
         stack: &mut Vec<DetFrame>,
         orig_pending_len: u32,
         saved_tail: &mut Vec<Edge>,
@@ -2627,7 +2627,7 @@ mod glr_rt {{
         root_sppf: u32,
         engine: &GlrEngine,
         chosen_fam: Option<&[u32]>,
-        builder: &mut TreeBuilder<'_>,
+        builder: &mut Builder<'_, impl Reducer>,
         saved_tail: &mut Vec<Edge>,
         walk: &mut WalkScratch,
     ) {{
@@ -2671,11 +2671,66 @@ mod glr_rt {{
         c < COL_HAS_MULTI.len() && COL_HAS_MULTI[c]
     }}
 
+    // A conflict can often be proved spurious by the very next token.
+    // Simulate only states: no reductions are emitted speculatively. A
+    // second conflict, a limit, or multiple survivors defer to the forest.
+    fn unique_action(
+        stack: &[DetFrame],
+        prefix: &[u32],
+        choices: &[{action_ty}],
+        col: u16,
+        next: u16,
+        scratch: &mut Vec<u32>,
+    ) -> Option<{action_ty}> {{
+        let mut winner = None;
+        'branch: for &choice in choices {{
+            scratch.clear();
+            scratch.extend_from_slice(prefix);
+            let mut base = stack.len();
+            let mut shifted = false;
+            let mut raw = choice;
+            for _ in 0..32 {{
+                let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
+                match raw & !ACTION_PAYLOAD_MASK {{
+                    ACTION_ERROR => continue 'branch,
+                    ACTION_SHIFT if !shifted => {{
+                        shifted = true;
+                        scratch.push(payload);
+                        raw = action_raw(payload, next);
+                    }}
+                    ACTION_SHIFT | ACTION_ACCEPT => {{
+                        if winner.replace(choice).is_some() {{
+                            return None;
+                        }}
+                        continue 'branch;
+                    }}
+                    ACTION_REDUCE | ACTION_UNIT => {{
+                        let rn = RN_REDUCTIONS[payload as usize];
+                        let len = (base + scratch.len()).checked_sub(rn.pop_len as usize)?;
+                        if len == 0 {{
+                            return None;
+                        }}
+                        base = base.min(len);
+                        scratch.truncate(len - base);
+                        let top = scratch.last().copied().unwrap_or_else(|| stack[base - 1].state);
+                        let state = goto(top, rn.lhs)?;
+                        scratch.push(state);
+                        raw = action_raw(state, if shifted {{ next }} else {{ col }});
+                    }}
+                    _ => return None,
+                }}
+            }}
+            return None;
+        }}
+        winner
+    }}
+
     fn dry_run_det_at_pos(
         stack: &[DetFrame],
         col: u16,
         max_streak: usize,
         sim_top: &mut Vec<u32>,
+        mut conflict: impl FnMut(&[DetFrame], &[u32], u32) -> bool,
     ) -> bool {{
         sim_top.clear();
         let mut base_len = stack.len();
@@ -2687,6 +2742,7 @@ mod glr_rt {{
             let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
             match tag {{
                 ACTION_SHIFT | ACTION_ACCEPT => return true,
+                ACTION_MULTI => return conflict(&stack[..base_len], sim_top, payload),
                 ACTION_REDUCE | ACTION_UNIT => {{
                     streak += 1;
                     if streak > max_streak {{
@@ -2720,8 +2776,8 @@ mod glr_rt {{
         }}
     }}
 
-    enum HybridResult<'src> {{
-        Done(Result<Tree<'src>, ParseError>),
+    enum HybridResult<T> {{
+        Done(Result<T, ParseError>),
         Fallback(Vec<Token>, Vec<bool>),
     }}
 
@@ -2768,7 +2824,7 @@ mod glr_rt {{
         source: &'src str,
         non_trivia: &[u32],
         len: usize,
-        builder: &mut TreeBuilder<'src>,
+        builder: &mut Builder<'src, impl Reducer>,
         stack: &mut Vec<DetFrame>,
         pos: &mut usize,
         col: u16,
@@ -2893,27 +2949,27 @@ mod glr_rt {{
     .ok();
 
     let hybrid_conflict_locals = if has_conflicts {
-        "        let mut sim_top: Vec<u32> = Vec::new();\n        let mut local_scratch: Option<Box<LocalGlrScratch>> = None;\n"
+        "        let mut sim_top = Vec::new();
+        let mut scratch_states = Vec::new();
+        let mut forced = None;
+        let mut local_scratch: Option<Box<LocalGlrScratch>> = None;\n"
     } else {
         ""
     };
     let hybrid_conflict_check = if has_conflicts {
-        "            let should_handoff = if tag == ACTION_MULTI {
-                true
-            } else if at_shift_boundary
-                && (tag == ACTION_REDUCE || tag == ACTION_UNIT)
-                && col_has_multi(col)
-            {
-                !dry_run_det_at_pos(&stack, col, max_streak, &mut sim_top)
-            } else {
-                false
-            };
+        "            let tag = raw & !ACTION_PAYLOAD_MASK;
+            let should_handoff = at_shift_boundary
+                && (tag == ACTION_MULTI || ((tag == ACTION_REDUCE || tag == ACTION_UNIT) && col_has_multi(col)))
+                && !dry_run_det_at_pos(&stack, col, max_streak, &mut sim_top, |base, prefix, index| {
+                    if !R::LOOKAHEAD || pos == len {
+                        return false;
+                    }
+                    let next = col_at(builder.tokens(), non_trivia, pos + 1);
+                    forced = unique_action(base, prefix, conflict_slice(index), col, next, &mut scratch_states);
+                    forced.is_some()
+                });
 
             if should_handoff {
-                if !at_shift_boundary {
-                    let (t, m) = builder.into_tokens();
-                    return HybridResult::Fallback(t, m);
-                }
                 let scratch = local_scratch.get_or_insert_with(LocalGlrScratch::new);
                 match run_local_glr(
                     source,
@@ -2944,6 +3000,14 @@ mod glr_rt {{
                         return HybridResult::Done(Err(err));
                     }
                 }
+            }
+            if tag == ACTION_MULTI {
+                if let Some(choice) = forced.take() {
+                    raw = choice;
+                } else {
+                    let (t, m) = builder.into_tokens();
+                    return HybridResult::Fallback(t, m);
+                }
             }\n"
     } else {
         ""
@@ -2952,14 +3016,14 @@ mod glr_rt {{
     writeln!(
         out,
         "
-    fn parse_hybrid<'src>(
+    fn parse_hybrid<'src, R: Reducer>(
         source: &'src str,
         tokens: Vec<Token>,
         trivia_mask: Vec<bool>,
         non_trivia: &[u32],
-    ) -> HybridResult<'src> {{
+    ) -> HybridResult<R::Output<'src>> {{
         let len = nt_len(&tokens, non_trivia);
-        let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
+        let mut builder = Builder::<R>::new_with_sentinels(source, tokens, trivia_mask, 1);
         let mut stack: Vec<DetFrame> = Vec::with_capacity(64);
         stack.push(DetFrame {{
             state: 0,
@@ -2978,10 +3042,9 @@ mod glr_rt {{
         let mut raw = action_raw(state, col);
 
         loop {{
+{hybrid_conflict_check}
             let tag = raw & !ACTION_PAYLOAD_MASK;
             let payload = (raw & ACTION_PAYLOAD_MASK) as u32;
-
-{hybrid_conflict_check}
             match tag {{
                 ACTION_SHIFT => {{
                     if pos >= len {{
@@ -3154,14 +3217,14 @@ mod glr_rt {{
         }}
     }}
 
-    pub(super) fn parse_tokens<'src>(
+    pub(super) fn parse_tokens<'src, R: Reducer>(
         source: &'src str,
         mut tokens: Vec<Token>,
         mut trivia_mask: Vec<bool>,
         non_trivia: &[u32],
-    ) -> Result<Tree<'src>, ParseError> {{
+    ) -> Result<R::Output<'src>, ParseError> {{
         if !HAS_AMBIGUOUS_EPS {{
-            match parse_hybrid(source, tokens, trivia_mask, non_trivia) {{
+            match parse_hybrid::<R>(source, tokens, trivia_mask, non_trivia) {{
                 HybridResult::Done(res) => return res,
                 HybridResult::Fallback(t, m) => {{
                     tokens = t;
@@ -3217,7 +3280,7 @@ mod glr_rt {{
             }} else {{
                 None
             }};
-            let mut builder = TreeBuilder::new_with_sentinels(source, tokens, trivia_mask, 1);
+            let mut builder = Builder::<R>::new_with_sentinels(source, tokens, trivia_mask, 1);
             let mut mark_stack = Vec::with_capacity(16);
             materialize_sppf_unambiguous(
                 root_sppf,
@@ -3410,10 +3473,14 @@ mod glr_rt {{
         out,
         "#[allow(dead_code)]
 pub fn parse<'src>(source: &'src str) -> Result<Parsed<'src>, ParseError> {{
+    Ok(Parsed {{ tree: parse_with::<Cst>(source)? }})
+}}
+
+#[allow(dead_code)]
+pub fn parse_with<R: Reducer>(source: &str) -> Result<R::Output<'_>, ParseError> {{
     let (tokens, trivia_mask) = Lexer::tokenize_with_sentinels::<1>(source)?;
 {init_nt}
-    let tree = glr_rt::parse_tokens(source, tokens, trivia_mask, &non_trivia)?;
-    Ok(Parsed {{ tree }})
+    glr_rt::parse_tokens::<R>(source, tokens, trivia_mask, &non_trivia)
 }}
 
 #[allow(dead_code)]
