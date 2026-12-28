@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::emit::symbols::{Language, string_literal};
-use crate::plan::CompiledGrammar;
+use crate::plan::{CompiledGrammar, EnginePlan};
 
 use super::names::RustNames;
 
@@ -9,7 +9,11 @@ pub(super) fn emit_cst(out: &mut String, compiled: &CompiledGrammar, names: &Rus
     emit_token_kind(out, compiled, names);
     emit_node_kind(out, compiled, names);
     emit_field_id(out, compiled, names);
-    emit_runtime_cst(out, names);
+    emit_runtime_cst(
+        out,
+        names,
+        matches!(compiled.engine, EnginePlan::Packrat(_)),
+    );
 }
 
 fn emit_token_kind(out: &mut String, compiled: &CompiledGrammar, names: &RustNames) {
@@ -265,7 +269,9 @@ impl FieldId {{
     .ok();
 }
 
-fn emit_runtime_cst(out: &mut String, names: &RustNames) {
+fn emit_runtime_cst(out: &mut String, names: &RustNames, packrat: bool) {
+    let nodes_per_token = if packrat { 2 } else { 1 };
+    let edges_per_token = nodes_per_token + 1;
     let err_nk = &names.node_kind_variants[0];
     let none_fld = &names.field_none_variant;
 
@@ -637,8 +643,8 @@ impl<'src> TreeBuilder<'src> {{
             source,
             tokens,
             trivia_mask,
-            nodes: Vec::with_capacity(cap.saturating_add(16)),
-            edges: Vec::with_capacity(cap.saturating_mul(2).saturating_add(16)),
+            nodes: Vec::with_capacity(cap.saturating_mul({nodes_per_token}).saturating_add(16)),
+            edges: Vec::with_capacity(cap.saturating_mul({edges_per_token}).saturating_add(16)),
             pending: Vec::with_capacity((cap / 8).clamp(64, 4096)),
             sentinel_count,
         }}
