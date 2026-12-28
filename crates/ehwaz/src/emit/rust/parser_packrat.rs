@@ -2747,26 +2747,43 @@ mod packrat_rt {{
         }}
     }}
 
-    struct MemoTable {{
+    // In the strict fast pass each front bucket moves only to a later token.
+    // A displaced key can miss once more, but its next insertion must go into
+    // the permanent table. Never evict there: a bounded cache alone can turn
+    // recursive ordered choices back into exponential searches.
+    struct MemoTable<const TRACK_ERRORS: bool> {{
+        front: Vec<MemoSlot>,
         slots: Vec<MemoSlot>,
         len: usize,
     }}
 
-    impl MemoTable {{
+    impl<const TRACK_ERRORS: bool> MemoTable<TRACK_ERRORS> {{
         #[inline]
         fn empty() -> Self {{
             Self {{
+                front: Vec::new(),
                 slots: Vec::new(),
                 len: 0,
             }}
         }}
 
         fn init_with_token_hint(&mut self, token_count: usize) {{
-            if self.slots.is_empty() {{
+            // Replaying a failure must not change diagnostic order or recovery.
+            if TRACK_ERRORS {{
                 let cap = token_count.next_power_of_two().clamp(64, 1 << 18);
                 self.slots = vec![MemoSlot::EMPTY; cap];
-                self.len = 0;
+            }} else {{
+                let cap = token_count.next_power_of_two().clamp(64, 512);
+                self.front = vec![MemoSlot::EMPTY; cap];
             }}
+        }}
+
+        #[inline]
+        fn front_index(&self, key: u64) -> usize {{
+            // Both key formats put the token position in the low word.
+            let pos = key as u32;
+            let rule = (key >> 40) as u32;
+            pos.wrapping_mul(37).wrapping_add(rule) as usize & (self.front.len() - 1)
         }}
 
         #[inline]
@@ -2777,6 +2794,15 @@ mod packrat_rt {{
 
         #[inline]
         fn get(&self, key: u64) -> Option<MemoResult> {{
+            if !TRACK_ERRORS {{
+                let slot = self.front[self.front_index(key)];
+                if slot.key == key && slot.tag_and_pos != TAG_EMPTY {{
+                    return Some(slot.into_result());
+                }}
+                if key as u32 > slot.key as u32 || self.slots.is_empty() {{
+                    return None;
+                }}
+            }}
             let mask = self.slots.len() - 1;
             let mut idx = Self::hash_key(key) & mask;
             loop {{
@@ -2793,6 +2819,14 @@ mod packrat_rt {{
 
         #[inline]
         fn insert(&mut self, key: u64, res: MemoResult) {{
+            if !TRACK_ERRORS {{
+                let idx = self.front_index(key);
+                let slot = &mut self.front[idx];
+                if slot.tag_and_pos == TAG_EMPTY || key as u32 > slot.key as u32 || slot.key == key {{
+                    *slot = MemoSlot::from_result(key, res);
+                    return;
+                }}
+            }}
             if (self.len + 1) * 10 >= self.slots.len() * 7 {{
                 self.grow();
             }}
@@ -2868,7 +2902,7 @@ mod packrat_rt {{
     };
     let memo_fields_decl = if any_memo {
         "        backtracked: bool,
-        memo: MemoTable,
+        memo: MemoTable<TRACK_ERRORS>,
         memo_edges: Vec<Edge>,
         memo_spans: Vec<(u32, u32)>,"
     } else {
@@ -3719,10 +3753,27 @@ fn emit_rule_fn(
                     self.rollback(start_pos, start_mark);
                 }"
         };
+        writeln!(out, "        fn parse_rule_{idx}(&mut self) -> bool {{").ok();
+        // A FIRST mismatch is cheaper to reject than to look up and cache.
+        // Keep the diagnostic pass in grammar order, including leading predicates.
+        let first = &ctx.first1.rule_first1[idx];
+        if memo_fast
+            && !ctx.first1.rule_nullable[idx]
+            && (1..=PACKRAT_MAX_SINGLE_GUARD_TOKS).contains(&first.count_ones(..))
+        {
+            let toks: Vec<_> = first.ones().map(|t| t as u16).collect();
+            let pat = format_tok_pattern(ctx.names, &toks);
+            writeln!(
+                out,
+                "            if !TRACK_ERRORS && !matches!(self.cur, {pat}) {{
+                return false;
+            }}"
+            )
+            .ok();
+        }
         writeln!(
             out,
-            "        fn parse_rule_{idx}(&mut self) -> bool {{
-            let start_pos = self.pos;
+            "            let start_pos = self.pos;
             let start_mark = self.builder.mark();
             let errors_before = if RECOVERING {{ self.errors.len() }} else {{ 0 }};
 
@@ -4283,6 +4334,24 @@ fn emit_ops_inner(
             PackratOp::And(body) => {
                 *known_first = None;
                 let id = ctx.next_id();
+                if let [PackratOp::Expect(tid)] = body.as_slice() {
+                    let tok = ctx.names.token_variant(*tid).expect("valid TermId");
+                    writeln!(
+                        out,
+                        "{pad}if TRACK_ERRORS {{
+{pad}    let saved = self.take_furthest_for_iter(self.pos);
+{pad}    if self.cur != TokenKind::{tok} {{
+{pad}        self.record_failure(TokenKind::{tok}.as_u16());
+{pad}    }}
+{pad}    self.restore_or_merge_furthest(saved);
+{pad}}}
+{pad}if self.cur != TokenKind::{tok} {{
+{pad}    break {fail_label} false;
+{pad}}}"
+                    )
+                    .ok();
+                    continue;
+                }
                 let lbl = format!("'and_{id}");
                 writeln!(
                     out,
@@ -4321,6 +4390,17 @@ fn emit_ops_inner(
             PackratOp::Not(body) => {
                 *known_first = None;
                 let id = ctx.next_id();
+                if let [PackratOp::Expect(tid)] = body.as_slice() {
+                    let tok = ctx.names.token_variant(*tid).expect("valid TermId");
+                    writeln!(
+                        out,
+                        "{pad}if self.cur == TokenKind::{tok} {{
+{pad}    break {fail_label} false;
+{pad}}}"
+                    )
+                    .ok();
+                    continue;
+                }
                 let lbl = format!("'not_{id}");
                 writeln!(
                     out,
@@ -5544,6 +5624,7 @@ fn emit_pratt_led_linear(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::path::Path;
     use std::process::Command;
 
@@ -6060,6 +6141,50 @@ fn main() {{
 "#
         );
         run_driver(dir.path(), &pratt_emitted, &driver, "pk_adv_pratt");
+    }
+
+    #[test]
+    fn distant_backtracking_preserves_fields_and_predicate_errors() {
+        let grammar = r#"
+            use std.ascii.IDENT
+            use std.ws.WHITESPACE
+            trivia WHITESPACE
+            start doc = &"(" !")" body:choice
+            choice = first:entry+ "!" -> One
+                   | second:entry+ "?" -> Two
+                   | third:entry+ ";" -> Three
+            entry = "(" name:IDENT ")"
+        "#;
+        let compiled = compile_grammar(grammar, EngineKind::Packrat);
+        let emitted = emit_rust(&compiled).unwrap();
+        // Revisit the same positions under different field labels, including
+        // entries far enough back to have been displaced by later matches.
+        let mut input = String::new();
+        for i in 0..700 {
+            write!(input, "(v{i}) ").unwrap();
+        }
+        input.push(';');
+        let expected = format_sexpr(
+            &parse(&compiled, &input).unwrap(),
+            &compiled.hir,
+            &compiled.schema,
+        );
+        let driver = format!(
+            r#"
+fn main() {{
+    let parsed = parse({input:?}).unwrap();
+    assert_eq!(parsed.tree().format_sexpr(), {expected:?});
+    let err = parse(")").unwrap_err();
+    assert_eq!((err.start, err.end), (0, 1));
+    assert_eq!(err.expected, ["\"(\""]);
+    let report = parse_recovering({input:?}, RecoveryOptions::default());
+    assert!(report.errors().is_empty());
+    assert_eq!(report.tree().format_sexpr(), {expected:?});
+}}
+"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        run_driver(dir.path(), &emitted, &driver, "pk_distant_backtrack");
     }
 
     #[test]
