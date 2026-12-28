@@ -2395,6 +2395,14 @@ mod glr_rt {{
         tokens[ti].kind.as_u16()
     }}
 
+    // Scanning and materializing never overlap. Reuse the mark stack as
+    // scan scratch; a failed scan can leave unvisited siblings on it.
+    #[derive(Default)]
+    struct WalkScratch {{
+        marks: Vec<u32>,
+        frames: Vec<(u32, u32, usize, usize, usize)>,
+    }}
+
     fn scan_in_place_sppf(
         sppf_id: u32,
         sppf: &[SppfNode],
@@ -2402,8 +2410,10 @@ mod glr_rt {{
         sppf_children: &[u32],
         chosen_fam: Option<&[u32]>,
         cursor: &mut u32,
+        work: &mut Vec<u32>,
     ) -> bool {{
-        let mut work = vec![sppf_id];
+        work.clear();
+        work.push(sppf_id);
         while let Some(id) = work.pop() {{
             if id == NONE {{
                 return false;
@@ -2451,11 +2461,13 @@ mod glr_rt {{
         in_place_end: u32,
         saved_tail: &[Edge],
         live_cursor: &mut u32,
-        mark_stack: &mut Vec<u32>,
+        walk: &mut WalkScratch,
         builder: &mut Builder<'_, impl Reducer>,
     ) {{
-        // Iterative explicit stack avoids call-stack overflow on deep left-recursive chains.
-        let mut frames: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
+        let mark_stack = &mut walk.marks;
+        mark_stack.clear();
+        let frames = &mut walk.frames;
+        debug_assert!(frames.is_empty());
         let mut cur = Some(sppf_id);
         loop {{
             if let Some(id) = cur.take() {{
@@ -2554,7 +2566,7 @@ mod glr_rt {{
         stack: &mut Vec<DetFrame>,
         orig_pending_len: u32,
         saved_tail: &mut Vec<Edge>,
-        mark_stack: &mut Vec<u32>,
+        walk: &mut WalkScratch,
     ) {{
         let det_pending_base = if engine.det_base_len + 1 < stack.len() {{
             stack[engine.det_base_len + 1].mark
@@ -2570,6 +2582,7 @@ mod glr_rt {{
                 &engine.sppf_children,
                 chosen_fam,
                 &mut cursor,
+                &mut walk.marks,
             ) {{
                 break;
             }}
@@ -2598,7 +2611,7 @@ mod glr_rt {{
                 in_place_end,
                 saved_tail,
                 &mut live_cursor,
-                mark_stack,
+                walk,
                 builder,
             );
             stack.push(DetFrame {{
@@ -2616,7 +2629,7 @@ mod glr_rt {{
         chosen_fam: Option<&[u32]>,
         builder: &mut Builder<'_, impl Reducer>,
         saved_tail: &mut Vec<Edge>,
-        mark_stack: &mut Vec<u32>,
+        walk: &mut WalkScratch,
     ) {{
         debug_assert_eq!(engine.det_base_len, 0);
         let mut cursor = 0u32;
@@ -2627,6 +2640,7 @@ mod glr_rt {{
             &engine.sppf_children,
             chosen_fam,
             &mut cursor,
+            &mut walk.marks,
         );
         let in_place_end = cursor;
         saved_tail.clear();
@@ -2645,7 +2659,7 @@ mod glr_rt {{
             in_place_end,
             saved_tail,
             &mut live_cursor,
-            mark_stack,
+            walk,
             builder,
         );
         debug_assert_eq!(live_cursor, in_place_end);
@@ -2771,7 +2785,7 @@ mod glr_rt {{
         engine: GlrEngine,
         linear_chain: Vec<(u32, u32, u32)>,
         saved_tail: Vec<Edge>,
-        mark_stack: Vec<u32>,
+        walk: WalkScratch,
         resolve_state: Vec<u8>,
         chosen_fam: Vec<u32>,
         resolve_stack: Vec<(u32, u32, usize)>,
@@ -2786,7 +2800,7 @@ mod glr_rt {{
                 engine: GlrEngine::new(32),
                 linear_chain: Vec::new(),
                 saved_tail: Vec::new(),
-                mark_stack: Vec::new(),
+                walk: WalkScratch::default(),
                 resolve_state: Vec::new(),
                 chosen_fam: Vec::new(),
                 resolve_stack: Vec::new(),
@@ -2848,7 +2862,7 @@ mod glr_rt {{
                         chosen_opt.as_deref(),
                         builder,
                         &mut scratch.saved_tail,
-                        &mut scratch.mark_stack,
+                        &mut scratch.walk,
                     );
                     return LocalGlrStep::Accepted(root_sppf);
                 }}
@@ -2917,7 +2931,7 @@ mod glr_rt {{
                             stack,
                             orig_pending_len,
                             &mut scratch.saved_tail,
-                            &mut scratch.mark_stack,
+                            &mut scratch.walk,
                         );
                         return LocalGlrStep::ResumedDet {{
                             state: w_state,
