@@ -691,12 +691,12 @@ inline unary_op = AMP
 
 postfix_expr = primary_expr
              | LPAREN type_name RPAREN LBRACE initializer_list? COMMA? RBRACE
-             | postfix_expr LBRACKET expr RBRACKET
-             | postfix_expr LPAREN arg_expr_list? RPAREN
-             | postfix_expr DOT IDENT
-             | postfix_expr ARROW IDENT
-             | postfix_expr INC
-             | postfix_expr DEC
+             | operand:postfix_expr LBRACKET expr RBRACKET
+             | operand:postfix_expr LPAREN arg_expr_list? RPAREN
+             | operand:postfix_expr DOT IDENT
+             | operand:postfix_expr ARROW IDENT
+             | operand:postfix_expr INC
+             | operand:postfix_expr DEC
 
 arg_expr_list = assign_expr (COMMA assign_expr)*
 

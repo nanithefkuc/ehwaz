@@ -1,0 +1,760 @@
+// C11 / C17 / C23 grammar (+ GNU C extensions) for Ehwaz v2 (--engine packrat)
+//
+// Ordered choices commit to the first success. Check delimiters before committing to
+// a type name, and prefer a complete postfix expression over a possible cast prefix.
+//
+// Highlights:
+// - Disjoint `decl_spec_builtin` vs. `decl_spec_typedef` factoring eliminates spurious
+//   declaration-specifier ambiguities without a typedef-feedback lexer hack.
+// - An inner `if` takes an available `else` before its enclosing `if` can match it.
+// - Block items try `T *p;` as a declaration but `f(x);` / `free(*p);` as calls.
+// - Covers C11/C17/C23 (`_Generic`, `_Static_assert`/`static_assert`, `_Alignas`/`alignas`,
+//   `_Alignof`/`alignof`, `_Atomic`, `_Thread_local`/`thread_local`, `_BitInt`, `typeof`,
+//   `typeof_unqual`, `constexpr`, `nullptr`, `true`, `false`, `[[attr]]`, empty `{}` init)
+//   plus common GNU extensions (`__attribute__`, `__extension__`, `({ ... })` statement
+//   expressions, `__asm__`/`asm`, `?:` omitted middle ternary, `&&label` computed goto,
+//   case ranges `case a ... b:`, K&R function definitions, `__builtin_va_arg` / `offsetof`).
+
+// === Whitespace, Preprocessor Line Markers & Comments ===
+
+skip /[ \t\r\n\x0b\x0c]+/
+skip /\/\/[^\r\n]*/
+skip /\/\*[^*]*(?:\*+[^*\/][^*]*)*\*+\//
+// Preprocessor directives / `#line` markers emitted by `clang -E` / `cpp`.
+skip /#[^\r\n]*/
+
+// === Literals & Identifiers ===
+
+fragment HEX_DIG = /[0-9a-fA-F]/
+fragment BIN_DIG = /[01]/
+fragment OCT_DIG = /[0-7]/
+fragment DEC_DIG = /[0-9]/
+fragment INT_SFX = /(?:[uU](?:ll|LL|[lL]|wb|WB)?|(?:ll|LL|[lL]|wb|WB)[uU]?|[iIjJ](?:[uU]|[lL]{1,2})?)?/
+fragment FLT_SFX = /(?:[iIjJ](?:[fFlL]|[dD][fFdDlL]|[fF](?:16|32|64|128)[xX]?|bf16|BF16|[qQwW])?|(?:[fFlL]|[dD][fFdDlL]|[fF](?:16|32|64|128)[xX]?|bf16|BF16|[qQwW])[iIjJ]?)?/
+fragment EXP     = /[eEpP][+-]?{DEC_DIG}(?:'?{DEC_DIG})*/
+
+// Numeric constants (C23 `'` digit separators, `0b` binary, hex ints & floats, imaginary `i`/`j` suffix)
+NUM_LIT = /(?:0[xX]{HEX_DIG}(?:'?{HEX_DIG})*(?:\.(?:{HEX_DIG}(?:'?{HEX_DIG})*)?)?(?:[pP][+-]?{DEC_DIG}(?:'?{DEC_DIG})*)?(?:{INT_SFX}|{FLT_SFX})|0[xX]\.{HEX_DIG}(?:'?{HEX_DIG})*[pP][+-]?{DEC_DIG}(?:'?{DEC_DIG})*{FLT_SFX}|0[bB]{BIN_DIG}(?:'?{BIN_DIG})*{INT_SFX}|{DEC_DIG}(?:'?{DEC_DIG})*\.(?:{DEC_DIG}(?:'?{DEC_DIG})*)?(?:{EXP})?{FLT_SFX}|\.{DEC_DIG}(?:'?{DEC_DIG})*(?:{EXP})?{FLT_SFX}|{DEC_DIG}(?:'?{DEC_DIG})*[eE][+-]?{DEC_DIG}(?:'?{DEC_DIG})*{FLT_SFX}|{DEC_DIG}(?:'?{DEC_DIG})*(?:{INT_SFX}|{FLT_SFX}))/
+
+CHAR_LIT = /(?:u8|[LuU])?'(?:[^'\\\r\n]|\\[\s\S])+'/
+STR_LIT  = /(?:u8|[LuU])?"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"/
+
+IDENT = /[a-zA-Z_$][a-zA-Z0-9_$]*/
+
+// === Punctuation & Operators ===
+
+ELLIPSIS  = "..."
+SHLEQ     = "<<="
+SHREQ     = ">>="
+ARROW     = "->"
+INC       = "++"
+DEC       = "--"
+SHL       = "<<"
+SHR       = ">>"
+LE        = "<="
+GE        = ">="
+EQ2       = "=="
+NEQ       = "!="
+ANDAND    = "&&"
+OROR      = "||"
+STAREQ    = "*="
+DIVEQ     = "/="
+PERCENTEQ = "%="
+PLUSEQ    = "+="
+MINUSEQ   = "-="
+ANDEQ     = "&="
+CARETEQ   = "^="
+OREQ      = "|="
+LPAREN    = "("
+RPAREN    = ")"
+LBRACKET  = "["
+RBRACKET  = "]"
+LBRACE    = "{"
+RBRACE    = "}"
+DOT       = "."
+COMMA     = ","
+COLON     = ":"
+SEMI      = ";"
+QUESTION  = "?"
+EQ        = "="
+PLUS      = "+"
+MINUS     = "-"
+STAR      = "*"
+SLASH     = "/"
+PERCENT   = "%"
+AMP       = "&"
+PIPE      = "|"
+CARET     = "^"
+TILDE     = "~"
+BANG      = "!"
+LT        = "<"
+GT        = ">"
+
+// === Translation Unit ===
+
+start translation_unit = external_decl*
+
+external_decl = SEMI         -> EmptyDecl
+              | function_def -> FuncDef
+              | declaration  -> TopDecl
+              | asm_stmt     -> TopAsm
+
+// === Attributes (C23 `[[...]]` & GNU `__attribute__((...))` / `__declspec(...)`) ===
+
+attr_spec = gnu_attr
+          | std_attr
+
+gnu_attr = ("__attribute__" | "__attribute") LPAREN LPAREN gnu_attr_list RPAREN RPAREN
+         | "__declspec" LPAREN balanced_tokens? RPAREN
+
+gnu_attr_list = gnu_attr_item? (COMMA gnu_attr_item?)*
+
+gnu_attr_item = attr_name (LPAREN balanced_tokens? RPAREN)?
+
+std_attr = LBRACKET LBRACKET std_attr_list RBRACKET RBRACKET
+
+std_attr_list = std_attr_item? (COMMA std_attr_item?)*
+
+std_attr_item = attr_name (COLON COLON attr_name)? (LPAREN balanced_tokens? RPAREN)?
+
+// Attributes and balanced token lists can contain any C/GNU keyword
+attr_name = IDENT
+          | "const"
+          | "__const"
+          | "__const__"
+          | "volatile"
+          | "__volatile"
+          | "__volatile__"
+          | "restrict"
+          | "__restrict"
+          | "__restrict__"
+          | "inline"
+          | "__inline"
+          | "__inline__"
+          | "static"
+          | "extern"
+          | "auto"
+          | "register"
+          | "typedef"
+          | "constexpr"
+          | "_Thread_local"
+          | "thread_local"
+          | "__thread"
+          | "_Noreturn"
+          | "_Atomic"
+          | "signed"
+          | "__signed"
+          | "__signed__"
+          | "unsigned"
+          | "long"
+          | "short"
+          | "int"
+          | "char"
+          | "void"
+          | "float"
+          | "double"
+          | "bool"
+          | "_Bool"
+          | "_Complex"
+          | "__complex__"
+          | "__complex"
+          | "_Imaginary"
+          | "_Fract"
+          | "_Accum"
+          | "_Sat"
+          | "_BitInt"
+          | "__int128"
+          | "__int128_t"
+          | "__uint128_t"
+          | "__builtin_va_list"
+          | "_Float16"
+          | "__float80"
+          | "__float128"
+          | "__bf16"
+          | "_Decimal32"
+          | "_Decimal64"
+          | "_Decimal128"
+          | "struct"
+          | "union"
+          | "enum"
+          | "default"
+          | "return"
+          | "if"
+          | "else"
+          | "for"
+          | "while"
+          | "do"
+          | "switch"
+          | "case"
+          | "break"
+          | "continue"
+          | "goto"
+          | "sizeof"
+          | "typeof"
+          | "__typeof"
+          | "__typeof__"
+          | "typeof_unqual"
+          | "__typeof_unqual"
+          | "__typeof_unqual__"
+          | "asm"
+          | "__asm"
+          | "__asm__"
+          | "__extension__"
+          | "__label__"
+          | "alignof"
+          | "_Alignof"
+          | "__alignof"
+          | "__alignof__"
+          | "alignas"
+          | "_Alignas"
+          | "_Static_assert"
+          | "static_assert"
+          | "_Generic"
+          | "nullptr"
+          | "__real"
+          | "__real__"
+          | "__imag"
+          | "__imag__"
+          | "__attribute"
+          | "__attribute__"
+          | "__declspec"
+          | "__cdecl"
+          | "__stdcall"
+          | "__fastcall"
+          | "__thiscall"
+          | "__vectorcall"
+          | "__regcall"
+          | "__builtin_va_arg"
+          | "__builtin_offsetof"
+          | "offsetof"
+          | "__builtin_types_compatible_p"
+          | "__builtin_bit_cast"
+
+balanced_tokens = balanced_token+
+
+balanced_token = LPAREN balanced_tokens? RPAREN
+               | LBRACKET balanced_tokens? RBRACKET
+               | LBRACE balanced_tokens? RBRACE
+               | attr_name
+               | NUM_LIT
+               | CHAR_LIT
+               | STR_LIT
+               | DOT
+               | COMMA
+               | COLON
+               | SEMI
+               | QUESTION
+               | EQ
+               | PLUS
+               | MINUS
+               | STAR
+               | SLASH
+               | PERCENT
+               | AMP
+               | PIPE
+               | CARET
+               | TILDE
+               | BANG
+               | LT
+               | GT
+               | ELLIPSIS
+               | ARROW
+               | INC
+               | DEC
+               | SHL
+               | SHR
+               | LE
+               | GE
+               | EQ2
+               | NEQ
+               | ANDAND
+               | OROR
+               | STAREQ
+               | DIVEQ
+               | PERCENTEQ
+               | PLUSEQ
+               | MINUSEQ
+               | SHLEQ
+               | SHREQ
+               | ANDEQ
+               | CARETEQ
+               | OREQ
+
+// === Declaration Specifiers (Disjoint Built-In vs. Single-Typedef Factoring) ===
+
+storage_class_spec = "typedef"
+                   | "extern"
+                   | "static"
+                   | "_Thread_local"
+                   | "thread_local"
+                   | "__thread"
+                   | "auto"
+                   | "register"
+                   | "constexpr"
+
+// Prefer the type specifier `_Atomic(T)` to the qualifier plus a parenthesized
+// declarator only when the entire parenthesized type matches.
+type_qualifier = "const"
+               | "__const"
+               | "__const__"
+               | "volatile"
+               | "__volatile"
+               | "__volatile__"
+               | "restrict"
+               | "__restrict"
+               | "__restrict__"
+               | "_Atomic" !(LPAREN type_name RPAREN)
+               | "__cdecl"
+               | "__stdcall"
+               | "__fastcall"
+               | "__thiscall"
+               | "__vectorcall"
+               | "__regcall"
+
+function_spec = "inline"
+              | "__inline"
+              | "__inline__"
+              | "_Noreturn"
+
+alignment_spec = ("_Alignas" | "alignas") LPAREN alignas_arg RPAREN
+
+inline alignas_arg = type_name &RPAREN -> AlignasType
+                   | const_expr        -> AlignasExpr
+
+decl_non_type_spec = storage_class_spec
+                   | type_qualifier
+                   | function_spec
+                   | alignment_spec
+                   | attr_spec
+                   | "__extension__"
+
+qual_or_attr = type_qualifier
+             | attr_spec
+             | "__extension__"
+
+builtin_type_spec = "void"
+                  | "char"
+                  | "short"
+                  | "int"
+                  | "long"
+                  | "float"
+                  | "double"
+                  | "signed"
+                  | "__signed"
+                  | "__signed__"
+                  | "unsigned"
+                  | "_Bool"
+                  | "bool"
+                  | "_Complex"
+                  | "__complex__"
+                  | "__complex"
+                  | "_Imaginary"
+                  | "_Fract"
+                  | "_Accum"
+                  | "_Sat"
+                  | "__int128"
+                  | "__int128_t"
+                  | "__uint128_t"
+                  | "__builtin_va_list"
+                  | "_Float16"
+                  | "__float80"
+                  | "__float128"
+                  | "__bf16"
+                  | "_Decimal32"
+                  | "_Decimal64"
+                  | "_Decimal128"
+                  | "_BitInt" LPAREN const_expr RPAREN
+                  | "_Atomic" LPAREN type_name RPAREN
+                  | struct_or_union_spec
+                  | enum_spec
+                  | typeof_spec
+
+typeof_spec = (
+                  "typeof"
+                  | "__typeof"
+                  | "__typeof__"
+                  | "typeof_unqual"
+                  | "__typeof_unqual"
+                  | "__typeof_unqual__"
+              ) LPAREN typeof_arg RPAREN
+
+inline typeof_arg = type_name &RPAREN -> TypeofType
+                  | expr              -> TypeofExpr
+
+// Disjoint declaration specifiers:
+// 1. At least one non-IDENT type specifier (`int`, `struct S`, `typeof(...)`, etc.)
+// 2. Exactly ONE `IDENT` typedef-name surrounded by qualifiers/storage/attrs
+// 3. Implicit-int (C89/K&R): only non-type specifiers (e.g. `static x = 1;`, `extern f();`)
+decl_spec_builtin = decl_non_type_spec* builtin_type_spec (decl_non_type_spec | builtin_type_spec)*
+
+decl_spec_typedef = decl_non_type_spec* IDENT decl_non_type_spec*
+
+decl_spec_implicit = decl_non_type_spec+
+
+// In `static f(a) ...`, do not consume `f` as a typedef if no function declarator follows.
+inline decl_specifiers = decl_spec_builtin                  -> SpecBuiltin
+                       | decl_spec_typedef &func_declarator -> SpecTypedef
+                       | decl_spec_implicit                 -> SpecImplicit
+
+// Disjoint specifier-qualifier lists (for struct fields, type_name, casts, sizeof):
+spec_qual_builtin = qual_or_attr* builtin_type_spec (qual_or_attr | builtin_type_spec)*
+
+spec_qual_typedef = qual_or_attr* IDENT qual_or_attr*
+
+spec_qual_list = spec_qual_builtin -> SqBuiltin
+               | spec_qual_typedef -> SqTypedef
+
+// === Structs, Unions & Enums ===
+
+struct_or_union_spec = ("struct" | "union") attr_spec* IDENT? LBRACE struct_decl* RBRACE
+                     | ("struct" | "union") attr_spec* IDENT
+
+struct_decl = SEMI
+            | static_assert_decl
+            | spec_qual_list struct_declarator_list? SEMI
+
+struct_declarator_list = struct_declarator (COMMA struct_declarator)*
+
+struct_declarator = declarator (COLON const_expr attr_spec*)?
+                  | COLON const_expr attr_spec*
+
+enum_spec = "enum" attr_spec* IDENT? (COLON spec_qual_list)? LBRACE enumerator_list COMMA? RBRACE
+          | "enum" attr_spec* IDENT (COLON !enum_width spec_qual_list)?
+
+// A tag reference can be followed by an unnamed bit-field. Keep the type reading
+// when both parses work (`: N;`), but not for a prefix of a width like `: N * 2;`.
+inline enum_width = !(spec_qual_list struct_declarator? &(COMMA | SEMI)) const_expr attr_spec*
+                        &(COMMA | SEMI)
+
+enumerator_list = enumerator (COMMA enumerator)*
+
+enumerator = IDENT attr_spec* (EQ const_expr)?
+
+// === Declarations & Function Definitions ===
+
+declaration = static_assert_decl -> StaticAssert
+            | decl_spec_builtin init_declarator_list? SEMI -> BuiltinDecl
+            | decl_spec_typedef init_declarator_list SEMI -> TypedefDecl
+            | decl_spec_implicit init_declarator_list SEMI -> ImplicitDecl
+
+static_assert_decl = "__extension__"? ("_Static_assert" | "static_assert") LPAREN const_expr
+                         (COMMA string_concat)? RPAREN SEMI
+
+init_declarator_list = init_declarator (COMMA attr_spec* init_declarator)*
+
+init_declarator = declarator (asm_label attr_spec*)? (EQ initializer)?
+
+// GNU `asm("symbol_name")` register/symbol binding on declarations
+asm_label = ("asm" | "__asm" | "__asm__") LPAREN string_concat RPAREN
+
+// Function definitions (ANSI + K&R + implicit-int return type)
+function_def = decl_specifiers func_declarator declaration* compound_stmt -> TypedFuncDef
+             | func_declarator declaration* compound_stmt -> ImplicitIntFuncDef
+
+// === Declarators & Type Names ===
+
+func_declarator = pointer? direct_func_declarator
+
+direct_func_declarator = IDENT attr_spec* LPAREN param_type_list? RPAREN attr_spec*
+                             direct_declarator_suffix*
+                       | LPAREN attr_spec* declarator RPAREN direct_declarator_suffix+
+
+declarator = pointer? direct_declarator
+
+// Non-parenthesized declarator form used in `block_item` to distinguish `T *p;` (declaration)
+// from `f(x);` / `free(*p);` (function call expression statement).
+declarator_nonparen = pointer direct_declarator
+                    | direct_declarator_nonparen
+
+direct_declarator_nonparen = IDENT attr_spec* direct_declarator_suffix*
+
+direct_declarator = IDENT attr_spec* direct_declarator_suffix*
+                  | LPAREN attr_spec* declarator RPAREN direct_declarator_suffix*
+
+direct_declarator_suffix = LBRACKET array_size_spec? RBRACKET attr_spec*
+                         | LPAREN param_type_list? RPAREN attr_spec*
+
+array_size_spec = "static" qual_or_attr* assign_expr
+                | qual_or_attr+ "static" assign_expr
+                | qual_or_attr* STAR &RBRACKET
+                | qual_or_attr* assign_expr
+                | qual_or_attr+
+
+pointer = (STAR qual_or_attr*)+
+
+param_type_list = param_list (COMMA ELLIPSIS)?
+                | ELLIPSIS
+
+param_list = param_decl (COMMA param_decl)*
+
+// Prefer named parameter `T (x)` over unnamed function parameter `T (typedef_x)` per C semantics.
+param_decl = decl_spec_builtin declarator           -> ParamBuiltinNamed
+           | decl_spec_builtin abstract_declarator? -> ParamBuiltinAbstract
+           | decl_spec_typedef declarator           -> ParamTypedefNamed
+           | decl_spec_typedef abstract_declarator? -> ParamTypedefAbstract
+
+ident_list = IDENT (COMMA IDENT)*
+
+type_name = spec_qual_list abstract_declarator?
+
+abstract_declarator = pointer direct_abstract_declarator?
+                    | direct_abstract_declarator
+
+direct_abstract_declarator = LPAREN attr_spec* abstract_declarator RPAREN direct_abstract_suffix*
+                           | direct_abstract_suffix+
+
+direct_abstract_suffix = LBRACKET array_size_spec? RBRACKET attr_spec*
+                       | LPAREN param_type_list? RPAREN attr_spec*
+
+// === Initializers (C99/C11/C23 Designated & Empty `{}` + GNU `[a ... b]` & `field:` ) ===
+
+initializer = assign_expr
+            | LBRACE initializer_list? COMMA? RBRACE
+
+initializer_list = designation? initializer (COMMA designation? initializer)*
+
+designation = designator+ EQ
+            | IDENT COLON
+
+designator = LBRACKET const_expr (ELLIPSIS const_expr)? RBRACKET
+           | DOT IDENT
+
+// === Statements & Blocks ===
+
+label = attr_spec* IDENT COLON
+      | attr_spec* "case" const_expr (ELLIPSIS const_expr)? COLON
+      | attr_spec* "default" COLON
+
+unlabeled_stmt = compound_stmt
+               | expr_stmt
+               | selection_stmt
+               | iteration_stmt
+               | jump_stmt
+               | asm_stmt
+
+stmt = label* unlabeled_stmt
+
+compound_stmt = LBRACE block_item* RBRACE
+
+// Labels are flat block items so C23 labels can precede declarations and `}`.
+// Try a statement before a parenthesized declarator: `free(*p);` is a call, but
+// `T (*fp)(int);` fails as a statement and can still match a declaration.
+block_item = static_assert_decl          -> BlockStaticAssert
+           | "__label__" ident_list SEMI -> BlockLocalLabel
+           | label                       -> BlockLabel
+           | decl_spec_builtin init_declarator_list? SEMI -> BlockBuiltinDecl
+           | decl_spec_typedef init_declarator_nonparen (COMMA attr_spec* init_declarator)* SEMI
+                 -> BlockTypedefDecl
+           | unlabeled_stmt -> BlockStmt
+           | decl_spec_implicit init_declarator_list SEMI -> BlockImplicitDecl
+           | decl_spec_typedef init_declarator_paren (COMMA attr_spec* init_declarator)* SEMI
+                 -> BlockTypedefParenDecl
+           | function_def -> BlockNestedFunc
+
+init_declarator_nonparen = declarator_nonparen (asm_label attr_spec*)? (EQ initializer)?
+
+init_declarator_paren = LPAREN attr_spec* declarator RPAREN direct_declarator_suffix*
+                            (asm_label attr_spec*)? (EQ initializer)?
+
+expr_stmt = attr_spec* expr? SEMI
+
+selection_stmt = attr_spec* "if" LPAREN cond:expr RPAREN then_body:stmt "else" else_body:stmt
+                     -> IfElse
+               | attr_spec* "if" LPAREN cond:expr RPAREN then_body:stmt -> IfOnly
+               | attr_spec* "switch" LPAREN cond:expr RPAREN body:stmt -> Switch
+
+iteration_stmt = attr_spec* "while" LPAREN expr RPAREN stmt
+               | attr_spec* "do" stmt "while" LPAREN expr RPAREN SEMI
+               | attr_spec* "for" LPAREN for_init expr? SEMI expr? RPAREN stmt
+
+for_init = decl_spec_builtin init_declarator_list? SEMI -> ForBuiltinDecl
+         | decl_spec_typedef init_declarator_list SEMI -> ForTypedefDecl
+         | expr? SEMI -> ForExprInit
+
+jump_stmt = attr_spec* "goto" IDENT SEMI
+          | attr_spec* "goto" STAR expr SEMI
+          | attr_spec* "continue" SEMI
+          | attr_spec* "break" SEMI
+          | attr_spec* "return" expr? SEMI
+
+// GNU inline assembly: `asm [volatile|inline|goto] ("..." [: ops [: ops [: clobbers [: labels]]]]) ;`
+asm_stmt = "__extension__"? ("asm" | "__asm" | "__asm__") asm_qual* LPAREN asm_body RPAREN SEMI
+
+asm_qual = "volatile"
+         | "__volatile"
+         | "__volatile__"
+         | "inline"
+         | "__inline"
+         | "__inline__"
+         | "goto"
+
+asm_body = string_concat
+               (
+                   COLON asm_operands?
+                       (COLON asm_operands? (COLON asm_clobbers? (COLON ident_list?)?)?)?
+               )?
+
+asm_operands = asm_operand (COMMA asm_operand)*
+
+asm_operand = (LBRACKET IDENT RBRACKET)? string_concat LPAREN expr RPAREN
+
+asm_clobbers = string_concat (COMMA string_concat)*
+
+// === Expressions (Pratt Precedence + Ordered Cast vs. Binary Disambiguation) ===
+
+expr = assign_expr (COMMA assign_expr)*
+
+const_expr = cond_expr
+
+assign_expr = unary_expr assign_op assign_expr
+            | cond_expr
+
+inline assign_op = EQ
+                 | STAREQ
+                 | DIVEQ
+                 | PERCENTEQ
+                 | PLUSEQ
+                 | MINUSEQ
+                 | SHLEQ
+                 | SHREQ
+                 | ANDEQ
+                 | CARETEQ
+                 | OREQ
+
+cond_expr = binary_expr (QUESTION expr? COLON cond_expr)?
+
+// Pratt tiers from tightest (`*`, `/`, `%`) to loosest (`||`).
+binary_expr = cast_expr -> CastOrUnary
+            > left
+              lhs:binary_expr STAR rhs:binary_expr    -> Mul
+            | lhs:binary_expr SLASH rhs:binary_expr   -> Div
+            | lhs:binary_expr PERCENT rhs:binary_expr -> Rem
+            > left
+              lhs:binary_expr PLUS rhs:binary_expr  -> Add
+            | lhs:binary_expr MINUS rhs:binary_expr -> Sub
+            > left
+              lhs:binary_expr SHL rhs:binary_expr -> Shl
+            | lhs:binary_expr SHR rhs:binary_expr -> Shr
+            > left
+              lhs:binary_expr LT rhs:binary_expr -> Lt
+            | lhs:binary_expr GT rhs:binary_expr -> Gt
+            | lhs:binary_expr LE rhs:binary_expr -> Le
+            | lhs:binary_expr GE rhs:binary_expr -> Ge
+            > left
+              lhs:binary_expr EQ2 rhs:binary_expr -> Eq
+            | lhs:binary_expr NEQ rhs:binary_expr -> Neq
+            > left
+              lhs:binary_expr AMP rhs:binary_expr -> BitAnd
+            > left
+              lhs:binary_expr CARET rhs:binary_expr -> BitXor
+            > left
+              lhs:binary_expr PIPE rhs:binary_expr -> BitOr
+            > left
+              lhs:binary_expr ANDAND rhs:binary_expr -> LogAnd
+            > left
+              lhs:binary_expr OROR rhs:binary_expr -> LogOr
+
+// An operand can end before an operator, a delimiter or a bit-field attribute,
+// but not before a postfix suffix (`sizeof (p)->field`) or another operand.
+inline operand_end = STAR
+                   | SLASH
+                   | PERCENT
+                   | PLUS
+                   | MINUS
+                   | SHL
+                   | SHR
+                   | LT
+                   | GT
+                   | LE
+                   | GE
+                   | EQ2
+                   | NEQ
+                   | AMP
+                   | CARET
+                   | PIPE
+                   | ANDAND
+                   | OROR
+                   | QUESTION
+                   | COMMA
+                   | COLON
+                   | SEMI
+                   | RPAREN
+                   | RBRACKET
+                   | RBRACE
+                   | ELLIPSIS
+                   | assign_op
+                   | attr_spec
+
+// `(a) - b` and `(a)(b)` have complete postfix operands, but `(T)x` and
+// `(T)(void *)&x` only have a postfix prefix. Test the boundary before committing.
+// Keep the unary arm a single child so the CST still elides its wrapper.
+cast_expr = &LPAREN !(postfix_expr operand_end) LPAREN type_name RPAREN cast_expr -> Cast
+          | unary_expr -> UnaryExpr
+
+unary_expr = postfix_expr                      -> Postfix
+           | INC unary_expr                    -> PreInc
+           | DEC unary_expr                    -> PreDec
+           | unary_op cast_expr                -> UnaryOp
+           | "sizeof" LPAREN type_name RPAREN &operand_end -> SizeofType
+           | "sizeof" unary_expr               -> SizeofExpr
+           | alignof_kw LPAREN type_name RPAREN &operand_end -> AlignofType
+           | alignof_kw unary_expr             -> AlignofExpr
+           | ANDAND IDENT                      -> LabelAddr
+           | ("__real__" | "__real") cast_expr -> RealPart
+           | ("__imag__" | "__imag") cast_expr -> ImagPart
+           | "__extension__" cast_expr         -> ExtCast
+
+inline alignof_kw = "_Alignof"
+                  | "alignof"
+                  | "__alignof"
+                  | "__alignof__"
+
+inline unary_op = AMP
+                | STAR
+                | PLUS
+                | MINUS
+                | TILDE
+                | BANG
+
+// A postfix Pratt tier preserves one nested PostfixExpr per suffix without left recursion.
+postfix_expr = LPAREN type_name RPAREN LBRACE initializer_list? COMMA? RBRACE
+             | primary_expr
+             > postfix
+               operand:postfix_expr LBRACKET expr RBRACKET
+             | operand:postfix_expr LPAREN arg_expr_list? RPAREN
+             | operand:postfix_expr DOT IDENT
+             | operand:postfix_expr ARROW IDENT
+             | operand:postfix_expr INC
+             | operand:postfix_expr DEC
+
+arg_expr_list = assign_expr (COMMA assign_expr)*
+
+primary_expr = IDENT
+             | NUM_LIT
+             | CHAR_LIT
+             | string_concat
+             | "nullptr"
+             | LPAREN expr RPAREN
+             | LPAREN compound_stmt RPAREN
+             | generic_selection
+             | builtin_expr
+
+string_concat = STR_LIT+
+
+generic_selection = "_Generic" LPAREN generic_ctrl COMMA generic_assoc_list RPAREN
+
+inline generic_ctrl = assign_expr &COMMA -> GenericExpr
+                    | type_name          -> GenericType
+
+generic_assoc_list = generic_assoc (COMMA generic_assoc)*
+
+generic_assoc = type_name COLON assign_expr
+              | "default" COLON assign_expr
+
+// Common compiler intrinsics whose arguments include type names or member designators
+builtin_expr = "__builtin_va_arg" LPAREN assign_expr COMMA type_name RPAREN
+             | ("__builtin_offsetof" | "offsetof") LPAREN type_name COMMA offsetof_designator RPAREN
+             | "__builtin_types_compatible_p" LPAREN type_name COMMA type_name RPAREN
+             | "__builtin_bit_cast" LPAREN type_name COMMA assign_expr RPAREN
+
+offsetof_designator = IDENT (DOT IDENT | LBRACKET expr RBRACKET)*

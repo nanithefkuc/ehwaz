@@ -2858,31 +2858,28 @@ start s = x:"a" x:"b" @longest(x)
     assert!(dup_diags.errors().any(|d| d.code == "E_DISAMBIG_FIELD"));
 }
 
-#[test]
-fn conformance_c_glr_grammar_and_parity() {
-    let grammar_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/c.ehwaz");
-    let source = fs::read_to_string(&grammar_path).expect("read c.ehwaz");
-
-    // Formatting idempotency at canonical width 100
-    let formatted = format_source(&source, 100).expect("format c.ehwaz");
-    assert_eq!(
-        source, formatted,
-        "c.ehwaz must be canonically formatted at width 100"
-    );
-
-    let provider = FsSourceProvider;
-    let compiled = compile_source("c", "c.ehwaz", &source, EngineKind::Glr, &provider)
-        .unwrap_or_else(|(sm, d)| {
-            panic!(
-                "c.ehwaz GLR compile failed:\n{}",
-                d.render_human(&sm, false)
-            )
-        });
+fn compile_c_fixture(name: &str, engine: EngineKind) -> CompiledGrammar {
+    let file = format!("{name}.ehwaz");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/c")
+        .join(&file);
+    let source = fs::read_to_string(path).unwrap();
+    assert_eq!(source, format_source(&source, 100).unwrap(), "{file}");
+    let compiled = compile_source(name, &file, &source, engine, &FsSourceProvider)
+        .unwrap_or_else(|(sm, d)| panic!("{file}:\n{}", d.render_human(&sm, false)));
     assert!(
         compiled.warnings.is_empty(),
-        "c.ehwaz must compile with zero warnings under GLR:\n{}",
+        "{file}:\n{}",
         compiled.warnings.render_human(&compiled.hir.files, false)
     );
+    compiled
+}
+
+#[test]
+fn conformance_c_packrat_and_glr_parity() {
+    let packrat = compile_c_fixture("c_packrat", EngineKind::Packrat);
+    let glr = compile_c_fixture("c", EngineKind::Glr);
+    let postfix = "int f(int x) { return p->a[0].f(x)++; }";
 
     let valid_samples = [
         // 1. Dangling else, typedef decl vs call, binary vs cast, chained binary vs cast
@@ -2960,13 +2957,25 @@ done:
     return r1 + r2 + r3 + (p != 0);
 }
 "#,
+        "enum E { N = 1 }; struct S { enum E : N + 1; };",
+        "enum E { N = 1 }; struct S { enum E : N * 2; };",
+        "typedef int T; enum E : T; struct S { enum E : N << 2, y : 1; };",
+        "typedef int T; int f(int x) { int T = 1; return (T) * x; }",
+        "int f(void) { return (T)(void *)&x + (int)(T)y + (a) + (b) - 1; }",
+        "static f(a) int a; { return a; }",
+        "_Atomic(int) x; int _Atomic y;",
+        postfix,
     ];
 
+    let sexpr = |grammar: &CompiledGrammar, sample: &str| {
+        let tree = parse_source(grammar, sample).unwrap_or_else(|e| panic!("{sample}: {e}"));
+        format_sexpr(&tree, &grammar.hir, &grammar.schema)
+    };
     let mut expected_sexprs = Vec::new();
-    for (idx, sample) in valid_samples.iter().enumerate() {
-        let tree = parse_source(&compiled, sample)
-            .unwrap_or_else(|e| panic!("C GLR interp failed on sample {idx}: {e}"));
-        expected_sexprs.push(format_sexpr(&tree, &compiled.hir, &compiled.schema));
+    for sample in valid_samples {
+        let expected = sexpr(&glr, sample);
+        assert_eq!(sexpr(&packrat, sample), expected, "{sample}");
+        expected_sexprs.push(expected);
     }
 
     // Structural disambiguation assertions on sample 0
@@ -3049,31 +3058,68 @@ done:
         "struct S { int x };",
         "while (1) {}",
     ];
-    for sample in &invalid_samples {
-        assert!(
-            parse_source(&compiled, sample).is_err(),
-            "C GLR interp unexpectedly accepted invalid C: `{sample}`"
-        );
+    let mut common = String::from("fn main() {\n");
+    for (sample, exp) in valid_samples.iter().zip(&expected_sexprs) {
+        common.push_str(&format!(
+            "assert_eq!(parser::parse({sample:?}).unwrap().tree().format_sexpr(), {exp:?});\n"
+        ));
+    }
+    for sample in invalid_samples {
+        let err = parse_source(&glr, sample).unwrap_err();
+        let peg = parse_source(&packrat, sample).unwrap_err();
+        assert_eq!((peg.start, peg.end), (err.start, err.end), "{sample}");
+        common.push_str(&format!(
+            "let e = parser::parse({sample:?}).unwrap_err(); assert_eq!((e.start, e.end), ({}, {}));\n",
+            err.start, err.end
+        ));
     }
 
-    // Interpreter == generated Rust CST parity
-    let rust_src = emit_rust(&compiled).expect("emit Rust for c.ehwaz");
-    let mut driver = String::from("fn main() {\n");
-    for (sample, exp) in valid_samples.iter().zip(expected_sexprs.iter()) {
-        driver.push_str(&format!(
-            "    let p = parser::parse({s}).expect(\"gen C GLR accepts valid sample\");\n    assert_eq!(p.tree().format_sexpr(), {e});\n",
-            s = rust_escape(sample),
-            e = rust_escape(exp),
+    // Walk reachable nodes only: speculative Packrat branches can leave arena entries.
+    common.push_str(&format!("let p = parser::parse({postfix:?}).unwrap();\n"));
+    common.push_str(
+        r#"
+    let mut stack = vec![p.root().node()];
+    let mut bases = Vec::new();
+    while let Some(node) = stack.pop() {
+        if let Some(base) = node.child_node(parser::FieldId::Operand) {
+            bases.push(base.text());
+        }
+        stack.extend(node.children());
+    }
+    assert_eq!(bases, ["p->a[0].f(x)", "p->a[0].f", "p->a[0]", "p->a", "p"]);
+"#,
+    );
+
+    let mut glr_driver = common.clone();
+    let mut packrat_driver = common;
+    for (sample, reading) in [
+        (
+            "enum E { N = 1 }; struct S { enum E : N; };",
+            r#"(EnumSpec "enum" "E" ":" (SpecQualTypedef "N"))"#,
+        ),
+        (
+            "int _Atomic (x);",
+            r#"(BuiltinTypeSpec "_Atomic" "(" (TypeName (SpecQualTypedef "x")) ")")"#,
+        ),
+    ] {
+        let err = parse_source(&glr, sample).unwrap_err();
+        assert_eq!(err.code, "E_PARSE_AMBIGUOUS");
+        let chosen = sexpr(&packrat, sample);
+        assert!(chosen.contains(reading), "{chosen}");
+        glr_driver.push_str(&format!(
+            "assert_eq!(parser::parse({sample:?}).unwrap_err().code, \"E_PARSE_AMBIGUOUS\");\n"
+        ));
+        packrat_driver.push_str(&format!(
+            "assert_eq!(parser::parse({sample:?}).unwrap().tree().format_sexpr(), {chosen:?});\n"
         ));
     }
-    for sample in &invalid_samples {
-        driver.push_str(&format!(
-            "    assert!(parser::parse({s}).is_err(), \"gen C GLR rejects invalid C\");\n",
-            s = rust_escape(sample),
-        ));
+    for (grammar, mut driver) in [(&glr, glr_driver), (&packrat, packrat_driver)] {
+        driver.push_str("println!(\"ok\");\n}\n");
+        assert_eq!(
+            compile_and_run_rust(&emit_rust(grammar).unwrap(), &driver).trim(),
+            "ok"
+        );
     }
-    driver.push_str("    println!(\"ok\");\n}\n");
-    assert_eq!(compile_and_run_rust(&rust_src, &driver).trim(), "ok");
 }
 
 #[test]

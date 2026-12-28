@@ -1,10 +1,28 @@
 # C (C11 / C17 / C23 + GNU C) Grammar Fixture
 
-This fixture is a stress-test grammar for Ehwaz v2 targeting the **RNGLR over IELR(1)** engine (`--engine glr`) with declarative SPPF disambiguation (`@prefer`, `@avoid`, `@longest(field)`) and hybrid deterministic fast-path collapse.
+Use **`c_packrat.ehwaz` with `--engine packrat`** for the C frontend. `c.ehwaz` with `--engine glr` remains the reference for checking ambiguities. Both grammars are standalone.
+
+```sh
+# From the repository root, with Ehwaz v2 on PATH:
+ehwaz generate crates/ehwaz/tests/fixtures/c/c_packrat.ehwaz --engine packrat --target rust --out c.rs
+clang -E -std=gnu23 input.c -o input.i
+ehwaz parse crates/ehwaz/tests/fixtures/c/c_packrat.ehwaz input.i --engine packrat --tree
+```
+
+### Tree and ambiguity contract
+
+Both engines nest one `PostfixExpr` per suffix. The `operand` field points to the preceding expression: in `p->a[i]++` the operands are `p->a[i]`, `p->a`, then `p`. A primary or compound literal has no `operand`. Consumers comparing older GLR trees should expect this additional field, not an additional node.
+
+Packrat commits to one syntactic reading without consulting a typedef table. GLR can instead report `E_PARSE_AMBIGUOUS`. In particular:
+
+- In `struct S { enum E : N + 1; };` and `: N * 2;`, both engines parse the complete width as an unnamed bit-field. If both readings work (`: N;`), Packrat chooses the underlying type `N`.
+- In `int _Atomic (x);`, Packrat takes `_Atomic(x)` as a type specifier. `_Atomic` remains a qualifier when no complete parenthesized type follows.
+
+Use GLR when detecting such ties matters. Neither frontend checks that a chosen name really denotes a type. Error locations can agree even when expected tokens or error codes differ.
 
 ## Scope
 
-`c.ehwaz` covers preprocessed ISO C11 / C17 / C23 translation units (`clang -E` / `cpp` output, skipping `#line` markers) plus common GNU C and C89/K&R constructs encountered in real C codebases and compiler torture suites:
+Both grammars cover preprocessed ISO C11 / C17 / C23 translation units (`clang -E` / `cpp` output, skipping `#line` markers) plus common GNU C and C89/K&R constructs encountered in real C codebases and compiler torture suites:
 
 - **C11 / C17 / C23 features**: `_Generic` (including Clang's type-operand extension), `_Static_assert` / `static_assert`, `_Alignas` / `alignas`, `_Alignof` / `alignof`, `_Atomic` qualifier and `_Atomic(type)` specifier, `_Thread_local` / `thread_local`, `_BitInt(N)`, `typeof` / `typeof_unqual` (and GNU spellings), `constexpr`, `nullptr`, C23 `[[attr]]` standard attributes, C23 labels before declarations and before `}`, C23 `'` numeric digit separators, `0b` binary literals, `enum` underlying types (`enum E : T`), and empty `{}` initializers.
 - **GNU C & legacy extensions**: `__attribute__((...))`, `__declspec(...)`, `__extension__`, `({ ... })` statement expressions, `__asm__` / `asm` inline assembly and symbol-label bindings, omitted middle ternary (`a ?: b`), `&&label` computed goto, `__label__` local label declarations, `case a ... b:` ranges, `[a ... b] = v` and `field: v` designated initializers, `__real` / `__imag`, `i`/`j` imaginary and `bf16` / `_Float*` / `_Decimal*` numeric suffixes, nested functions, K&R function definitions, calling convention qualifiers (`__cdecl`, `__stdcall`, etc.), and type-taking builtins (`__builtin_va_arg`, `__builtin_offsetof` / `offsetof`, `__builtin_types_compatible_p`, `__builtin_bit_cast`).
@@ -14,13 +32,13 @@ This fixture is a stress-test grammar for Ehwaz v2 targeting the **RNGLR over IE
   - Statement vs. declaration in `block_item` (`T * p;` vs. `free(*p);` vs. `T (*fp)(int);`) is resolved via node-local `@prefer` / `@avoid` (`BlockTypedefDecl @prefer` > `BlockStmt` > `BlockTypedefParenDecl @avoid`).
   - Binary operator vs. unary cast (`(a) - b`, `(a) + b`, `(a) * b`, `(a) & b`) and chained expressions (`(a) + (b) - 1`) are resolved via `@prefer @longest(lhs)` on `Mul`/`Add`/`Sub`/`BitAnd`, while `(a)(b)` is resolved in favor of call via `@avoid` on `Cast` — preserving all unambiguous casts (`(int) -b`, `(T *) p`, `(T) x`).
 
-## Grammar & Engine Metrics
+## GLR Reference Metrics
 
 - **File**: `c.ehwaz` (`101` rules, `164` terminals; width-100 formatted, zero diagnostics under `--engine glr`)
 - **IELR(1) / RNGLR table**: `1,074` states, hybrid deterministic fast-path collapse with iterative heap-stack SPPF materialization
 - **Compile time**: `~0.03s` (`ehwaz check --engine glr`), `~1.15s` (`rustc --release` under `#![deny(warnings)]`)
 
-## Oracle Verification & Deep AST Parity
+## GLR Reference Oracle Verification & Deep AST Parity
 
 Verified against **Clang 23.1.7** (`-E -std=gnu23`, `-fsyntax-only -std=gnu23`, and `-Xclang -ast-dump=json`) and **GCC 16.2.1** (`-fsyntax-only -std=gnu17 -fpermissive` / `-std=gnu23`) across three external corpora:
 
